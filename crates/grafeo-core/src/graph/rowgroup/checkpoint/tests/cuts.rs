@@ -8,7 +8,7 @@
 //! goes on, one read back and one whose parts are in the file.
 
 use super::*;
-use crate::graph::rowgroup::section::MEASURED;
+use crate::graph::rowgroup::section::{MEASURED, batches};
 use crate::graph::rowgroup::{ReclaimBudget, ReclaimCause};
 
 /// How the rows lie, and the caps that cut them.
@@ -1696,6 +1696,43 @@ fn a_new_row_reads_its_own_cuts_from_the_file() {
                 near.iter().any(|(start, _)| *start == meta.row_start),
                 "edges {edges}: {meta:?} is read for {near:?}"
             );
+        }
+    }
+}
+
+/// A group whose every cut has a row that came or went is gathered in batches,
+/// and written as when all its rows are gathered at once.
+#[test]
+fn a_group_of_which_no_cut_is_kept_is_written_the_same_in_batches() {
+    for edges in [false, true] {
+        for next in [Next::Same, Next::OnFile] {
+            let written = |batch: (usize, usize)| {
+                let mut followed = Followed::new(edges, Layout::Dense, next, false);
+                followed.go_on();
+                let rows = followed.rows();
+                let cuts = followed.cuts().into_iter();
+                followed.delete(cuts.filter_map(|(start, end)| {
+                    rows.iter().copied().find(|id| (start..end).contains(id))
+                }));
+                followed.create([65_800]);
+                // Without those of the copy the check writes first.
+                let mut copied = 0;
+                let (_, batches) = batches::with(batch, || {
+                    followed.check_around("every cut", || copied = batches::so_far(), || {})
+                });
+                let Written { metas, bytes, .. } = followed.image;
+                (metas, bytes, batches - copied)
+            };
+            let whole = written(batches::AT_ONCE);
+            assert!(whole.2 >= 2, "{} groups written whole", whole.2);
+            for batch in batches::BATCHES {
+                let found = written(batch);
+                assert!(
+                    (&found.0, &found.1) == (&whole.0, &whole.1),
+                    "batches of {batch:?} write other chunks"
+                );
+                assert!(batch.0 != 1 || found.2 > 100, "{} batches", found.2);
+            }
         }
     }
 }

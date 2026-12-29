@@ -15,7 +15,7 @@ use crate::query::plan::{
     SortOrder, UnaryOp, UnionOp, UnwindOp,
 };
 use grafeo_adapters::query::gremlin::{self, ast};
-use grafeo_common::types::Value;
+use grafeo_common::types::{STAR, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 
 /// Translates a Gremlin query string to a logical plan.
@@ -219,7 +219,7 @@ fn per_row(input: LogicalOperator, branches: LogicalOperator) -> LogicalOperator
     LogicalOperator::Apply(ApplyOp {
         input: Box::new(input),
         subplan: Box::new(branches),
-        shared_variables: vec!["*".to_string()],
+        shared_variables: vec![STAR.to_string()],
         optional: false,
         unit: false,
     })
@@ -228,7 +228,7 @@ fn per_row(input: LogicalOperator, branches: LogicalOperator) -> LogicalOperator
 /// The current row of a branch run by [`per_row`], with all its columns.
 fn row_scan() -> LogicalOperator {
     LogicalOperator::ParameterScan(ParameterScanOp {
-        columns: vec!["*".to_string()],
+        columns: vec![STAR.to_string()],
     })
 }
 
@@ -1920,7 +1920,7 @@ impl GremlinTranslator {
                                 },
                             ),
                             (
-                                "*".to_string(),
+                                STAR.to_string(),
                                 LogicalExpression::builtin(
                                     BuiltinFunction::Properties,
                                     vec![LogicalExpression::Variable(current_var.to_string())],

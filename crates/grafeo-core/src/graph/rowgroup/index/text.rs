@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 
 use super::super::residency::{Missing, ReadError};
 use super::super::{Inner, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
-use super::key::{SearchKey, search_key};
+use super::key::{SearchKey, SearchKeyRef, search_key};
 use super::slots::{Kind, Slot};
 use super::{EVERY_GROUP, IndexSearch};
 use crate::index::text::{InvertedIndex, TextIndexOptions};
@@ -105,6 +105,13 @@ impl Inner {
             Some(Value::String(text)) => Some(text),
             _ => None,
         })
+    }
+
+    /// Whether the text index on `on` holds node `raw`, by its newest state.
+    pub(super) fn takes_text(&self, raw: u64, on: SearchKeyRef<'_>) -> Result<bool, Missing> {
+        let entry = self.indexes.text.get(&on);
+        let text = entry.map(|on| self.newest_text(raw, on)).transpose()?;
+        Ok((text.flatten().zip(entry)).is_some_and(|(text, on)| on.index.read().takes(&text)))
     }
 
     /// Brings `entry`'s index in line with node `raw`'s newest state: it
@@ -501,24 +508,22 @@ impl RowGroupStore {
         &self,
         counted: bool,
     ) -> Vec<(String, String, usize, usize)> {
-        self.inner
-            .read()
-            .indexes
-            .text
-            .iter()
-            .map(|(key, entry)| {
-                (
-                    key.label.clone(),
-                    key.property.clone(),
-                    if counted {
-                        entry.counted_bytes()
-                    } else {
-                        entry.walk_bytes()
-                    },
-                    entry.index.read().len(),
-                )
-            })
-            .collect()
+        let inner = self.inner.read();
+        let indexes = &inner.indexes;
+        let figures = indexes.text.iter().map(|(key, entry)| {
+            let waiting = indexes.members_counted(Kind::Text, key);
+            (
+                key.label.clone(),
+                key.property.clone(),
+                if counted {
+                    entry.counted_bytes()
+                } else {
+                    entry.walk_bytes()
+                },
+                waiting.unwrap_or_else(|| entry.index.read().len()),
+            )
+        });
+        figures.collect()
     }
 
     /// Returns all text indexes as `(label, property, index)`: one that waits

@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use grafeo_common::types::Value;
+use grafeo_common::types::{STAR, Value};
 
 use crate::auth::ExternalAccess;
 use crate::query::planner::common::output_column_name;
@@ -1658,7 +1658,7 @@ impl LogicalOperator {
             // A subquery starts from the variables it imports from the row it
             // runs for: the ones its `WITH` names, or all of them for `WITH *`.
             Self::ParameterScan(scan) => {
-                if scan.columns.iter().any(|column| column == "*") {
+                if scan.columns.iter().any(|column| column == STAR) {
                     return imports.cloned();
                 }
                 bound.extend(scan.columns.iter().cloned());
@@ -1668,7 +1668,7 @@ impl LogicalOperator {
             Self::Apply(apply) => {
                 bound = apply.input.bound_variables(imports)?;
                 for name in apply.added_columns() {
-                    if name == "*" {
+                    if name == STAR {
                         return None;
                     }
                     bound.insert(name);
@@ -1677,7 +1677,7 @@ impl LogicalOperator {
             Self::Return(ret) => {
                 for item in &ret.items {
                     let name = output_column_name(item.alias.as_deref(), &item.expression);
-                    if name == "*" && item.alias.is_none() {
+                    if name == STAR && item.alias.is_none() {
                         return ret.input.bound_variables(imports);
                     }
                     bound.insert(name);
@@ -1963,7 +1963,7 @@ impl LogicalOperator {
             rows_first: crate::query::planner::lpg::after_write::writes_with_their_rows_first(self),
         };
         self.fmt_tree(&mut output, 0);
-        output.text
+        without_marks(&output.text)
     }
 
     fn fmt_tree(&self, out: &mut ExplainText<'_>, depth: usize) {
@@ -2543,11 +2543,16 @@ fn hash_join_hint(keys: &[(LogicalExpression, LogicalExpression)]) -> String {
     format!(" [hash join: {}]", keys.join(", "))
 }
 
+/// The text of a plan as EXPLAIN and PROFILE show it: without the control characters of [`STAR`] and
+/// [`HIDDEN_COLUMN`].
+pub(crate) fn without_marks(text: &str) -> String {
+    (text.replace(STAR, "*")).replace(['\u{1}', '\u{2}'], " ")
+}
+
 /// Format a logical expression compactly for EXPLAIN output.
 fn fmt_expr(expr: &LogicalExpression) -> String {
     match expr {
-        // No control character of a `HIDDEN_COLUMN`
-        LogicalExpression::Variable(name) => name.replace(['\u{1}', '\u{2}'], " "),
+        LogicalExpression::Variable(name) => name.clone(),
         LogicalExpression::Property { variable, property } => format!("{variable}.{property}"),
         LogicalExpression::MapAccess { base, key } => format!("{}.{key}", fmt_expr(base)),
         LogicalExpression::Literal(val) => format!("{val}"),
@@ -3134,6 +3139,11 @@ impl Callee {
 }
 
 impl LogicalExpression {
+    /// Whether this is the `*` of a `RETURN *`, not a variable of that name.
+    pub(crate) fn is_star(&self) -> bool {
+        matches!(self, Self::Variable(name) if name == STAR)
+    }
+
     /// A call of `function` the planner or a translator makes itself (a
     /// label in a pattern becomes `hasLabel`), named by the function's name.
     #[must_use]
@@ -3576,8 +3586,8 @@ pub struct CreateOp {
     /// Input operator; `None` for a clause that starts the statement, which
     /// runs once.
     pub input: Option<Box<LogicalOperator>>,
-    /// The MERGE pattern the elements create, claimed for each row before
-    /// they are created: set on the create branch of a MERGE, `None` for an
+    /// The MERGE pattern the elements create, claimed for each row once they
+    /// are created: set on the create branch of a MERGE, `None` for an
     /// INSERT or CREATE. Shared, as a cached plan is cloned for each run.
     pub claim: Option<std::sync::Arc<PatternClaim>>,
 }
@@ -4795,6 +4805,13 @@ pub struct ReturnOp {
     pub distinct: bool,
     /// Input operator.
     pub input: Box<LogicalOperator>,
+}
+
+impl ReturnOp {
+    /// Whether it returns every column (`RETURN *`).
+    pub(crate) fn is_star(&self) -> bool {
+        self.items.iter().any(|item| item.expression.is_star())
+    }
 }
 
 /// A single return item.
@@ -7728,7 +7745,7 @@ mod tests {
             call(vec![item("b")]).bound_variables(None),
             Some(HashSet::from(["a".to_string(), "b".to_string()]))
         );
-        assert_eq!(call(vec![item("*")]).bound_variables(None), None);
+        assert_eq!(call(vec![item(STAR)]).bound_variables(None), None);
     }
 
     /// A procedure call adds the names it yields, also under the `WHERE` that

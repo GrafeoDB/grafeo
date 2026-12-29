@@ -352,6 +352,12 @@ fn count_shared_scans(plan: &LogicalOperator, shared: &[String], scans: &mut usi
                 .into_iter()
                 .try_for_each(|child| count_shared_scans(child, shared, scans))
         }
+        // The columns a repeated part adds, one row for each, and none that the join matches on
+        LogicalOperator::Project(project) if project.pass_through_input => {
+            let added = super::Optimizer::extract_projection_aliases(&project.projections);
+            let apart = shared.iter().all(|name| !added.contains(name));
+            apart.then(|| count_shared_scans(&project.input, shared, scans))?
+        }
         _ => None,
     }
 }

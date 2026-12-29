@@ -23,6 +23,7 @@ use grafeo_core::execution::operators::{BuiltinFunction, FilterExpression, Volat
 use grafeo_core::execution::operators::{
     ExecutionPathMode, ExecutionPathSelection, ExecutionPathStep, JoinCondition, JoinedRowCondition,
 };
+use std::collections::HashSet;
 
 impl super::Planner {
     /// Plans a CREATE NODE operator (Gremlin `addV`, a GraphQL mutation): a
@@ -87,9 +88,7 @@ impl super::Planner {
 
     /// Builds the [`CreateOperator`] of `elements` over the planned `input`;
     /// a clause that starts the statement (no input) runs once, for a single
-    /// row. With a MERGE's `claim`, the elements' properties read the input
-    /// columns only (a MERGE pattern's values come from the row before it),
-    /// and the operator claims the pattern before it creates.
+    /// row. With a MERGE's `claim`, the operator claims the pattern it created.
     #[inline(never)]
     fn build_creation(
         &self,
@@ -116,15 +115,6 @@ impl super::Planner {
         // For a claim only: the step each element became, by element (a
         // plain CREATE fills nothing here).
         let mut element_steps: Vec<(usize, usize)> = Vec::new();
-        // How many columns the properties read: the input's only for a
-        // MERGE's create branch, else the row so far.
-        let readable = |columns: &[String]| {
-            if claim.is_some() {
-                input_width
-            } else {
-                columns.len()
-            }
-        };
         for (index, element) in elements.iter().enumerate() {
             match element {
                 CreateElement::Node {
@@ -140,8 +130,7 @@ impl super::Planner {
                     {
                         continue;
                     }
-                    let properties =
-                        self.row_property_sources(properties, &columns[..readable(&columns)])?;
+                    let properties = self.row_property_sources(properties, &columns)?;
                     positions.entry(variable.clone()).or_insert(columns.len());
                     columns.push(variable.clone());
                     if claim.is_some() {
@@ -158,8 +147,7 @@ impl super::Planner {
                 } => {
                     let from_column = column_of(&positions, from_variable, "Source")?;
                     let to_column = column_of(&positions, to_variable, "Target")?;
-                    let properties =
-                        self.row_property_sources(properties, &columns[..readable(&columns)])?;
+                    let properties = self.row_property_sources(properties, &columns)?;
                     if claim.is_some() {
                         element_steps.push((index, steps.len()));
                     }
@@ -188,8 +176,20 @@ impl super::Planner {
             .with_search_store(Arc::clone(&self.store))
             .with_session_context(self.session_context.clone());
         if let Some(claim) = claim {
-            let sources = claim_sources(claim, elements, &columns[..input_width], &element_steps)?;
-            operator = operator.with_claim(sources);
+            let input = &columns[..input_width];
+            let sources = claim_sources(claim, elements, input, &element_steps)?;
+            // The values that read an element the MERGE creates
+            let mut unclaimed = HashSet::new();
+            for &(element, step) in &element_steps {
+                for (place, (_, value)) in elements[element].properties().iter().enumerate() {
+                    let mut read = HashSet::new();
+                    let known = super::subquery::expression_names(value, &mut read);
+                    if !known || read.iter().any(|name| !input.contains(name)) {
+                        unclaimed.insert((step, place));
+                    }
+                }
+            }
+            operator = operator.with_claim(sources, unclaimed);
         }
         Ok((Box::new(operator), columns))
     }

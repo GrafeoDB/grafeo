@@ -1223,6 +1223,8 @@ print(f"Total: {usage['total_bytes']} bytes")
 print(f"Store: {usage['store']['total_bytes']} bytes")
 ```
 
+Each text and vector index in `indexes` has an `item_count`. For an index not searched since the database was opened, it is the number at the first `memory_usage()` call and may be older than the last writes; that first call reads the property of a text index from the file.
+
 ### schema()
 
 Get schema information: the labels, edge types and property keys the data holds, each sorted by name. A label no node has any more, an edge type with no edge left and a property key nothing holds are left out. Returns a dict with keys:

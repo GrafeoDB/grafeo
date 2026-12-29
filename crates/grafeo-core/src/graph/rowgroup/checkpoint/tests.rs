@@ -21,6 +21,8 @@ use crate::graph::apply::{GraphBackend, Writer};
 use crate::graph::conformance::{
     Reader, Rng, Tx, committed, image, labels, next_epoch, people, properties, random_write,
 };
+#[cfg(feature = "testing-residency")]
+use crate::graph::rowgroup::section::batches;
 use crate::graph::rowgroup::section::{LPG_SECTION_VERSION, assert_streams, write_lpg_snapshot};
 use crate::graph::rowgroup::{ROWS_PER_GROUP, RowGroupStore};
 
@@ -1551,6 +1553,64 @@ fn seeded_checkpoints_read_back_whatever_leaves_the_history() {
         }
     }
     assert!(reused >= 900, "{reused} checkpoints reused chunks");
+}
+
+/// A full copy from a file whose parts all leave memory between any two
+/// batches, with and without history: it reads them again, and writes what it
+/// writes of a store that keeps them.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_copy_reads_again_what_leaves_memory_between_two_batches() {
+    let caps = ChunkCaps {
+        max_rows: 16,
+        max_bytes: 400,
+    };
+    for seed in 1..=12_u64 {
+        let root = Arc::new(RowGroupStore::new());
+        root.set_keeps_history(true);
+        people(&*root).unwrap();
+        let start = root.current_epoch();
+        let mut rng = Rng::new(seed);
+        for transaction in 0..10 {
+            let mut tx = Tx::begin(&*root, 100 + transaction);
+            for _ in 0..8 {
+                random_write(&mut tx, &mut rng).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        for from in [None, Some(start)] {
+            let first = checkpoint_with(&root, None, 1, caps, from).image;
+            let copy = |batch, leaves: bool| {
+                let store = Arc::new(opened(RowGroupStore::new(), &first, caps, from));
+                store.set_keeps_history(from.is_some());
+                let evicted = Arc::clone(&store);
+                let step = move || {
+                    if leaves {
+                        evicted.drop_every_part();
+                    }
+                };
+                let (image, _) = batches::with(batch, || {
+                    batches::between(step, || checkpoint_with(&store, None, 2, caps, from).image)
+                });
+                let counts = store.residency_counts();
+                (image.metas, image.bytes, counts.parts_evicted)
+            };
+            let kept = copy(batches::AT_ONCE, false);
+            let read_again = copy((1, usize::MAX), true);
+            let what = format!("seed {seed}, history from {from:?}");
+            // A store whose rows are all deleted has no part to evict.
+            let chunks = kept.0.iter().filter(|meta| is_data(meta)).count() as u64;
+            assert!(
+                read_again.2 >= chunks,
+                "{what}: {} parts left",
+                read_again.2
+            );
+            assert!(
+                (&read_again.0, &read_again.1) == (&kept.0, &kept.1),
+                "{what}: other chunks"
+            );
+        }
+    }
 }
 
 /// With caps whose row count does not divide the store's row groups, a file

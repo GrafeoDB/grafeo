@@ -183,7 +183,7 @@ results = db.mmr_search("Doc", "emb", query=[0.1, 0.2, 0.3], k=5,
 Features:
 - HNSW index with O(log n) approximate nearest neighbor search
 - Distance metrics: cosine, euclidean, dot product, manhattan
-- Quantization: scalar (4x), binary (32x), product (8-32x) compression
+- Quantizers that turn a vector into a code: scalar (4x smaller), binary (32x), product (8-32x); a vector index holds no copy of the vectors, so its quantization setting does not make it smaller
 - SIMD acceleration: AVX2, SSE, NEON
 - Filtered search with property equality filters (pre-filter via ID allowlist)
 - MMR (Maximal Marginal Relevance) for diverse retrieval

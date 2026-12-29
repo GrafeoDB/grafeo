@@ -57,5 +57,9 @@ pub use value::{
 pub use value_type::ValueType;
 pub use zoned_datetime::ZonedDatetime;
 
+/// What a plan has where a query says `*`: all variables, all properties or a whole map. The control
+/// character keeps it apart from any name a person writes.
+pub const STAR: &str = "*\u{1}";
+
 // Re-export ArcStr so downstream crates don't need a direct arcstr dependency.
 pub use arcstr::ArcStr;

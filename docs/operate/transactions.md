@@ -205,8 +205,8 @@ def withdraw(db, account, amount):
 
 ### MERGE and concurrent transactions
 
-Two transactions that `MERGE` the same pattern do not both create it: a MERGE that finds no match claims its
-pattern before it creates it. Values under a `UNIQUE`, `PRIMARY KEY` or `NODE KEY` constraint are claimed the same
+Two transactions that `MERGE` the same pattern do not both create it: a MERGE that finds no match claims the
+pattern it creates. Values under a `UNIQUE`, `PRIMARY KEY` or `NODE KEY` constraint are claimed the same
 way. Of two open transactions that claim one pattern or key value, the one that began first wins, and the other
 fails with the retryable `GRAFEO-T001`:
 

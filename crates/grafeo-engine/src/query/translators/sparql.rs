@@ -159,8 +159,6 @@ fn explain_after_prologue(query: &str) -> Option<String> {
 
 /// Translator from SPARQL AST to LogicalPlan.
 struct SparqlTranslator {
-    /// Prefix mappings for IRI resolution.
-    prefixes: HashMap<String, String>,
     /// The base IRI, for the `IRI` function: the parser resolved the IRIs of the query.
     base: Option<String>,
     /// The prefix of the labels of the blank nodes `INSERT DATA` writes, made when the first
@@ -438,11 +436,6 @@ fn reads_a_triple(pattern: &ast::GraphPattern) -> bool {
 impl SparqlTranslator {
     fn new() -> Self {
         Self {
-            // The predefined prefixes, which a query's PREFIX redefines.
-            prefixes: sparql::PREDEFINED_PREFIXES
-                .iter()
-                .map(|(prefix, namespace)| ((*prefix).to_string(), (*namespace).to_string()))
-                .collect(),
             base: None,
             data_blank_prefix: None,
             solution: None,
@@ -461,11 +454,6 @@ impl SparqlTranslator {
         // Process prologue
         if let Some(base) = &query.base {
             self.base = Some(base.as_str().to_string());
-        }
-
-        for prefix in &query.prefixes {
-            self.prefixes
-                .insert(prefix.prefix.clone(), prefix.namespace.as_str().to_string());
         }
 
         // Translate query form
@@ -843,7 +831,7 @@ impl SparqlTranslator {
             let subject = self.translate_data_term(&tp.subject)?;
             // CONSTRUCT templates use simple predicates (IRIs/variables), not paths
             let predicate = match &tp.predicate {
-                ast::PropertyPath::Predicate(iri) => TripleComponent::Iri(self.resolve_iri(iri)),
+                ast::PropertyPath::Predicate(iri) => TripleComponent::Iri(iri.as_str().to_string()),
                 ast::PropertyPath::Variable(name) => TripleComponent::Variable(name.clone()),
                 ast::PropertyPath::RdfType => TripleComponent::Iri(
                     "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
@@ -880,7 +868,7 @@ impl SparqlTranslator {
         for resource in &describe.resources {
             let (subject, bound) = match resource {
                 ast::VariableOrIri::Iri(iri) => {
-                    let iri = self.resolve_iri(iri);
+                    let iri = iri.as_str().to_string();
                     (
                         TripleComponent::Iri(iri.clone()),
                         LogicalExpression::Literal(iri_term(&iri)),
@@ -1145,7 +1133,7 @@ impl SparqlTranslator {
             )));
         }
 
-        let default_graph = with_graph.as_ref().map(|g| self.resolve_iri(g));
+        let default_graph = with_graph.as_ref().map(|g| g.as_str().to_string());
 
         // WITH <g> makes <g> the default graph of the WHERE clause (SPARQL 1.1
         // Update 3.1.3). Redirect the dataset while translating WHERE, then
@@ -1229,8 +1217,8 @@ impl SparqlTranslator {
         destination: Option<&ast::Iri>,
     ) -> Result<LogicalPlan> {
         Ok(LogicalPlan::new(LogicalOperator::LoadGraph(LoadGraphOp {
-            source: self.resolve_iri(source),
-            destination: destination.map(|d| self.resolve_iri(d)),
+            source: source.as_str().to_string(),
+            destination: destination.map(|d| d.as_str().to_string()),
             silent,
         })))
     }
@@ -1254,7 +1242,7 @@ impl SparqlTranslator {
     fn translate_graphs_target(&self, target: &ast::GraphTarget) -> RdfGraphTarget {
         match target {
             ast::GraphTarget::Default => RdfGraphTarget::Default,
-            ast::GraphTarget::Named(iri) => RdfGraphTarget::Named(self.resolve_iri(iri)),
+            ast::GraphTarget::Named(iri) => RdfGraphTarget::Named(iri.as_str().to_string()),
             ast::GraphTarget::AllNamed => RdfGraphTarget::AllNamed,
             ast::GraphTarget::All => RdfGraphTarget::All,
         }
@@ -1263,7 +1251,7 @@ impl SparqlTranslator {
     fn translate_create(&mut self, silent: bool, graph: &ast::Iri) -> Result<LogicalPlan> {
         Ok(LogicalPlan::new(LogicalOperator::CreateGraph(
             CreateGraphOp {
-                graph: self.resolve_iri(graph),
+                graph: graph.as_str().to_string(),
                 silent,
             },
         )))
@@ -1313,7 +1301,7 @@ impl SparqlTranslator {
     fn translate_graph_target(&self, target: &ast::GraphTarget) -> Result<Option<String>> {
         match target {
             ast::GraphTarget::Default => Ok(None),
-            ast::GraphTarget::Named(iri) => Ok(Some(self.resolve_iri(iri))),
+            ast::GraphTarget::Named(iri) => Ok(Some(iri.as_str().to_string())),
             ast::GraphTarget::AllNamed | ast::GraphTarget::All => {
                 Err(Error::from(QueryError::new(
                     QueryErrorKind::Semantic,
@@ -1326,7 +1314,7 @@ impl SparqlTranslator {
     fn resolve_variable_or_iri(&self, var_or_iri: &ast::VariableOrIri) -> String {
         match var_or_iri {
             ast::VariableOrIri::Variable(name) => format!("?{}", name),
-            ast::VariableOrIri::Iri(iri) => self.resolve_iri(iri),
+            ast::VariableOrIri::Iri(iri) => iri.as_str().to_string(),
         }
     }
 
@@ -1508,7 +1496,7 @@ impl SparqlTranslator {
         pattern: &ast::GraphPattern,
         iri: &ast::Iri,
     ) -> Result<LogicalOperator> {
-        let iri = self.resolve_iri(iri);
+        let iri = iri.as_str().to_string();
         self.graph_context_stack
             .push(TripleComponent::Iri(iri.clone()));
         let outer_unit = self.graph_unit.take();
@@ -1953,7 +1941,7 @@ impl SparqlTranslator {
     fn translate_triple_term(&mut self, term: &ast::TripleTerm) -> Result<TripleComponent> {
         match term {
             ast::TripleTerm::Variable(name) => Ok(TripleComponent::Variable(name.clone())),
-            ast::TripleTerm::Iri(iri) => Ok(TripleComponent::Iri(self.resolve_iri(iri))),
+            ast::TripleTerm::Iri(iri) => Ok(TripleComponent::Iri(iri.as_str().to_string())),
             ast::TripleTerm::Literal(lit) => Ok(TripleComponent::Literal(self.literal_value(lit))),
             ast::TripleTerm::BlankNode(bnode) => {
                 // Treat blank nodes as variables, scoped by query_id
@@ -2028,7 +2016,7 @@ impl SparqlTranslator {
 
     fn translate_property_path(&mut self, path: &ast::PropertyPath) -> Result<TripleComponent> {
         match path {
-            ast::PropertyPath::Predicate(iri) => Ok(TripleComponent::Iri(self.resolve_iri(iri))),
+            ast::PropertyPath::Predicate(iri) => Ok(TripleComponent::Iri(iri.as_str().to_string())),
             ast::PropertyPath::Variable(name) => Ok(TripleComponent::Variable(name.clone())),
             ast::PropertyPath::RdfType => Ok(TripleComponent::Iri(
                 "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
@@ -2047,9 +2035,7 @@ impl SparqlTranslator {
 
             // A constant is the exact term written: an IRI, or a literal with
             // its lexical form and its datatype or language tag.
-            ast::Expression::Iri(iri) => {
-                Ok(LogicalExpression::Literal(iri_term(&self.resolve_iri(iri))))
-            }
+            ast::Expression::Iri(iri) => Ok(LogicalExpression::Literal(iri_term(iri.as_str()))),
             ast::Expression::Literal(lit) => {
                 Ok(LogicalExpression::Literal(self.literal_value(lit)))
             }
@@ -2270,7 +2256,7 @@ impl SparqlTranslator {
     fn translate_function_name(&self, func: &ast::FunctionName) -> String {
         match func {
             ast::FunctionName::BuiltIn(builtin) => format!("{:?}", builtin).to_uppercase(),
-            ast::FunctionName::Custom(iri) => self.resolve_iri(iri),
+            ast::FunctionName::Custom(iri) => iri.as_str().to_string(),
         }
     }
 
@@ -2869,33 +2855,13 @@ impl SparqlTranslator {
         }
     }
 
-    fn resolve_iri(&self, iri: &ast::Iri) -> String {
-        let iri_str = iri.as_str();
-
-        // Check if it's a prefixed name
-        if let Some(colon_pos) = iri_str.find(':') {
-            let prefix = &iri_str[..colon_pos];
-            let local = &iri_str[colon_pos + 1..];
-
-            if let Some(namespace) = self.prefixes.get(prefix) {
-                return format!("{}{}", namespace, local);
-            }
-        }
-
-        // Return as-is if no prefix match or already a full IRI
-        iri_str.to_string()
-    }
-
     /// The term of a literal as written: its lexical form with its language
-    /// tag, its datatype (a prefixed name resolved), or neither (a simple
-    /// literal), so `"5"^^xsd:int` stays an `xsd:int` and `"01"` keeps its
-    /// text.
+    /// tag, its datatype, or neither (a simple literal), so `"5"^^xsd:int`
+    /// stays an `xsd:int` and `"01"` keeps its text.
     fn literal_value(&self, lit: &ast::Literal) -> Value {
         let term = match (&lit.language, &lit.datatype) {
             (Some(lang), _) => Term::lang_literal(lit.value.as_str(), lang.as_str()),
-            (None, Some(datatype)) => {
-                Term::typed_literal(lit.value.as_str(), self.resolve_iri(datatype))
-            }
+            (None, Some(datatype)) => Term::typed_literal(lit.value.as_str(), datatype.as_str()),
             (None, None) => Term::literal(lit.value.as_str()),
         };
         Value::RdfTerm(Arc::new(term))
@@ -2910,7 +2876,7 @@ impl SparqlTranslator {
     /// reads a literal.
     fn data_value_to_value(&self, dv: &ast::DataValue) -> Value {
         match dv {
-            ast::DataValue::Iri(iri) => iri_term(&self.resolve_iri(iri)),
+            ast::DataValue::Iri(iri) => iri_term(iri.as_str()),
             ast::DataValue::Literal(lit) => self.literal_value(lit),
         }
     }
@@ -2966,9 +2932,7 @@ impl SparqlTranslator {
                 .map(|iri| LogicalExpression::Binary {
                     left: Box::new(LogicalExpression::Variable(pred_var.clone())),
                     op: BinaryOp::Ne,
-                    right: Box::new(LogicalExpression::Literal(iri_term(
-                        &translator.resolve_iri(iri),
-                    ))),
+                    right: Box::new(LogicalExpression::Literal(iri_term(iri.as_str()))),
                 })
                 .collect();
 
@@ -3009,7 +2973,7 @@ impl SparqlTranslator {
             crate::query::plan::PropertyPathOp {
                 subject: self.translate_triple_term(&triple.subject)?,
                 object: self.translate_triple_term(&triple.object)?,
-                path: self.translate_path_step(inner_path)?,
+                path: Self::translate_path_step(inner_path)?,
                 zero_length,
                 repeats,
                 graph: self.graph_context_stack.last().cloned(),
@@ -3019,26 +2983,25 @@ impl SparqlTranslator {
     }
 
     fn translate_path_step(
-        &self,
         path: &ast::PropertyPath,
     ) -> Result<grafeo_core::execution::operators::PathStep> {
         use grafeo_core::execution::operators::PathStep;
         match path {
-            ast::PropertyPath::Predicate(iri) => Ok(PathStep::Predicate(self.resolve_iri(iri))),
+            ast::PropertyPath::Predicate(iri) => Ok(PathStep::Predicate(iri.as_str().to_string())),
             ast::PropertyPath::RdfType => Ok(PathStep::Predicate(
                 "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
             )),
             ast::PropertyPath::Inverse(inner) => Ok(PathStep::Inverse(Box::new(
-                self.translate_path_step(inner)?,
+                Self::translate_path_step(inner)?,
             ))),
             ast::PropertyPath::Sequence(paths) => paths
                 .iter()
-                .map(|p| self.translate_path_step(p))
+                .map(Self::translate_path_step)
                 .collect::<Result<Vec<_>>>()
                 .map(PathStep::Sequence),
             ast::PropertyPath::Alternative(paths) => paths
                 .iter()
-                .map(|p| self.translate_path_step(p))
+                .map(Self::translate_path_step)
                 .collect::<Result<Vec<_>>>()
                 .map(PathStep::Alternative),
             _ => Err(Error::from(QueryError::new(
@@ -3107,12 +3070,12 @@ impl SparqlTranslator {
         let default_graphs: Vec<String> = clause
             .default_graphs
             .iter()
-            .map(|iri| self.resolve_iri(iri))
+            .map(|iri| iri.as_str().to_string())
             .collect();
         let named_graphs: Vec<String> = clause
             .named_graphs
             .iter()
-            .map(|iri| self.resolve_iri(iri))
+            .map(|iri| iri.as_str().to_string())
             .collect();
 
         // Only create a restriction if at least one FROM or FROM NAMED is present
@@ -3479,14 +3442,6 @@ mod tests {
     #[test]
     fn test_translator_new() {
         let translator = SparqlTranslator::new();
-        // It starts with the predefined prefixes (rdf, rdfs, xsd, owl, fn).
-        assert_eq!(translator.prefixes.len(), sparql::PREDEFINED_PREFIXES.len());
-        for (prefix, namespace) in sparql::PREDEFINED_PREFIXES {
-            assert_eq!(
-                translator.prefixes.get(prefix).map(String::as_str),
-                Some(namespace)
-            );
-        }
         assert!(translator.base.is_none());
         assert_eq!(translator.anon_counter, 0);
     }

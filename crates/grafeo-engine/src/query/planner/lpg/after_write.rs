@@ -49,6 +49,8 @@ use crate::query::plan::{
 };
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 use crate::query::plan::{BuiltinFunction, Callee};
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+use grafeo_common::types::STAR;
 
 /// What EXPLAIN adds to a clause the planner reads after a write (see
 /// [`reads_after_the_write`]).
@@ -1250,7 +1252,7 @@ impl<'a> Touched<'a> {
                 let entity = entity(&set.variable);
                 self.sets_differ_by_row |= !set.replace
                     && set.properties.iter().any(|(property, value)| {
-                        property == "*"
+                        property == STAR
                             && !matches!(
                                 value,
                                 LogicalExpression::Map(_) | LogicalExpression::Parameter(_)
@@ -1265,7 +1267,7 @@ impl<'a> Touched<'a> {
                 }
                 for (property, value) in &set.properties {
                     match value {
-                        _ if property != "*" => sets(Some(property)),
+                        _ if property != STAR => sets(Some(property)),
                         LogicalExpression::Map(entries) => {
                             for (key, _) in entries {
                                 sets(Some(key));
@@ -1276,7 +1278,7 @@ impl<'a> Touched<'a> {
                 }
                 for (property, value) in &set.properties {
                     // `SET a = b` reads every property of `b`.
-                    self.add_read(value, property == "*");
+                    self.add_read(value, property == STAR);
                 }
             }
             LogicalOperator::AddLabel(add) => {

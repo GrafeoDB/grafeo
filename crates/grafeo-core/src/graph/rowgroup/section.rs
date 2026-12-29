@@ -92,8 +92,9 @@ use super::adjacency::{Adjacency, Adjacent};
 use super::adjacency_chunk;
 use super::bitset::Bitset;
 use super::checkpoint::{CheckpointSnapshot, GraphMarks, Marks};
+use super::column::KeptValues;
 use super::residency::{ChunkRef, ChunkRefs, Missing, PartKind, ReadError};
-use super::versions::Versions;
+use super::versions::{VECTOR_ROWS, Versions};
 use super::{
     ABSENT, Counts, IncomingEdges, Inner, LabelIds, PENDING, ROWS_PER_GROUP, Read, RowGroupStore,
     RowVersion, locate,
@@ -101,9 +102,11 @@ use super::{
 use crate::codec::column_chunk::{
     ChunkCodec, chunk_overhead, decode_column_chunk_bytes, encode_column_chunk, value_bound,
 };
-use crate::codec::{ChunkColumn, RowsChunker, RowsSink};
+use crate::codec::{ChunkColumn, ChunkRoom, RowsChunker, RowsSink};
 use crate::graph::lpg::dictionary::NameDictionary;
 
+#[cfg(test)]
+pub(super) mod batches;
 mod counts;
 mod directory;
 mod lazy;
@@ -528,22 +531,6 @@ fn decode_meta(bytes: &[u8]) -> Result<Meta> {
 
 // ── Writing ─────────────────────────────────────────────────────────
 
-fn column(namespace: ChunkNamespace, column_id: u32) -> ChunkColumn {
-    ChunkColumn {
-        kind: ChunkKind::Column,
-        namespace,
-        column_id,
-    }
-}
-
-fn history_column(namespace: ChunkNamespace, column_id: u32) -> ChunkColumn {
-    ChunkColumn {
-        kind: ChunkKind::History,
-        namespace,
-        column_id,
-    }
-}
-
 /// Whether `stamp` is a commit epoch (not absent, not a transaction's).
 fn committed(stamp: u64) -> bool {
     stamp != ABSENT && stamp & PENDING == 0
@@ -573,6 +560,11 @@ impl Window {
     /// `at`.
     fn has_history(self) -> bool {
         self.from < self.at
+    }
+
+    /// Whether the write of `stamp` is a commit in the window.
+    fn holds(self, stamp: u64) -> bool {
+        committed(stamp) && stamp > self.from && stamp <= self.at
     }
 
     /// The epoch whose state the row of `version` is written in: `at`, or
@@ -613,8 +605,8 @@ impl Window {
     }
 
     /// The history cell of what a chain kept of a row whose state is
-    /// written at `last`: the `[epoch, kept]` of each commit in the window
-    /// up to `last`, oldest first; `None` when there is none.
+    /// written at `last`: the `[epoch, kept]` of each commit up to `last` of
+    /// those in the window, oldest first; `None` when there is none.
     fn chain_cell<'k, T: 'k>(
         self,
         last: u64,
@@ -622,16 +614,70 @@ impl Window {
         cell: impl Fn(&T) -> Value,
     ) -> Option<Value> {
         let entries: Vec<Value> = kept
-            .filter(|(stamp, _)| committed(*stamp) && *stamp > self.from && *stamp <= last)
+            .filter(|(stamp, _)| self.holds(*stamp) && *stamp <= last)
             .map(|(stamp, kept)| list(vec![epoch_cell(stamp), cell(kept)]))
             .collect();
         (!entries.is_empty()).then(|| list(entries))
     }
+
+    /// The history cells of the values of row `row`, whose state is written at
+    /// `last`, by key, from what the chains of its vector kept.
+    fn value_chains(
+        self,
+        last: u64,
+        kept: &KeptValues<'_>,
+        row: usize,
+    ) -> impl Iterator<Item = (u32, Value)> {
+        kept.iter().filter_map(move |(key, kept)| {
+            Some((*key, self.chain_cell(last, kept.of(row), value_cell)?))
+        })
+    }
 }
 
-/// The history cells of one node row: its id, versions, labels and values
-/// by key.
-type NodeHistoryCells = (u64, Option<Value>, Option<Value>, FxHashMap<u32, Value>);
+/// The first of the rows `written`, in one vector: those a batch of history
+/// takes at most.
+fn rows_of_a_vector(written: &[(u64, u64)]) -> &[(u64, u64)] {
+    let vector = |id: u64| id / VECTOR_ROWS as u64;
+    let end = written.partition_point(|(id, _)| vector(*id) == vector(written[0].0));
+    &written[..end]
+}
+
+/// How much one hold of the store's read lock gathers: rows, and bytes of their
+/// values (by [`value_bound`]). A batch takes its first row whatever it comes to.
+#[derive(Debug, Clone, Copy)]
+struct Batch {
+    rows: usize,
+    bytes: usize,
+}
+
+impl Batch {
+    /// Everything at once.
+    const ALL: Self = Self {
+        rows: usize::MAX,
+        bytes: usize::MAX,
+    };
+
+    /// What a write gathers at a time.
+    fn of_a_write() -> Self {
+        #[cfg(test)]
+        if let Some((rows, bytes)) = batches::set() {
+            return Self { rows, bytes };
+        }
+        Self {
+            rows: VECTOR_ROWS,
+            bytes: 4 << 20,
+        }
+    }
+
+    /// Takes a row with `values`; whether another one has room.
+    fn take<'v>(&mut self, values: impl Iterator<Item = &'v Value>) -> bool {
+        self.rows = self.rows.saturating_sub(1);
+        self.bytes = values
+            .map(value_bound)
+            .fold(self.bytes, usize::saturating_sub);
+        self.rows > 0 && self.bytes > 0
+    }
+}
 
 /// A kept value as a history cell holds it: none as null (the store holds
 /// no null, #412 decision Q8).
@@ -744,8 +790,10 @@ impl Inner {
         let Some((group, row)) = self.node(id)? else {
             return Ok(Vec::new());
         };
-        let mut list = Vec::new();
-        for adjacent in group.adjacency(outgoing)?.of(row) {
+        let adjacency = group.adjacency(outgoing)?.of(row);
+        // Most lists are short: the room a Vec takes by itself is more.
+        let mut list = Vec::with_capacity(adjacency.size_hint().1.unwrap_or(0));
+        for adjacent in adjacency {
             let Some((group, row)) = self.edge(adjacent.edge)? else {
                 continue;
             };
@@ -793,75 +841,54 @@ impl Inner {
         Ok(lists)
     }
 
-    /// The history cells of the node rows `written`: each row's versions,
-    /// label and value chains in the window, for the rows with any.
+    /// The history cells of the first of the node rows `written`, a `batch`:
+    /// each row's versions, label and value chains in the window, for the rows
+    /// with any; and how many rows the batch is of.
     fn node_history(
         &self,
         written: &[(u64, u64)],
         window: Window,
-    ) -> std::result::Result<History<NodeHistoryCells>, Missing> {
-        let mut history = History {
-            keys: BTreeSet::new(),
-            cells: Vec::new(),
-        };
-        for &(id, last) in written {
+        mut batch: Batch,
+    ) -> std::result::Result<(usize, RowCells<[Option<Value>; 2]>), Missing> {
+        let (mut rows, mut history) = (0, RowCells::default());
+        let (group, row) = self.node(written[0].0)?.expect("a row it listed");
+        let kept_labels = group.label_updates.by_row(row, |stamp| window.holds(stamp));
+        let kept_values = group.columns.kept_by_row(row, |stamp| window.holds(stamp));
+        for &(id, last) in rows_of_a_vector(written) {
             let (group, row) = self.node(id)?.expect("a row it listed");
             let versions = window.versions_cell(group.version(row)?);
-            let labels = if group.label_updates.is_empty() {
-                None
-            } else {
-                window.chain_cell(last, group.label_updates.kept_stamped(row), |kept| {
-                    labels_cell(kept)
-                })
-            };
-            let values: FxHashMap<u32, Value> = group
-                .columns
-                .keys()
-                .filter_map(|key| {
-                    Some((
-                        key,
-                        window.chain_cell(last, group.columns.kept(key, row), value_cell)?,
-                    ))
-                })
-                .collect();
-            if versions.is_some() || labels.is_some() || !values.is_empty() {
-                history.keys.extend(values.keys());
-                history.cells.push((id, versions, labels, values));
+            let labels = window.chain_cell(last, kept_labels.of(row), |kept| labels_cell(kept));
+            let values = window.value_chains(last, &kept_values, row);
+            rows += 1;
+            if !history.add_history(id, [versions, labels], values, &mut batch)? {
+                break;
             }
         }
-        Ok(history)
+        Ok((rows, history))
     }
 
-    /// The history cells of the edge rows `written`: each row's versions and
-    /// value chains in the window, for the rows with any.
+    /// The history cells of the first of the edge rows `written`, a `batch`:
+    /// each row's versions and value chains in the window, for the rows with
+    /// any; and how many rows the batch is of.
     fn edge_history(
         &self,
         written: &[(u64, u64)],
         window: Window,
-    ) -> std::result::Result<History<EdgeHistoryCells>, Missing> {
-        let mut history = History {
-            keys: BTreeSet::new(),
-            cells: Vec::new(),
-        };
-        for &(id, last) in written {
+        mut batch: Batch,
+    ) -> std::result::Result<(usize, RowCells<[Option<Value>; 1]>), Missing> {
+        let (mut rows, mut history) = (0, RowCells::default());
+        let (group, row) = self.edge(written[0].0)?.expect("a row it listed");
+        let kept_values = group.columns.kept_by_row(row, |stamp| window.holds(stamp));
+        for &(id, last) in rows_of_a_vector(written) {
             let (group, row) = self.edge(id)?.expect("a row it listed");
             let versions = window.versions_cell(group.version(row)?);
-            let values: FxHashMap<u32, Value> = group
-                .columns
-                .keys()
-                .filter_map(|key| {
-                    Some((
-                        key,
-                        window.chain_cell(last, group.columns.kept(key, row), value_cell)?,
-                    ))
-                })
-                .collect();
-            if versions.is_some() || !values.is_empty() {
-                history.keys.extend(values.keys());
-                history.cells.push((id, versions, values));
+            let values = window.value_chains(last, &kept_values, row);
+            rows += 1;
+            if !history.add_history(id, [versions], values, &mut batch)? {
+                break;
             }
         }
-        Ok(history)
+        Ok((rows, history))
     }
 
     /// Refuses a value a file cannot hold: one that nests lists, maps and
@@ -894,99 +921,87 @@ impl Inner {
         )))
     }
 
-    /// Gathers every chunk's cells of one file row group of the node table:
-    /// the rows `written` (each with the epoch its state is written at),
-    /// their labels, values, history and adjacency.
+    /// Gathers the first rows of the node table of `written` (each with the
+    /// epoch its state is written at), a `batch`, in `rows` in place of what
+    /// those held: their labels and values.
     fn gather_node_rows(
         &self,
         graph: &GraphPlan<'_>,
         written: &[(u64, u64)],
-        group_start: u64,
-        window: Window,
-        adjacency: WrittenAdjacency,
-    ) -> std::result::Result<NodeRows, ReadError> {
-        let mut rows = NodeRows {
-            labels: BTreeSet::new(),
-            keys: BTreeSet::new(),
-            cells: Vec::with_capacity(written.len()),
-            history: None,
-            adjacency: Vec::new(),
-        };
+        mut batch: Batch,
+        rows: &mut RowCells<()>,
+    ) -> std::result::Result<(), ReadError> {
+        rows.clear();
         for &(id, last) in written {
             let (group, row) = self.node(id)?.expect("a row it listed");
             let read = Read::At(last);
-            let row_labels = group.labels_at(row, read)?;
-            let values: FxHashMap<u32, Value> = group
-                .columns
-                .row_at(row, read)
-                .filter(|found| !found.as_ref().is_ok_and(|(_, value)| value.is_null()))
-                .collect::<std::result::Result<_, Missing>>()?;
+            let labels = group.labels_at(row, read)?;
+            rows.labels.extend(&labels);
+            rows.row_labels.extend(labels);
+            let values = rows.add_values(group.columns.row_at(row, read))?;
             self.refuse_too_deep(
                 graph.name,
                 "node",
                 id,
                 values.iter().map(|(key, value)| (*key, value)),
             )?;
-            rows.labels.extend(&row_labels);
-            rows.keys.extend(values.keys());
-            rows.cells.push((id, row_labels, values));
-        }
-        if window.has_history() {
-            rows.history = Some(self.node_history(written, window)?);
-        }
-        for (namespace, outgoing) in [
-            (ChunkNamespace::OutgoingAdjacency, true),
-            (ChunkNamespace::IncomingAdjacency, false),
-        ] {
-            if adjacency.holds(outgoing) {
-                rows.adjacency.push((
-                    namespace,
-                    self.written_lists(written, group_start, outgoing, window)?,
-                ));
+            let room = batch.take(values.iter().map(|(_, value)| value));
+            rows.add_row(id, ());
+            if !room {
+                break;
             }
         }
-        Ok(rows)
+        Ok(())
     }
 
-    /// Gathers every chunk's cells of one file row group of the edge table:
-    /// the rows `written`, their ends, type, values and history.
+    /// Gathers the first rows of the edge table of `written`, a `batch`, in
+    /// `rows` in place of what those held: their ends, type and values.
     fn gather_edge_rows(
         &self,
         graph: &GraphPlan<'_>,
         written: &[(u64, u64)],
-        window: Window,
-    ) -> std::result::Result<EdgeRows, ReadError> {
-        let mut rows = EdgeRows {
-            keys: BTreeSet::new(),
-            cells: Vec::with_capacity(written.len()),
-            history: None,
-        };
+        mut batch: Batch,
+        rows: &mut RowCells<(u64, u64, u32)>,
+    ) -> std::result::Result<(), ReadError> {
+        rows.clear();
         for &(id, last) in written {
             let (group, row) = self.edge(id)?.expect("a row it listed");
-            let values: FxHashMap<u32, Value> = group
-                .columns
-                .row_at(row, Read::At(last))
-                .filter(|found| !found.as_ref().is_ok_and(|(_, value)| value.is_null()))
-                .collect::<std::result::Result<_, Missing>>()?;
+            let values = rows.add_values(group.columns.row_at(row, Read::At(last)))?;
             self.refuse_too_deep(
                 graph.name,
                 "edge",
                 id,
                 values.iter().map(|(key, value)| (*key, value)),
             )?;
-            rows.keys.extend(values.keys());
-            rows.cells.push((id, group.ends(row)?, values));
+            let room = batch.take(values.iter().map(|(_, value)| value));
+            rows.add_row(id, group.ends(row)?);
+            if !room {
+                break;
+            }
         }
-        if window.has_history() {
-            rows.history = Some(self.edge_history(written, window)?);
+        Ok(())
+    }
+
+    /// Gathers the first rows of `written`, a `batch`, in `rows` in place of
+    /// what those held.
+    fn gather_rows(
+        &self,
+        graph: &GraphPlan<'_>,
+        written: &[(u64, u64)],
+        batch: Batch,
+        rows: &mut TableRows,
+    ) -> std::result::Result<(), ReadError> {
+        match rows {
+            TableRows::Nodes(rows) => self.gather_node_rows(graph, written, batch, rows),
+            TableRows::Edges(rows) => self.gather_edge_rows(graph, written, batch, rows),
         }
-        Ok(rows)
     }
 
     /// Gathers what one file row group of a table (`node_table`, or the edge
     /// table) is written from, reusing what it can of the image the
     /// checkpoint follows (see the `checkpoint` module), with the rows the
-    /// new image holds of it.
+    /// new image holds of it. The rows of a group written whole are gathered
+    /// as they are written (see [`FileGroup::write_rows`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the row group, its marks and what the followed image holds of it"
@@ -1023,8 +1038,8 @@ impl Inner {
                 }
                 Decision::Cuts(marks) => {
                     if let Some(held) = Held::of(node_table, reusable.previous, indices, marks) {
-                        let mut parts = self
-                            .gather_cuts(graph, &held, marks, written, file_group, window, caps)?;
+                        let mut parts =
+                            self.gather_cuts(graph, &held, marks, written, file_group, caps)?;
                         self.gather_adjacency(
                             &held,
                             marks,
@@ -1040,18 +1055,7 @@ impl Inner {
                 Decision::Write => {}
             }
         }
-        let gathered = Gathered::Rows(if node_table {
-            TableRows::Nodes(self.gather_node_rows(
-                graph,
-                written,
-                group_start,
-                window,
-                adjacency,
-            )?)
-        } else {
-            TableRows::Edges(self.gather_edge_rows(graph, written, window)?)
-        });
-        Ok((gathered, rows))
+        Ok((Gathered::Whole, rows))
     }
 
     /// What a changed file row group is written from, a cut of the followed
@@ -1059,10 +1063,6 @@ impl Inner {
     /// territory no row came or went the chunks of the marked columns over the
     /// same rows, and its others reused; every run of other cuts anew, from
     /// the rows of their territories.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the row group, its marks and what the followed image holds of it"
-    )]
     fn gather_cuts(
         &self,
         graph: &GraphPlan<'_>,
@@ -1070,7 +1070,6 @@ impl Inner {
         marks: &Marks,
         written: &[(u64, u64)],
         file_group: u64,
-        window: Window,
         caps: ChunkCaps,
     ) -> std::result::Result<Vec<Part>, ReadError> {
         let group_start = file_group * u64::from(caps.max_rows);
@@ -1109,12 +1108,18 @@ impl Inner {
             kept.push(own);
             territories.push(rows);
         }
+        if kept.iter().all(Option::is_none) {
+            // No neighbour to see whether the rows fit in one with.
+            return Ok(vec![Part::Whole]);
+        }
         // The rows of the cuts written anew, and of the kept ones beside them
         // that were read to see whether they fit in one with them.
         let mut gathered: Vec<Option<TableRows>> = (0..count).map(|_| None).collect();
         let gather = |gathered: &mut Vec<Option<TableRows>>, at: usize| {
             if gathered[at].is_none() {
-                gathered[at] = Some(self.gather_rows(graph, held, territories[at], window)?);
+                let mut rows = TableRows::new(held.node_table);
+                self.gather_rows(graph, territories[at], Batch::ALL, &mut rows)?;
+                gathered[at] = Some(rows);
             }
             Ok::<_, ReadError>(())
         };
@@ -1204,27 +1209,6 @@ impl Inner {
         }
         parts.extend(run.map(Part::Rows));
         Ok(parts)
-    }
-
-    /// The rows `rows` of a table, without their history and adjacency.
-    fn gather_rows(
-        &self,
-        graph: &GraphPlan<'_>,
-        held: &Held<'_>,
-        rows: &[(u64, u64)],
-        window: Window,
-    ) -> std::result::Result<TableRows, ReadError> {
-        Ok(if held.node_table {
-            TableRows::Nodes(self.gather_node_rows(
-                graph,
-                rows,
-                0,
-                window,
-                WrittenAdjacency::None,
-            )?)
-        } else {
-            TableRows::Edges(self.gather_edge_rows(graph, rows, window)?)
-        })
     }
 
     /// The chunks of the cut of `length` rows from `start`, whose rows `rows`
@@ -1625,61 +1609,127 @@ fn decide<'m>(
 
 // ── Gathered, then written ──────────────────────────────────────────
 
-/// The history cells of one file row group's rows, and the property keys
-/// they hold chains of.
-struct History<C> {
-    keys: BTreeSet<u32>,
-    cells: Vec<C>,
-}
-
-/// The history cells of one edge row: its id, versions and values by key.
-type EdgeHistoryCells = (u64, Option<Value>, FxHashMap<u32, Value>);
-
-/// What one file row group of the node table is written from: the labels
-/// and keys its rows have, each row's labels and values, the history and
-/// the adjacency lists of each direction written.
-struct NodeRows {
+/// Rows of one table, gathered together: the labels of all rows in one list and
+/// their values in another, so no row holds memory of its own and the next
+/// batch takes the room of the last.
+#[derive(Default)]
+struct RowCells<F> {
+    /// The labels and the property keys the rows have.
     labels: BTreeSet<u32>,
     keys: BTreeSet<u32>,
-    cells: Vec<(u64, Vec<u32>, FxHashMap<u32, Value>)>,
-    history: Option<History<NodeHistoryCells>>,
-    adjacency: Vec<(ChunkNamespace, Vec<(u32, Vec<Adjacent>)>)>,
+    /// Row after row, each row's values by ascending key.
+    row_labels: Vec<u32>,
+    values: Vec<(u32, Value)>,
+    /// Each row's id, what it has of the columns before the labels' and keys',
+    /// and where its labels and its values end in the lists.
+    rows: Vec<(u64, F, usize, usize)>,
 }
 
-/// What one file row group of the edge table is written from.
-struct EdgeRows {
-    keys: BTreeSet<u32>,
-    cells: Vec<(u64, (u64, u64, u32), FxHashMap<u32, Value>)>,
-    history: Option<History<EdgeHistoryCells>>,
+impl<F> RowCells<F> {
+    /// Takes the rows out and keeps their room.
+    fn clear(&mut self) {
+        self.labels.clear();
+        self.keys.clear();
+        self.row_labels.clear();
+        self.values.clear();
+        self.rows.clear();
+    }
+
+    /// Where the labels and the values of the rows before `at` end.
+    fn ends_before(&self, at: usize) -> (usize, usize) {
+        at.checked_sub(1)
+            .map_or((0, 0), |at| (self.rows[at].2, self.rows[at].3))
+    }
+
+    /// Adds the values of the next row but the nulls, and returns them.
+    fn add_values(
+        &mut self,
+        values: impl Iterator<Item = std::result::Result<(u32, Value), Missing>>,
+    ) -> std::result::Result<&[(u32, Value)], Missing> {
+        let (_, start) = self.ends_before(self.rows.len());
+        for value in values {
+            let (key, value) = value?;
+            if !value.is_null() {
+                self.values.push((key, value));
+            }
+        }
+        let own = &mut self.values[start..];
+        own.sort_unstable_by_key(|(key, _)| *key);
+        self.keys.extend(own.iter().map(|(key, _)| *key));
+        Ok(own)
+    }
+
+    /// Ends row `id`: the labels and values added since the row before are its.
+    fn add_row(&mut self, id: u64, fixed: F) {
+        self.rows
+            .push((id, fixed, self.row_labels.len(), self.values.len()));
+    }
+
+    /// Adds `rows`, which come after its own.
+    fn append(&mut self, rows: Self) {
+        let (labels, values) = (self.row_labels.len(), self.values.len());
+        self.labels.extend(rows.labels);
+        self.keys.extend(rows.keys);
+        self.row_labels.extend(rows.row_labels);
+        self.values.extend(rows.values);
+        self.rows.extend(
+            rows.rows
+                .into_iter()
+                .map(|(id, fixed, own, last)| (id, fixed, labels + own, values + last)),
+        );
+    }
 }
 
-/// The rows of one table: a file row group whole, or a run of its cuts.
+impl<const FIXED: usize> RowCells<[Option<Value>; FIXED]> {
+    /// Adds the history of a row of `batch`, if it has any: the cells of the
+    /// columns before the keys' (its versions, a node's labels) and its value
+    /// chains by key. Returns whether the batch has room for another row.
+    fn add_history(
+        &mut self,
+        id: u64,
+        fixed: [Option<Value>; FIXED],
+        values: impl Iterator<Item = (u32, Value)>,
+        batch: &mut Batch,
+    ) -> std::result::Result<bool, Missing> {
+        let values = self.add_values(values.map(Ok))?;
+        let own = values.iter().map(|(_, value)| value);
+        let room = batch.take(fixed.iter().flatten().chain(own));
+        if fixed.iter().any(Option::is_some) || !values.is_empty() {
+            self.add_row(id, fixed);
+        }
+        Ok(room)
+    }
+}
+
+/// Rows of one table to write, an edge's with its ends and type: a batch of a
+/// file row group, or a run of its cuts.
 enum TableRows {
-    Nodes(NodeRows),
-    Edges(EdgeRows),
+    Nodes(RowCells<()>),
+    Edges(RowCells<(u64, u64, u32)>),
 }
 
 impl TableRows {
+    fn new(node_table: bool) -> Self {
+        if node_table {
+            Self::Nodes(RowCells::default())
+        } else {
+            Self::Edges(RowCells::default())
+        }
+    }
+
     /// Adds `rows`, which come after its own, of the same table.
     fn append(&mut self, rows: Self) {
         match (self, rows) {
-            (Self::Nodes(own), Self::Nodes(rows)) => {
-                own.labels.extend(rows.labels);
-                own.keys.extend(rows.keys);
-                own.cells.extend(rows.cells);
-            }
-            (Self::Edges(own), Self::Edges(rows)) => {
-                own.keys.extend(rows.keys);
-                own.cells.extend(rows.cells);
-            }
+            (Self::Nodes(own), Self::Nodes(rows)) => own.append(rows),
+            (Self::Edges(own), Self::Edges(rows)) => own.append(rows),
             _ => unreachable!("rows of two tables"),
         }
     }
 
     fn len(&self) -> usize {
         match self {
-            Self::Nodes(rows) => rows.cells.len(),
-            Self::Edges(rows) => rows.cells.len(),
+            Self::Nodes(rows) => rows.rows.len(),
+            Self::Edges(rows) => rows.rows.len(),
         }
     }
 
@@ -1691,44 +1741,32 @@ impl TableRows {
         };
         match self {
             Self::Nodes(rows) => {
-                let (id, labels, values) = &rows.cells[at];
+                let (labels, values) = rows.ends_before(at);
+                let (id, (), labels_end, values_end) = &rows.rows[at];
                 add(
                     ChunkNamespace::NodeStructure,
                     COLUMN_EXISTS,
                     &Value::Bool(true),
                 );
-                for label in labels {
+                for label in &rows.row_labels[labels..*labels_end] {
                     add(ChunkNamespace::NodeLabels, *label, &Value::Bool(true));
                 }
-                for (key, value) in values {
+                for (key, value) in &rows.values[values..*values_end] {
                     add(ChunkNamespace::NodeProperties, *key, value);
                 }
                 *id
             }
             Self::Edges(rows) => {
-                let (id, _, values) = &rows.cells[at];
+                let (_, values) = rows.ends_before(at);
+                let (id, _, _, values_end) = &rows.rows[at];
                 for column in [COLUMN_SOURCE, COLUMN_TARGET, COLUMN_EDGE_TYPE] {
                     add(ChunkNamespace::EdgeStructure, column, &Value::Int64(0));
                 }
-                for (key, value) in values {
+                for (key, value) in &rows.values[values..*values_end] {
                     add(ChunkNamespace::EdgeProperties, *key, value);
                 }
                 *id
             }
-        }
-    }
-
-    /// Writes every chunk of them, in the file row group from `group_start`.
-    fn write(
-        self,
-        graph_id: u32,
-        group_start: u64,
-        caps: ChunkCaps,
-        sink: &mut GraphSink<'_>,
-    ) -> Result<()> {
-        match self {
-            Self::Nodes(rows) => write_node_rows(rows, graph_id, group_start, caps, sink),
-            Self::Edges(rows) => write_edge_rows(rows, graph_id, group_start, caps, sink),
         }
     }
 }
@@ -1788,6 +1826,8 @@ struct GraphSink<'s> {
     reusable: Option<Reusable<'s>>,
     zones: Zones,
     lists: Lists,
+    /// What the last row group was written in, for the next.
+    room: ChunkRoom,
 }
 
 impl RowsSink for GraphSink<'_> {
@@ -1872,6 +1912,8 @@ enum Part {
     Cut(Cut),
     /// The rows of a run of cuts, cut anew.
     Rows(TableRows),
+    /// Every row, cut anew: no cut is kept.
+    Whole,
     /// The adjacency lists of one direction, written anew.
     Adjacency(ChunkNamespace, Vec<(u32, Vec<Adjacent>)>),
     /// The rows (offsets) the store has of the cut whose first chunk is
@@ -1886,38 +1928,61 @@ enum Part {
 enum Gathered {
     /// The chunks of the followed image, as they are.
     Reuse(Vec<usize>),
-    /// The rows, written whole.
-    Rows(TableRows),
+    /// Every chunk anew, from what [`FileGroup`] gathers.
+    Whole,
     /// Cut by cut, column by column.
     Parts(Vec<Part>),
 }
 
-impl Gathered {
-    /// Encodes the chunks of the file row group from `group_start` of graph
-    /// `graph_id` and hands them to `sink`, in the order a reader reads them.
-    fn write(
-        self,
-        graph_id: u32,
-        group_start: u64,
-        caps: ChunkCaps,
-        sink: &mut GraphSink<'_>,
-    ) -> Result<()> {
-        match self {
-            Self::Reuse(indices) => {
+/// One file row group of a table (`node_table`, or the edge table) and the rows
+/// `written` of it, each with the epoch its state is written at.
+#[derive(Clone, Copy)]
+struct FileGroup<'g> {
+    graph: &'g GraphPlan<'g>,
+    node_table: bool,
+    /// Its first row.
+    start: u64,
+    written: &'g [(u64, u64)],
+    window: Window,
+    caps: ChunkCaps,
+    adjacency: WrittenAdjacency,
+}
+
+impl FileGroup<'_> {
+    /// Encodes the chunks of what was `gathered` and hands them to `sink`, in
+    /// the order a reader reads them.
+    fn write(self, gathered: Gathered, sink: &mut GraphSink<'_>) -> Result<()> {
+        match gathered {
+            Gathered::Reuse(indices) => {
                 for index in indices {
                     sink.reuse(index)?;
                 }
                 Ok(())
             }
-            Self::Rows(rows) => rows.write(graph_id, group_start, caps, sink),
-            Self::Parts(parts) => {
+            Gathered::Whole => {
+                self.write_rows(sink)?;
+                self.write_history(sink)?;
+                self.write_adjacency(sink)
+            }
+            Gathered::Parts(parts) => {
                 for part in parts {
                     match part {
                         Part::Reuse(index) => sink.reuse(index)?,
                         Part::Cut(cut) => cut.write(sink)?,
-                        Part::Rows(rows) => rows.write(graph_id, group_start, caps, sink)?,
+                        Part::Rows(mut rows) => {
+                            let mut writer = self.writer(ChunkKind::Column, sink);
+                            writer.push_rows(&mut rows, sink)?;
+                            sink.room = writer.chunker.finish(sink)?;
+                        }
+                        Part::Whole => self.write_rows(sink)?,
                         Part::Adjacency(namespace, lists) => {
-                            sink.write_adjacency(graph_id, namespace, group_start, &lists, caps)?;
+                            sink.write_adjacency(
+                                self.graph.id,
+                                namespace,
+                                self.start,
+                                &lists,
+                                self.caps,
+                            )?;
                         }
                         #[cfg(debug_assertions)]
                         Part::Holds(index, rows) => sink.assert_holds(index, &rows)?,
@@ -1927,155 +1992,214 @@ impl Gathered {
             }
         }
     }
+
+    /// A writer in the room of the last one.
+    fn writer(self, kind: ChunkKind, sink: &mut GraphSink<'_>) -> RowsWriter {
+        let mut writer =
+            RowsWriter::new(self.node_table, kind, self.graph.id, self.start, self.caps);
+        writer.chunker = writer.chunker.with_room(std::mem::take(&mut sink.room));
+        writer
+    }
+
+    /// Writes the chunks of the rows' structure, labels and values, gathering a
+    /// batch at a time, so a write holds the values of one batch and of the
+    /// open chunks. The cuts, and every byte, are those of all rows gathered at
+    /// once.
+    fn write_rows(self, sink: &mut GraphSink<'_>) -> Result<()> {
+        let mut writer = self.writer(ChunkKind::Column, sink);
+        let mut rest = self.written;
+        let mut rows = TableRows::new(self.node_table);
+        while !rest.is_empty() {
+            self.graph.store.read_or_fail(|inner| {
+                inner.gather_rows(self.graph, rest, Batch::of_a_write(), &mut rows)
+            })?;
+            rest = &rest[rows.len()..];
+            writer.push_rows(&mut rows, sink)?;
+            #[cfg(test)]
+            batches::written();
+        }
+        sink.room = writer.chunker.finish(sink)?;
+        Ok(())
+    }
+
+    /// Writes the chunks of the rows' history, as [`write_rows`](Self::write_rows)
+    /// their state.
+    fn write_history(self, sink: &mut GraphSink<'_>) -> Result<()> {
+        if !self.window.has_history() {
+            return Ok(());
+        }
+        let (store, batch) = (self.graph.store, Batch::of_a_write());
+        let mut writer = self.writer(ChunkKind::History, sink);
+        let mut rest = self.written;
+        while !rest.is_empty() {
+            let rows = if self.node_table {
+                let (rows, mut history) =
+                    store.read_with(|inner| inner.node_history(rest, self.window, batch))?;
+                writer.push(&mut history, Ok, sink)?;
+                rows
+            } else {
+                let (rows, mut history) =
+                    store.read_with(|inner| inner.edge_history(rest, self.window, batch))?;
+                writer.push(&mut history, Ok, sink)?;
+                rows
+            };
+            rest = &rest[rows..];
+            #[cfg(test)]
+            batches::written();
+        }
+        sink.room = writer.chunker.finish(sink)?;
+        Ok(())
+    }
+
+    /// Writes the adjacency lists of the nodes, gathered a direction at a time.
+    fn write_adjacency(self, sink: &mut GraphSink<'_>) -> Result<()> {
+        if !self.node_table {
+            return Ok(());
+        }
+        for (namespace, outgoing) in [
+            (ChunkNamespace::OutgoingAdjacency, true),
+            (ChunkNamespace::IncomingAdjacency, false),
+        ] {
+            if self.adjacency.holds(outgoing) {
+                let lists = self.graph.store.read_or_fail(|inner| {
+                    inner.written_lists(self.written, self.start, outgoing, self.window)
+                })?;
+                sink.write_adjacency(self.graph.id, namespace, self.start, &lists, self.caps)?;
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Writes every chunk of one file row group of the node table: the rows'
-/// structure, labels and values, then the history, then the adjacency.
-fn write_node_rows(
-    rows: NodeRows,
-    graph_id: u32,
-    group_start: u64,
-    caps: ChunkCaps,
-    sink: &mut GraphSink<'_>,
-) -> Result<()> {
-    let NodeRows {
-        labels,
-        keys,
-        cells,
-        history,
-        adjacency,
-    } = rows;
-    let columns: Vec<ChunkColumn> =
-        std::iter::once(column(ChunkNamespace::NodeStructure, COLUMN_EXISTS))
-            .chain(
-                labels
-                    .iter()
-                    .map(|label| column(ChunkNamespace::NodeLabels, *label)),
-            )
-            .chain(
-                keys.iter()
-                    .map(|key| column(ChunkNamespace::NodeProperties, *key)),
-            )
-            .collect();
-    let mut chunker = RowsChunker::new(graph_id, columns, group_start, caps);
-    for (id, row_labels, mut values) in cells {
-        let row: Vec<Option<(Value, u64)>> = std::iter::once(Some((Value::Bool(true), 0)))
-            .chain(
-                labels
-                    .iter()
-                    .map(|label| row_labels.contains(label).then_some((Value::Bool(true), 0))),
-            )
-            .chain(
-                keys.iter()
-                    .map(|key| values.remove(key).map(|value| (value, 0))),
-            )
-            .collect();
-        chunker.push(sink, id, row)?;
+/// Writes the chunks of rows of one file row group, or of their history, as
+/// they come: the open chunk goes on across batches, and a batch can be the
+/// first to have a label or a key.
+struct RowsWriter {
+    node_table: bool,
+    kind: ChunkKind,
+    labels: BTreeSet<u32>,
+    keys: BTreeSet<u32>,
+    chunker: RowsChunker,
+}
+
+impl RowsWriter {
+    fn new(
+        node_table: bool,
+        kind: ChunkKind,
+        graph_id: u32,
+        group_start: u64,
+        caps: ChunkCaps,
+    ) -> Self {
+        let (labels, keys) = (BTreeSet::new(), BTreeSet::new());
+        let columns = Self::columns(node_table, kind, &labels, &keys);
+        Self {
+            node_table,
+            kind,
+            labels,
+            keys,
+            chunker: RowsChunker::new(graph_id, columns, group_start, caps),
+        }
     }
-    chunker.finish(sink)?;
-    if let Some(history) = history
-        && !history.cells.is_empty()
-    {
-        let columns: Vec<ChunkColumn> = [HISTORY_VERSIONS, HISTORY_LABELS]
-            .into_iter()
-            .map(|id| history_column(ChunkNamespace::NodeStructure, id))
-            .chain(
-                history
-                    .keys
-                    .iter()
-                    .map(|key| history_column(ChunkNamespace::NodeProperties, *key)),
+
+    /// The columns in the order their chunks are written: those every row can
+    /// have, the labels, the keys.
+    fn columns(
+        node_table: bool,
+        kind: ChunkKind,
+        labels: &BTreeSet<u32>,
+        keys: &BTreeSet<u32>,
+    ) -> Vec<ChunkColumn> {
+        let (structure, values) = if node_table {
+            (
+                ChunkNamespace::NodeStructure,
+                ChunkNamespace::NodeProperties,
             )
-            .collect();
-        let mut chunker = RowsChunker::new(graph_id, columns, group_start, caps);
-        for (id, versions, labels, mut values) in history.cells {
-            let row: Vec<Option<(Value, u64)>> = [versions, labels]
+        } else {
+            (
+                ChunkNamespace::EdgeStructure,
+                ChunkNamespace::EdgeProperties,
+            )
+        };
+        let fixed: &[u32] = match (kind, node_table) {
+            (ChunkKind::History, true) => &[HISTORY_VERSIONS, HISTORY_LABELS],
+            (ChunkKind::History, false) => &[HISTORY_VERSIONS],
+            (_, true) => &[COLUMN_EXISTS],
+            (_, false) => &[COLUMN_SOURCE, COLUMN_TARGET, COLUMN_EDGE_TYPE],
+        };
+        fixed
+            .iter()
+            .map(|id| (structure, *id))
+            .chain(labels.iter().map(|id| (ChunkNamespace::NodeLabels, *id)))
+            .chain(keys.iter().map(|id| (values, *id)))
+            .map(|(namespace, column_id)| ChunkColumn {
+                kind,
+                namespace,
+                column_id,
+            })
+            .collect()
+    }
+
+    /// Takes the labels and keys the next rows have.
+    fn meet(&mut self, labels: &BTreeSet<u32>, keys: &BTreeSet<u32>) -> Result<()> {
+        let before = self.labels.len() + self.keys.len();
+        self.labels.extend(labels);
+        self.keys.extend(keys);
+        if self.labels.len() + self.keys.len() > before {
+            let columns = Self::columns(self.node_table, self.kind, &self.labels, &self.keys);
+            self.chunker.widen(columns)?;
+        }
+        Ok(())
+    }
+
+    /// Adds `rows`, whose cells of the columns every row can have `fixed` gives.
+    fn push<F, const FIXED: usize>(
+        &mut self,
+        rows: &mut RowCells<F>,
+        fixed: impl Fn(F) -> Result<[Option<Value>; FIXED]>,
+        sink: &mut GraphSink<'_>,
+    ) -> Result<()> {
+        self.meet(&rows.labels, &rows.keys)?;
+        let (mut labels_start, mut values_start) = (0, 0);
+        for (id, own, labels_end, values_end) in rows.rows.drain(..) {
+            let labels = &rows.row_labels[labels_start..labels_end];
+            // Both the columns' keys and the row's ascend.
+            let mut values = rows.values[values_start..values_end].iter_mut().peekable();
+            let cells = fixed(own)?
                 .into_iter()
-                .map(|cell| cell.map(|cell| (cell, 0)))
                 .chain(
-                    history
-                        .keys
+                    self.labels
                         .iter()
-                        .map(|key| values.remove(key).map(|cell| (cell, 0))),
+                        .map(|label| labels.contains(label).then_some(Value::Bool(true))),
                 )
+                .chain(self.keys.iter().map(|key| {
+                    values
+                        .next_if(|(own, _)| own == key)
+                        .map(|(_, value)| std::mem::replace(value, Value::Null))
+                }))
+                .map(|cell| cell.map(|value| (value, 0)))
                 .collect();
-            chunker.push(sink, id, row)?;
+            self.chunker.push(sink, id, cells)?;
+            (labels_start, values_start) = (labels_end, values_end);
         }
-        chunker.finish(sink)?;
+        Ok(())
     }
-    for (namespace, lists) in adjacency {
-        sink.write_adjacency(graph_id, namespace, group_start, &lists, caps)?;
-    }
-    Ok(())
-}
 
-/// Writes every chunk of one file row group of the edge table: the rows'
-/// ends, type and values, then the history.
-fn write_edge_rows(
-    rows: EdgeRows,
-    graph_id: u32,
-    group_start: u64,
-    caps: ChunkCaps,
-    sink: &mut GraphSink<'_>,
-) -> Result<()> {
-    let EdgeRows {
-        keys,
-        cells,
-        history,
-    } = rows;
-    let columns: Vec<ChunkColumn> = [COLUMN_SOURCE, COLUMN_TARGET, COLUMN_EDGE_TYPE]
-        .into_iter()
-        .map(|id| column(ChunkNamespace::EdgeStructure, id))
-        .chain(
-            keys.iter()
-                .map(|key| column(ChunkNamespace::EdgeProperties, *key)),
-        )
-        .collect();
-    let mut chunker = RowsChunker::new(graph_id, columns, group_start, caps);
-    for (id, (src, dst, edge_type), mut values) in cells {
-        let row: Vec<Option<(Value, u64)>> = [
-            int(src, "source node")?,
-            int(dst, "target node")?,
-            Value::Int64(i64::from(edge_type)),
-        ]
-        .into_iter()
-        .map(|value| Some((value, 0)))
-        .chain(
-            keys.iter()
-                .map(|key| values.remove(key).map(|value| (value, 0))),
-        )
-        .collect();
-        chunker.push(sink, id, row)?;
-    }
-    chunker.finish(sink)?;
-    if let Some(history) = history
-        && !history.cells.is_empty()
-    {
-        let columns: Vec<ChunkColumn> = std::iter::once(history_column(
-            ChunkNamespace::EdgeStructure,
-            HISTORY_VERSIONS,
-        ))
-        .chain(
-            history
-                .keys
-                .iter()
-                .map(|key| history_column(ChunkNamespace::EdgeProperties, *key)),
-        )
-        .collect();
-        let mut chunker = RowsChunker::new(graph_id, columns, group_start, caps);
-        for (id, versions, mut values) in history.cells {
-            let row: Vec<Option<(Value, u64)>> = std::iter::once(versions.map(|cell| (cell, 0)))
-                .chain(
-                    history
-                        .keys
-                        .iter()
-                        .map(|key| values.remove(key).map(|cell| (cell, 0))),
-                )
-                .collect();
-            chunker.push(sink, id, row)?;
+    fn push_rows(&mut self, rows: &mut TableRows, sink: &mut GraphSink<'_>) -> Result<()> {
+        match rows {
+            TableRows::Nodes(rows) => self.push(rows, |()| Ok([Some(Value::Bool(true))]), sink),
+            TableRows::Edges(rows) => self.push(
+                rows,
+                |(src, dst, edge_type)| {
+                    Ok([
+                        Some(int(src, "source node")?),
+                        Some(int(dst, "target node")?),
+                        Some(Value::Int64(i64::from(edge_type))),
+                    ])
+                },
+                sink,
+            ),
         }
-        chunker.finish(sink)?;
     }
-    Ok(())
 }
 
 // ── Writing a section, a file row group at a time ───────────────────
@@ -2289,10 +2413,13 @@ impl Inner {
 }
 
 /// Writes one table of a graph (`node_table`, or the edge table) as the
-/// window holds it, a file row group at a time: each is gathered under the
-/// store's read lock, then encoded and handed to `sink` with the lock
-/// released, so no writer waits for the file, nor for the encoding. A read
-/// pinned at the window's start keeps every version the next group reads.
+/// window holds it, a file row group at a time, and one written whole a batch
+/// of rows at a time: each is gathered under the store's read lock, then
+/// encoded and handed to `sink` with the lock released, so no writer waits for
+/// the file, nor for the encoding. A read pinned at the window's start keeps
+/// every version the next batch reads; or commits held off until the write
+/// ends, since no collect goes past the published epoch (a copy without the
+/// container format and without history pins none).
 /// Returns each written file row group with the rows the image holds of it.
 fn write_table(
     graph: &GraphPlan<'_>,
@@ -2335,7 +2462,16 @@ fn write_table(
                     graph, node_table, reusable, marks, rows, file_group, window, caps, adjacency,
                 )
             })?;
-            gathered.write(graph.id, file_group * max_rows, caps, sink)?;
+            let group = FileGroup {
+                graph,
+                node_table,
+                start: file_group * max_rows,
+                written: rows,
+                window,
+                caps,
+                adjacency,
+            };
+            group.write(gathered, sink)?;
             written_groups.push((file_group, count));
             grafeo_common::testing::commit_hook::run_during_checkpoint_write();
         }
@@ -2429,6 +2565,7 @@ fn write_graph(
         reusable,
         zones: Zones::default(),
         lists: Lists::default(),
+        room: ChunkRoom::default(),
     };
     let adjacency = meta.adjacency_written;
     meta.node_groups = write_table(graph, true, window, caps, adjacency, node_groups, &mut sink)?;

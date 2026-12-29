@@ -91,10 +91,11 @@ impl OperatorProfile {
 
 /// An operator's label, with the note on a choice it made while it ran.
 fn detail(label: &str, note: Option<&str>) -> String {
+    let label = crate::query::plan::without_marks(label);
     match note {
         Some(note) if label.is_empty() => note.to_string(),
         Some(note) => format!("{label}; {note}"),
-        None => label.to_string(),
+        None => label,
     }
 }
 

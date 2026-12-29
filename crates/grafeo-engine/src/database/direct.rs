@@ -1006,7 +1006,7 @@ impl DirectCalls<'_> {
     pub(crate) fn set_node_property(&self, id: NodeId, key: &str, value: Value) -> Result<()> {
         // A map assignment sets every entry: one write each.
         let write = |writer: &GraphWriter| set_node_property(writer, id, key, value);
-        if key == MAP_ASSIGNMENT {
+        if key == "*" {
             self.write_batch(write)
         } else {
             self.write(write)
@@ -1015,7 +1015,7 @@ impl DirectCalls<'_> {
 
     pub(crate) fn set_edge_property(&self, id: EdgeId, key: &str, value: Value) -> Result<()> {
         let write = |writer: &GraphWriter| set_edge_property(writer, id, key, value);
-        if key == MAP_ASSIGNMENT {
+        if key == "*" {
             self.write_batch(write)
         } else {
             self.write(write)
@@ -1175,6 +1175,7 @@ pub(crate) fn set_node_property(
     if !writer.has_node(id)? {
         return Err(missing_node(id));
     }
+    let key = if key == "*" { MAP_ASSIGNMENT } else { key };
     writer.set_node_properties(id, &[(key.to_string(), value)], false)
 }
 
@@ -1188,6 +1189,7 @@ pub(crate) fn set_edge_property(
     if !writer.has_edge(id)? {
         return Err(OperatorError::from(Error::EdgeNotFound(id)));
     }
+    let key = if key == "*" { MAP_ASSIGNMENT } else { key };
     writer.set_edge_properties(id, &[(key.to_string(), value)], false)
 }
 

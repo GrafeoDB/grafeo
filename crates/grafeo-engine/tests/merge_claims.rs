@@ -1,7 +1,7 @@
 //! Two MERGEs of one pattern conflict, so concurrent MERGEs create it once.
 //!
-//! A MERGE that creates claims its pattern in the transaction manager before
-//! it writes: the canonical key of the pattern in the graph written to. Of two
+//! A MERGE that creates claims its pattern in the transaction manager, in the
+//! same statement: the canonical key of the pattern in the graph written to. Of two
 //! open transactions that claim one key, the first wins and the second fails
 //! at its statement with the retryable write conflict (`GRAFEO-T001`); a
 //! transaction that claims a key another one committed after it began fails

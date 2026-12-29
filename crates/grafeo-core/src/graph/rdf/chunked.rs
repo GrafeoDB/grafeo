@@ -360,7 +360,7 @@ fn write_term_table<'t>(
         )));
     }
     match chunker {
-        Some(last) => last.finish(sink),
+        Some(last) => last.finish(sink).map(drop),
         None => Ok(()),
     }
 }
@@ -425,7 +425,7 @@ fn write_triple_table(
         open.push(sink, row, cells)?;
     }
     match chunker {
-        Some(last) => last.finish(sink),
+        Some(last) => last.finish(sink).map(drop),
         None => Ok(()),
     }
 }

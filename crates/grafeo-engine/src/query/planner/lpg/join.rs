@@ -11,7 +11,7 @@ use crate::query::plan::{
     ReturnOp, SkipOp, SortOp, SubqueryJoinOp, SubquerySide, SubqueryTest,
 };
 use crate::query::sort_by_column::read_new_column_in_a_call;
-use grafeo_common::types::LogicalType;
+use grafeo_common::types::{LogicalType, STAR};
 use grafeo_core::execution::operators::{DelimBuffer, DelimReplayOperator, Steps};
 
 impl super::Planner {
@@ -486,7 +486,7 @@ impl super::Planner {
         let columns = state.columns.clone();
         self.set_kinds_of(&columns, kinds);
         let operator: Box<dyn Operator> = Box::new(ParameterScanOperator::new(state));
-        if scan.columns.iter().any(|name| name == "*") || scan.columns == columns {
+        if scan.columns.iter().any(|name| name == STAR) || scan.columns == columns {
             return Ok((operator, columns));
         }
         let own = (scan.columns.iter()).filter(|name| !name.starts_with(HIDDEN_COLUMN));
@@ -591,7 +591,8 @@ impl super::Planner {
         }
 
         // Expand wildcard: WITH * imports all outer-scope variables
-        let shared_vars = if apply.shared_variables.len() == 1 && apply.shared_variables[0] == "*" {
+        let shared_vars = if apply.shared_variables.len() == 1 && apply.shared_variables[0] == STAR
+        {
             outer_columns.clone()
         } else {
             apply.shared_variables.clone()

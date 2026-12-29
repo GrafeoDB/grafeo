@@ -9,7 +9,7 @@ tags:
 
 # Vector Quantization
 
-Quantization compresses vectors to reduce memory usage while maintaining search quality. Grafeo supports three quantization methods with different compression-recall tradeoffs.
+Quantization compresses vectors into short codes. Grafeo has three methods with different compression-recall tradeoffs, as quantizers you use yourself and as the `quantization` setting of a vector index.
 
 ## Overview
 
@@ -18,6 +18,21 @@ Quantization compresses vectors to reduce memory usage while maintaining search 
 | **Scalar (SQ)** | 4x | ~97% | General use, high recall |
 | **Binary (BQ)** | 32x | ~85% | Fast filtering, massive datasets |
 | **Product (PQ)** | 8-192x | ~90-95% | Large datasets, memory-constrained |
+
+Compression is the size of a code against the vector it stands for.
+
+### In a Vector Index
+
+A vector index holds no copy of the vectors: it reads them from the nodes, with or without quantization. So `quantization` does not make an index smaller:
+
+| `quantization` | Kept per vector, beside the graph | Search |
+| -------------- | --------------------------------- | ------ |
+| none | nothing | Exact distances |
+| `scalar` | nothing | Exact distances; from 1,000 vectors on it looks at twice as many candidates as it returns |
+| `binary` | 1 bit per dimension | Exact distances; looks at four times as many candidates as it returns (the codes do not change the result) |
+| `product` | 1 byte per subvector, from 1,000 vectors on | Codes choose the result among the candidates, exact distances order it |
+
+Up to 0.6.4 a `scalar` index also kept 1 byte per dimension, which no search read. Such an index in an older file loses those bytes at the first checkpoint after its first use, or at the first `compact()`.
 
 ## Scalar Quantization
 
@@ -155,8 +170,8 @@ reconstructed = quantizer.reconstruct(codes)
 ### Decision Tree
 
 ```
-Is memory the primary constraint?
-├── No → Use Scalar Quantization (best recall)
+Do you store the codes in place of the vectors?
+├── No → Use no quantization (exact distances)
 └── Yes → How much compression is needed?
     ├── 4x is enough → Scalar Quantization
     ├── 8-50x needed → Product Quantization
@@ -165,7 +180,7 @@ Is memory the primary constraint?
 
 ### Comparison for 1M 384-dim Vectors
 
-| Method | Memory | Recall@10 | Search Time |
+| Method | Size of the vectors or codes | Recall@10 | Search Time |
 | ------ | ------ | --------- | ----------- |
 | None (f32) | 1.5 GB | 100% | Baseline |
 | Scalar | 384 MB | ~97% | ~1.1x |

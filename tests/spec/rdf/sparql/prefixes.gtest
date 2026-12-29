@@ -299,3 +299,314 @@ tests:
     expect:
       rows:
         - ["Jules"]
+
+  # ---------------------------------------------------------------------------
+  # An IRI in angle brackets is no prefixed name
+  # ---------------------------------------------------------------------------
+  #
+  # Beside PREFIX http: <...>, <http://ex.org/a> was read as the name http: with
+  # the rest behind it (0.6.4), so an update stored another IRI.
+
+  - name: an_iri_in_a_pattern_whose_scheme_is_a_prefix
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . }"
+    query: "PREFIX http: <http://x.org/> SELECT ?o WHERE { <http://ex.org/a> <http://ex.org/p> ?o }"
+    expect:
+      rows:
+        - [http://ex.org/b]
+
+  - name: a_stored_iri_whose_scheme_is_a_prefix
+    statements:
+      - "PREFIX http: <http://x.org/> INSERT DATA { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . }"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - [http://ex.org/a, http://ex.org/p, http://ex.org/b]
+
+  - name: a_prefixed_name_beside_an_iri_of_that_scheme
+    query: "PREFIX http: <http://x.org/> SELECT (STR(http:a) AS ?x) (STR(<http://ex.org/a>) AS ?y) WHERE {}"
+    expect:
+      rows:
+        - [http://x.org/a, http://ex.org/a]
+
+  - name: a_datatype_beside_a_prefix_named_as_its_scheme
+    statements:
+      - "PREFIX http: <http://x.org/> INSERT DATA { <urn:a> <urn:p> \"5\"^^xsd:integer, \"6\"^^<http://www.w3.org/2001/XMLSchema#integer>, 7 . }"
+      - "SELECT (DATATYPE(SUM(?o)) AS ?d) (SUM(?o) AS ?t) WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - [http://www.w3.org/2001/XMLSchema#integer, 18]
+
+  - name: a_cast_by_its_iri_beside_such_a_prefix
+    query: "PREFIX http: <http://x.org/> SELECT (<http://www.w3.org/2001/XMLSchema#integer>(\"5\") AS ?x) WHERE {}"
+    expect:
+      rows:
+        - [5]
+
+  - name: an_iri_deleted_beside_such_a_prefix
+    statements:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . }"
+      - "PREFIX http: <http://x.org/> DELETE DATA { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . }"
+      - "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - [0]
+
+  - name: the_iris_of_a_path_beside_such_a_prefix
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . <http://ex.org/b> <http://ex.org/q> <http://ex.org/c> . }"
+    query: "PREFIX http: <http://x.org/> SELECT ?o WHERE { <http://ex.org/a> <http://ex.org/p>/<http://ex.org/q> ?o }"
+    expect:
+      rows:
+        - [http://ex.org/c]
+
+  - name: a_negated_iri_beside_such_a_prefix
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . <http://ex.org/b> <http://ex.org/q> <http://ex.org/c> . }"
+    query: "PREFIX http: <http://x.org/> SELECT ?o WHERE { ?s !<http://ex.org/p> ?o }"
+    expect:
+      rows:
+        - [http://ex.org/c]
+
+  - name: a_graph_name_beside_such_a_prefix
+    setup:
+      - "INSERT DATA { GRAPH <http://ex.org/g> { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . } }"
+    query: "PREFIX http: <http://x.org/> SELECT ?o WHERE { GRAPH <http://ex.org/g> { ?s ?p ?o } }"
+    expect:
+      rows:
+        - [http://ex.org/b]
+
+  - name: a_dataset_beside_such_a_prefix
+    setup:
+      - "INSERT DATA { GRAPH <http://ex.org/g> { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . } }"
+    query: "PREFIX http: <http://x.org/> SELECT ?o FROM <http://ex.org/g> WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - [http://ex.org/b]
+
+  - name: a_cleared_graph_beside_such_a_prefix
+    statements:
+      - "INSERT DATA { GRAPH <http://ex.org/g> { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . } }"
+      - "PREFIX http: <http://x.org/> CLEAR GRAPH <http://ex.org/g>"
+      - "SELECT (COUNT(*) AS ?c) WHERE { GRAPH ?g { ?s ?p ?o } }"
+    expect:
+      rows:
+        - [0]
+
+  - name: an_iri_in_a_filter_beside_such_a_prefix
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . }"
+    query: "PREFIX http: <http://x.org/> SELECT ?o WHERE { ?s ?p ?o FILTER(?o = <http://ex.org/b>) }"
+    expect:
+      rows:
+        - [http://ex.org/b]
+
+  - name: an_iri_in_values_beside_such_a_prefix
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . }"
+    query: "PREFIX http: <http://x.org/> SELECT ?o WHERE { VALUES ?s { <http://ex.org/a> } ?s ?p ?o }"
+    expect:
+      rows:
+        - [http://ex.org/b]
+
+  - name: an_iri_resolved_against_the_base_beside_such_a_prefix
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/p> <http://ex.org/b> . }"
+    query: "BASE <http://ex.org/> PREFIX http: <http://x.org/> SELECT ?o WHERE { <a> <p> ?o }"
+    expect:
+      rows:
+        - [http://ex.org/b]
+
+  - name: a_number_beside_such_a_prefix
+    statements:
+      - "PREFIX http: <http://x.org/> INSERT DATA { <urn:a> <urn:p> 5 . }"
+      - "SELECT ?o (DATATYPE(?o) AS ?d) WHERE { ?s ?p ?o FILTER(?o > 4) }"
+    expect:
+      rows:
+        - [5, http://www.w3.org/2001/XMLSchema#integer]
+
+  - name: a_language_tag_is_no_prefixed_name
+    query: "SELECT (\"x\"@xsd:integer AS ?x) WHERE {}"
+    expect:
+      error: "language tag"
+      gql_status: "42001"
+
+  # ---------------------------------------------------------------------------
+  # A prefixed name in angle brackets
+  # ---------------------------------------------------------------------------
+  #
+  # <foaf:name> is the IRI foaf:name. It was read as the prefixed name (0.6.4), so
+  # where the two are not the same IRI it is refused, and not read another way
+  # without a word.
+
+  - name: a_prefixed_name_in_angle_brackets_is_an_error
+    query: "PREFIX foaf: <http://xmlns.com/foaf/0.1/> SELECT ?o WHERE { ?s <foaf:name> ?o }"
+    expect:
+      error: "is not the prefixed name foaf:name"
+      gql_status: "42001"
+
+  - name: a_predefined_prefix_in_angle_brackets_is_an_error
+    query: "SELECT ?o WHERE { ?s <rdf:type> ?o }"
+    expect:
+      error: "is not the prefixed name rdf:type"
+      gql_status: "42001"
+
+  - name: an_iri_of_a_prefix_that_stands_for_another_is_an_error
+    query: "PREFIX urn: <urn:x:> SELECT ?o WHERE { <urn:a> ?p ?o }"
+    expect:
+      error: "is not the prefixed name urn:a"
+      gql_status: "42001"
+
+  - name: an_iri_of_a_prefix_that_stands_for_itself
+    statements:
+      - "PREFIX urn: <urn:> INSERT DATA { <urn:a> urn:p <urn:b> . }"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - [urn:a, urn:p, urn:b]
+
+  - name: an_iri_whose_scheme_is_no_prefix
+    statements:
+      - "INSERT DATA { <urn:a> <foaf:name> <urn:b> . }"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - [urn:a, foaf:name, urn:b]
+
+  - name: a_prefix_of_its_own_for_such_an_iri
+    query: "PREFIX iri: <xsd:integer> SELECT (STR(iri:) AS ?i) WHERE {}"
+    expect:
+      rows:
+        - [xsd:integer]
+
+  - name: a_prefix_may_stand_for_an_iri_that_looks_like_a_prefixed_name
+    query: "PREFIX foaf: <http://xmlns.com/foaf/0.1/> PREFIX b: <foaf:x/> SELECT (STR(b:a) AS ?i) WHERE {}"
+    expect:
+      rows:
+        - [foaf:x/a]
+
+  # ---------------------------------------------------------------------------
+  # Where a prefixed name ends: before the dot of its statement, not at a colon
+  # ---------------------------------------------------------------------------
+
+  - name: a_dot_right_after_a_name_ends_the_statement
+    statements:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:s ex:p ex:o.}"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"
+    expect:
+      rows:
+        - [http://ex.org/s, http://ex.org/p, http://ex.org/o]
+
+  - name: a_name_and_its_dot_before_an_iri
+    statements:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:s ex:p ex:o.<http://ex.org/t> ex:p ex:o. }"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"
+    expect:
+      rows:
+        - [http://ex.org/s, http://ex.org/p, http://ex.org/o]
+        - [http://ex.org/t, http://ex.org/p, http://ex.org/o]
+
+  - name: a_pattern_finds_a_name_before_a_dot
+    statements:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:s ex:p ex:o }"
+      - "PREFIX ex: <http://ex.org/> SELECT ?s WHERE { ?s ex:p ex:o.}"
+    expect:
+      rows:
+        - [http://ex.org/s]
+
+  - name: a_delete_takes_a_name_before_a_dot
+    statements:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:s ex:p ex:o . ex:t ex:p ex:q }"
+      - "PREFIX ex: <http://ex.org/> DELETE DATA { ex:s ex:p ex:o.}"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"
+    expect:
+      rows:
+        - [http://ex.org/t, http://ex.org/p, http://ex.org/q]
+
+  - name: a_delete_keeps_what_its_filter_names_before_a_dot
+    statements:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:s ex:p ex:o . ex:t ex:p ex:q }"
+      - "PREFIX ex: <http://ex.org/> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER NOT EXISTS { ?s ex:p ex:o.} }"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"
+    expect:
+      rows:
+        - [http://ex.org/s, http://ex.org/p, http://ex.org/o]
+
+  - name: a_datatype_before_a_dot
+    statements:
+      - "INSERT DATA { <urn:s> <urn:p> '5'^^xsd:int.}"
+      - "SELECT (STR(DATATYPE(?o)) AS ?d) WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - [http://www.w3.org/2001/XMLSchema#int]
+
+  - name: a_dot_inside_a_name_belongs_to_it
+    statements:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:s ex:p ex:v1.2.}"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"
+    expect:
+      rows:
+        - [http://ex.org/s, http://ex.org/p, http://ex.org/v1.2]
+
+  - name: a_name_with_colons_is_one_name
+    statements:
+      - "PREFIX ex: <http://ex.org/> PREFIX : <http://d.org/> INSERT DATA { ex:urn:x:1 ex:p ex:a:b:c:d }"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"
+    expect:
+      rows:
+        - [http://ex.org/urn:x:1, http://ex.org/p, http://ex.org/a:b:c:d]
+
+  - name: a_name_with_colons_deletes_no_other_triple
+    statements:
+      - "PREFIX ex: <http://ex.org/> PREFIX : <http://d.org/> INSERT DATA { ex:s ex:p ex:a . :b :c :d }"
+      - "PREFIX ex: <http://ex.org/> PREFIX : <http://d.org/> DELETE DATA { ex:s ex:p ex:a:b:c:d }"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"
+    expect:
+      rows:
+        - [http://d.org/b, http://d.org/c, http://d.org/d]
+        - [http://ex.org/s, http://ex.org/p, http://ex.org/a]
+
+  - name: a_name_with_a_colon_in_values_deletes_that_one
+    statements:
+      - "PREFIX ex: <http://ex.org/> PREFIX : <http://d.org/> INSERT DATA { ex:a ex:p 1 . :b ex:p 2 . <http://ex.org/a:b> ex:p 3 }"
+      - "PREFIX ex: <http://ex.org/> PREFIX : <http://d.org/> DELETE { ?x ?p ?o } WHERE { VALUES ?x { ex:a:b } ?x ?p ?o }"
+      - "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s"
+    expect:
+      rows:
+        - [http://d.org/b, http://ex.org/p, 2]
+        - [http://ex.org/a, http://ex.org/p, 1]
+
+  - name: names_without_a_space_between_them_are_one_name
+    query: "PREFIX ex: <http://ex.org/> PREFIX : <http://d.org/> INSERT DATA { :s:p :o }"
+    expect:
+      error: "syntax error"
+      gql_status: "42001"
+
+  - name: a_prefix_name_with_two_colons_is_an_error
+    query: "PREFIX ex:: <http://ex.org/> SELECT ?s WHERE { ?s ?p ?o }"
+    expect:
+      error: "expected a prefix name with one ':', at its end"
+      gql_status: "42001"
+
+  - name: a_name_with_a_colon_in_values
+    statements:
+      - "PREFIX ex: <http://ex.org/> PREFIX : <http://d.org/> SELECT ?s WHERE { VALUES ?s { ex:a:b } }"
+    expect:
+      rows:
+        - [http://ex.org/a:b]
+
+  # ---------------------------------------------------------------------------
+  # A \u escape that spells no character
+  # ---------------------------------------------------------------------------
+
+  - name: a_backslash_u_in_a_comment_is_no_escape
+    query: "SELECT (1 AS ?x) WHERE {} # C:\\users"
+    expect:
+      rows:
+        - [1]
+
+  - name: a_bad_escape_in_a_regex_pattern_is_an_error
+    query: "SELECT (REGEX(\"a\", \"\\u12\") AS ?x) WHERE {}"
+    expect:
+      error: "the escape at byte"
+      gql_status: "42001"

@@ -763,8 +763,8 @@ fn compact_removes_a_deleted_literal() {
 }
 
 /// Two deleted vectors, whose numbers are outside the range of all others and of each other, with
-/// each kind of index. With `scalar` and `product` quantization an index learns from its first
-/// vectors, and keeps what it learned until it is built again.
+/// each kind of index. With `product` quantization an index learns from its first vectors, and
+/// keeps what it learned until it is built again.
 ///
 /// A single number is four bytes, and other data of the file (the other vectors' numbers read
 /// across their bounds, the index) holds any four bytes now and then, in some layouts. So a stored
@@ -801,7 +801,7 @@ fn compact_removes_a_deleted_vector() {
     for (quantization, rebuilds) in [
         (None, &[false, true][..]),
         (Some("binary"), &[false, true]),
-        (Some("scalar"), &[true]),
+        (Some("scalar"), &[false, true]),
         (Some("product"), &[true]),
     ] {
         // Whether the vector is deleted, whether the index is built again, whether a checkpoint

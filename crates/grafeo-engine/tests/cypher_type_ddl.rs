@@ -251,10 +251,24 @@ fn add_and_drop_change_membership_of_existing_typed_definitions() {
     );
     assert_eq!(properties(&db, "NODE", "Event"), node);
     assert_eq!(properties(&db, "EDGE", "BOOKED"), edge);
+    // A part of a type's rules is another declaration: refused, not ignored.
+    let before = catalog(&db);
+    let error = db
+        .execute_cypher(
+            "ALTER CURRENT GRAPH TYPE ADD {
+                (:Event {begins ZONED DATETIME}),
+                (:Event)-[:BOOKED {times :: LIST<LOCAL DATETIME>}]->(:Event)
+            }",
+        )
+        .expect_err("a part of the rules")
+        .to_string();
+    assert!(error.contains("already declared differently"), "{error}");
+    assert_eq!(catalog(&db), before);
     db.execute_cypher(
         "ALTER CURRENT GRAPH TYPE ADD {
-            (:Event {begins ZONED DATETIME}),
-            (:Event)-[:BOOKED {times :: LIST<LOCAL DATETIME>}]->(:Event)
+            (:Event {begins ZONED DATETIME NOT NULL, departs LOCAL DATETIME,
+                     tags LIST<STRING>, stamps LIST<ZONED DATETIME>}),
+            (:Event)-[:BOOKED {times :: LIST<LOCAL DATETIME> NOT NULL}]->(:Event)
         }",
     )
     .unwrap();
@@ -271,6 +285,188 @@ fn add_and_drop_change_membership_of_existing_typed_definitions() {
     assert_eq!(properties(&db, "EDGE", "BOOKED"), edge);
     insert_valid_values(&db);
     assert_values_and_rejected_writes(&db);
+}
+
+/// The node types and edge types of `db`, with their properties and endpoints.
+#[cfg(feature = "gql")]
+fn element_types(db: &GrafeoDB) -> Vec<String> {
+    let mut rows = catalog(db);
+    rows.retain(|row| !row.starts_with("SHOW GRAPH TYPES"));
+    rows
+}
+
+/// A relationship pattern in the body of `SET` declares its node types with the
+/// properties written in them, as GQL's `CREATE GRAPH TYPE t { ... }` reads the
+/// same body, also over types that exist. It dropped both ends.
+#[cfg(feature = "gql")]
+#[test]
+fn a_relationship_pattern_declares_what_gql_declares() {
+    for body in [
+        "(:Stop {name STRING})-[:LEG]->(:Halt)",
+        "(:Stop)-[:LEG]->(:Halt {code INT64 NOT NULL})",
+        "(:Stop {name STRING})-[:LEG {km FLOAT64}]->(:Halt {code INT64})",
+        "(:Stop {name STRING})<-[:LEG]-(:Halt {code INT64})",
+        "(:Stop {name STRING})-[:LEG]-(:Halt {code INT64})",
+        "(:City {name STRING})-[:ROAD]->(:City {code INT64})",
+        "(:City)-[:ROAD]->(:City), (:City {name STRING})",
+        "(:Stop {})-[:LEG]->(:Halt {})",
+        "(:Known)-[:LEG]->(:Halt {code INT64})",
+        "(:Known {size INT64})-[:LEG]->(:Halt)",
+        // Refused: one property with two types, and another `Known`.
+        "(:City {name STRING})-[:ROAD]->(:City {name INT64})",
+        "(:Known {size STRING})-[:LEG]->(:Halt)",
+    ] {
+        let declared = |statement: String, cypher: bool| {
+            let db = GrafeoDB::new_in_memory();
+            db.execute("CREATE NODE TYPE Known (size INT64)").unwrap();
+            let result = if cypher {
+                db.execute_cypher(&statement)
+            } else {
+                db.execute(&statement)
+            };
+            let error = result.err().map(|error| error.to_string());
+            (error, element_types(&db))
+        };
+        assert_eq!(
+            declared(format!("ALTER CURRENT GRAPH TYPE SET {{ {body} }}"), true),
+            declared(format!("CREATE GRAPH TYPE t {{ {body} }}"), false),
+            "{body}"
+        );
+    }
+}
+
+/// An element of `ADD` with properties is declared, a node, an edge or an end
+/// of one; it stored nothing for a type that did not exist. Without properties
+/// it is a name, and an end only says where the edge goes.
+#[test]
+fn add_declares_the_types_written_with_properties() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute_cypher("ALTER CURRENT GRAPH TYPE SET { (:Halt) }")
+        .unwrap();
+    db.execute_cypher(
+        "ALTER CURRENT GRAPH TYPE ADD {
+            (:Stop {name STRING}),
+            (:Line {code INT64})-[:SERVES {since INT64}]->(:Area)
+        }",
+    )
+    .unwrap();
+    assert_eq!(properties(&db, "NODE", "Halt"), "");
+    assert_eq!(properties(&db, "NODE", "Stop"), "name STRING");
+    assert_eq!(properties(&db, "NODE", "Line"), "code INT64");
+    assert_eq!(properties(&db, "EDGE", "SERVES"), "since INT64");
+    assert_eq!(
+        db.execute("SHOW GRAPH TYPE __current__").unwrap().rows()[0][2..],
+        [Value::from("Halt, Stop, Line"), Value::from("SERVES")]
+    );
+    for refused in [
+        "CREATE (:Stop {name: 5})",
+        "CREATE (:Line {code: 'A'})",
+        "CREATE (:Line {code: 1})-[:SERVES {since: 'May'}]->(:Area)",
+        "CREATE (:Area)-[:SERVES]->(:Line)",
+    ] {
+        assert!(db.execute_cypher(refused).is_err(), "{refused} was written");
+    }
+    db.execute_cypher(
+        "CREATE (:Stop {name: 'Centraal'}), (:Line {code: 1})-[:SERVES {since: 2020}]->(:Area)",
+    )
+    .unwrap();
+}
+
+/// `ADD` changes no rule that is in force: other properties for a type that
+/// exists are refused, the same ones are not, and nothing of a refused
+/// statement stays.
+#[test]
+fn add_does_not_change_a_type_that_exists() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute_cypher("ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING})-[:LEG]->(:Halt) }")
+        .unwrap();
+    let before = catalog(&db);
+    for body in [
+        "(:New {code INT64}), (:Stop {name INT64})",
+        "(:New {code INT64}), (:Stop {name STRING, zone INT64})",
+        "(:New {code INT64})-[:LEG {km INT64}]->(:Halt)",
+        "(:New {code INT64})-[:JOINS]->(:Stop {zone INT64})",
+    ] {
+        let error = db
+            .execute_cypher(&format!("ALTER CURRENT GRAPH TYPE ADD {{ {body} }}"))
+            .expect_err(body);
+        assert_eq!(catalog(&db), before, "{body}: {error}");
+    }
+    db.execute_cypher("ALTER CURRENT GRAPH TYPE ADD { (:Stop {name STRING}), (:Halt) }")
+        .unwrap();
+    assert_eq!(catalog(&db), before);
+    // Without properties an element is a name: it states no rules, not that there are none.
+    let node_types = |db: &GrafeoDB| db.execute("SHOW NODE TYPES").unwrap().rows().to_vec();
+    let before = node_types(&db);
+    db.execute_cypher("ALTER CURRENT GRAPH TYPE ADD { (:Stop), (:Later) }")
+        .unwrap();
+    assert_eq!(node_types(&db), before);
+    assert_eq!(
+        db.execute("SHOW GRAPH TYPE __current__").unwrap().rows()[0][2..],
+        [Value::from("Stop, Halt, Later"), Value::from("LEG")]
+    );
+}
+
+/// `DROP` with a relationship pattern takes the edge type off the list and
+/// leaves its ends on it, and every rule in force.
+#[test]
+fn drop_of_a_relationship_pattern_leaves_its_ends() {
+    let db = GrafeoDB::new_in_memory();
+    let body = "(:Stop {name STRING})-[:LEG]->(:Halt)";
+    db.execute_cypher(&format!("ALTER CURRENT GRAPH TYPE SET {{ {body} }}"))
+        .unwrap();
+    db.execute_cypher(&format!("ALTER CURRENT GRAPH TYPE DROP {{ {body} }}"))
+        .unwrap();
+    assert_eq!(
+        db.execute("SHOW GRAPH TYPE __current__").unwrap().rows()[0][2..],
+        [Value::from("Stop, Halt"), Value::from("")]
+    );
+    assert!(db.execute_cypher("CREATE (:Stop {name: 5})").is_err());
+}
+
+/// The rules `SET` and `ADD` declare hold after a close and an open, and after
+/// a crash whose log is replayed.
+#[cfg(all(feature = "wal", feature = "grafeo-file"))]
+#[test]
+fn types_of_a_relationship_pattern_survive_a_reopen_and_a_replay() {
+    let declare = |db: &GrafeoDB| {
+        for statement in [
+            "ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING})-[:LEG]->(:Halt {code INT64}) }",
+            "ALTER CURRENT GRAPH TYPE ADD { (:Line {number INT64}) }",
+        ] {
+            db.execute_cypher(statement).unwrap();
+        }
+    };
+    let check = |db: &GrafeoDB| {
+        for refused in [
+            "CREATE (:Stop {name: 5})",
+            "CREATE (:Halt {code: 'A'})",
+            "CREATE (:Line {number: 'one'})",
+            "CREATE (:Halt)-[:LEG]->(:Stop)",
+        ] {
+            assert!(db.execute_cypher(refused).is_err(), "{refused} was written");
+        }
+        db.execute_cypher(
+            "CREATE (:Stop {name: 'Centraal'})-[:LEG]->(:Halt {code: 1}), (:Line {number: 1})",
+        )
+        .unwrap();
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stops.grafeo");
+    let open = |path: &std::path::Path| {
+        GrafeoDB::with_config(grafeo_engine::Config::persistent(path)).unwrap()
+    };
+    let db = open(&path);
+    declare(&db);
+    db.close().unwrap();
+    drop(db);
+    check(&open(&path));
+    let (_dir, db) = common::replay::reopened_after_crash(
+        &grafeo_common::test_path!("types_of_a_relationship_pattern_survive_a_reopen_and_a_replay"),
+        open,
+        declare,
+    );
+    check(&db);
 }
 
 #[test]

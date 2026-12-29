@@ -1067,10 +1067,19 @@ impl super::GrafeoDB {
     /// store, its indexes and its versions are the backend's, which the
     /// engine does not measure: they count as zero, and the rest (caches,
     /// buffers, the catalog) is the engine's own.
+    ///
+    /// For a text or vector index not searched since the open, `item_count` is the number at the
+    /// first call and may be older than the last writes. That first call reads the property of a
+    /// text index from the file.
     #[must_use]
     pub fn memory_usage(&self) -> crate::memory_usage::MemoryUsage {
-        self.live_if()
-            .map_or_else(Default::default, |open| open.memory_usage())
+        self.live_if().map_or_else(Default::default, |open| {
+            #[cfg(any(feature = "text-index", feature = "vector-index"))]
+            if let Some(store) = open.root_store() {
+                store.count_waiting_indexes();
+            }
+            open.memory_usage()
+        })
     }
 
     /// Returns detailed database statistics.

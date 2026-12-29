@@ -414,12 +414,27 @@ HJ106|gql 6b5dc9205d As HJ106 in Cypher.
 HJ109|cypher 20233fc7fc A plain MATCH of a name that holds a value finds nothing; 0.6.4 passed the row on.
 HJ109|gql 20233fc7fc As HJ109 in Cypher.
 HJ114|gql 6b5dc9205d A condition on another name lets the value 5 come to the pattern in the CALL: an error; 0.6.4 counted 0 for it.
+HJ124|cypher 9785a15dd3 400 years are more than a duration holds (about 292 years), so the difference is an error; 0.6.4 wrapped to a negative one.
+HJ124|gql 9785a15dd3 As HJ124 in Cypher.
+HJ125|cypher aca117760f The day is past the last datetime, so the sum is an error; 0.6.4 wrapped to the year -34949.
+HJ125|gql aca117760f As HJ125 in Cypher.
+HJ126|cypher 905bb78c24 4,000,000 hours are more than a duration holds, so the sum is an error; 0.6.4 wrapped to a negative one.
+HJ126|gql 905bb78c24 As HJ126 in Cypher.
+HJ128|cypher 12365fa49a 2,562,047 hours are 106,751 days and 23 hours, so 23:59 becomes 22:59; 0.6.4 wrapped before it went round the clock.
+HJ128|gql 84ccd285c4 As HJ128 in Cypher.
 HJ129|cypher a7c82952ef After a CALL without YIELD a name used again is the same edge: 5 edges for each of the 2 labels; 0.6.4 paired every edge with every other and counted 50.
 HJ129|gql a7c82952ef As HJ129 in Cypher.
 HJ130|cypher cc29c04c86 label is the matched person, not the column of the procedure called after it, so the name is Alix; 0.6.4 read the label and gave null.
 HJ130|gql cc29c04c86 As HJ130 in Cypher.
 HJ131|cypher cc29c04c86 As HJ130 with the CALL first: the MATCH finds Alix; 0.6.4 compared the node with the label and gave no rows.
 HJ131|gql cc29c04c86 As HJ131 in Cypher.
+HJ132|gql 8a80b41e84 A CAST to a typed list converts each item as a CAST of it alone does, and a null item stays null; 0.6.4 gave null for all three lists.
+HJ133|gql 8e0de030fa Alix is no integer, so the CAST fails with 22018, as a CAST of the item alone does; 0.6.4 gave null.
+HJ134|gql dc7975a48e 1e300 is more than an INT64 holds, so the CAST fails with 22003, as a CAST of the item alone does; 0.6.4 gave the largest integer.
+HJ135|cypher 9d8a7597b8 A time zone that is no offset fails with 22009; 0.6.4 gave null.
+HJ135|gql 9d8a7597b8 As HJ135 in Cypher; 0.6.4 ignored the zone in GQL and gave a datetime without it.
+HJ136|cypher c853f43eac An offset is 18 hours at most, so the last one gives null; 0.6.4 took any.
+HJ136|gql e9949a636c The map's zone counts, so midnight at +02:00 is 22:00 the day before, and a null zone gives null; 0.6.4 ignored both in GQL. The last one as in Cypher.
 HS1|cypher 6b2ed28539 An aggregate may have the text of a grouping key as its name, so a is the age (#877); 0.6.4 gave it the count.
 HS1|gql 6b2ed28539 As HS1 in Cypher (#877).
 HS2|cypher c0bc7d4e7b An aggregate may have the name of the variable the RETURN groups by, so y is the value of x; 0.6.4 gave it the count.
@@ -427,6 +442,12 @@ HS2|gql c0bc7d4e7b As HS2 in Cypher.
 HS3|cypher b08d57093e As HS2 in a WITH: a is the person, so a.name is their name; 0.6.4 read it from the count and gave null.
 HS3|gql b08d57093e As HS3 in Cypher.
 HS4|cypher 8133434ea5 count(`*`) counts the values of a variable called `*`, here none but null; 0.6.4 counted the rows.
+HS6|cypher c556d462e7 `*` in backquotes is the column of that name; 0.6.4 returned every column.
 HX1|sparql 683368f94a The sub-SELECT does not return ?a, so the FILTER outside reads it unbound and keeps no row; 0.6.4 read the ?a inside.
 HX2|sparql 29b73efd9a The FILTER reads the joined rows, three of the four with ?z = 2; 0.6.4 dropped the one whose ?z the second VALUES binds.
 HX3|sparql de1a93db1b The second branch binds ?z, so only the row of the first branch has it unbound; 0.6.4 kept both.
+HT1|cypher 7f88dc503f The SET keeps the type of an edge pattern's first node, so a number as the name of a Stop is refused; 0.6.4 dropped the type and stored it.
+HT2|gql 41aa9fc0eb As HT1: both ends of the edge pattern are types of the graph; 0.6.4 kept neither.
+HT4|cypher fad4af91e8 The ADD declares a node type with its properties, so a text as the number of a Line is refused; 0.6.4 kept the name alone and stored it.
+HT6|cypher 2d79e7dd8c An ADD that gives an existing type other properties is refused; 0.6.4 ignored it and reported success.
+HT7|cypher e8f5acd4a4 An edge written without a direction may run both ways, as in GQL; 0.6.4 allowed one direction.

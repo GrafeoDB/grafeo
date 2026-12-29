@@ -21,7 +21,7 @@ use crate::query::plan::{
     ReturnItem, add_all, always_bound, collect_expression_variables,
 };
 use crate::query::planner::common::output_column_name;
-use grafeo_common::types::LogicalType;
+use grafeo_common::types::{LogicalType, STAR};
 use grafeo_common::utils::error::{QueryError, QueryErrorKind};
 use grafeo_core::execution::operators::{
     ApplyOperator, ElementCheckOperator, EntityValue, ExpressionPredicate, JoinType,
@@ -797,7 +797,7 @@ fn seed_with_parameters(plan: &mut LogicalOperator, parameters: &ParameterScanOp
         }
         // A part of a pattern that goes on from the rows before it, and so from the outer row
         // they start from.
-        LogicalOperator::Apply(apply) if apply.shared_variables == ["*"] => {
+        LogicalOperator::Apply(apply) if apply.shared_variables == [STAR] => {
             seed_with_parameters(&mut apply.input, parameters)
         }
         LogicalOperator::LeftJoin(join) => seed_with_parameters(&mut join.left, parameters),

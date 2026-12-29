@@ -7,16 +7,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use grafeo_common::types::Value;
+use grafeo_common::types::{STAR, Value};
 
 use crate::query::group_variables::Uses;
 use crate::query::limits::{
-    Node, expression_children, expression_children_mut, operator_expressions,
+    Node, expression_children, expression_children_mut, names_bound_inside, operator_expressions,
     operator_expressions_mut,
 };
 use crate::query::plan::{
     ApplyOp, DistinctColumns, DistinctOp, LogicalExpression, LogicalOperator, ParameterScanOp,
-    ProjectOp, ReturnItem,
+    ProjectOp, ReturnItem, collect_expression_variables, has_subquery,
 };
 
 /// `root` without the lists, the edge variables of repeated edges and the names of paths that
@@ -33,14 +33,10 @@ pub(super) fn drop_unread_lists(mut root: LogicalOperator) -> LogicalOperator {
     root
 }
 
-/// Calls `visit` with each operator of the plan below `root`, those of subqueries included, and
+/// Calls `visit` with each operator below `root`, those of subqueries included, and
 /// whether all columns of its rows are read, and with each expression.
-fn walk<'a>(
-    root: &'a LogicalOperator,
-    all_read: bool,
-    visit: &mut impl FnMut(Node<'a>, bool) -> bool,
-) {
-    let mut pending = vec![(Node::Operator(root), all_read)];
+fn walk<'a>(root: Node<'a>, all_read: bool, visit: &mut impl FnMut(Node<'a>, bool) -> bool) {
+    let mut pending = vec![(root, all_read)];
     while let Some((node, all_read)) = pending.pop() {
         if !visit(node, all_read) {
             return;
@@ -91,7 +87,7 @@ fn reads_all_below(op: &LogicalOperator, all_read: bool) -> bool {
 /// Whether the plan has a list this pass may drop.
 fn holds_lists(root: &LogicalOperator) -> bool {
     let mut found = false;
-    walk(root, true, &mut |node, _| {
+    walk(Node::Operator(root), true, &mut |node, _| {
         found |= match node {
             Node::Operator(LogicalOperator::Project(project)) => {
                 !project.group_variables.is_empty()
@@ -121,14 +117,14 @@ impl Unread {
     /// Those of the plan `root`, `None` without one, or when an operator in it is not known here.
     fn in_plan(root: &LogicalOperator) -> Option<Self> {
         let mut spelled: HashMap<&str, usize> = HashMap::new();
-        // How often the operators that make, or pass on, a list spell it where nothing reads all
-        // columns
+        // How often a name is spelled without reading a list: by the operators that make it, or
+        // pass it on, where nothing reads all columns, and by conditions that bind it themselves
         let mut own: HashMap<&str, usize> = HashMap::new();
         let mut made = HashSet::new();
         let mut edges = HashSet::new();
         let mut paths = HashSet::new();
         let mut known = true;
-        walk(root, true, &mut |node, all_read| {
+        walk(Node::Operator(root), true, &mut |node, all_read| {
             match node {
                 Node::Operator(op) => {
                     known &= names_of(op, &mut |name| *spelled.entry(name).or_default() += 1);
@@ -143,6 +139,26 @@ impl Unread {
                             for name in ret.items.iter().filter_map(passed_on) {
                                 *own.entry(name).or_default() += 2;
                             }
+                        }
+                        LogicalOperator::Filter(filter) if !has_subquery(&filter.predicate) => {
+                            let (mut bound, mut read) = (HashSet::new(), HashSet::new());
+                            names_bound_inside(&filter.predicate, &mut bound);
+                            collect_expression_variables(&filter.predicate, &mut read);
+                            bound.retain(|name| !read.contains(name));
+                            walk(
+                                Node::Expression(&filter.predicate),
+                                false,
+                                &mut |node, _| {
+                                    let Node::Expression(inner) = node else {
+                                        return true;
+                                    };
+                                    names_in(inner, &mut |name| {
+                                        if bound.contains(name) {
+                                            *own.entry(name).or_default() += 1;
+                                        }
+                                    })
+                                },
+                            );
                         }
                         LogicalOperator::Expand(expand) if expand.quantified && !all_read => {
                             edges.extend(expand.edge_variable.as_deref());
@@ -384,7 +400,7 @@ fn names_of<'a>(op: &'a LogicalOperator, spell: &mut impl FnMut(&'a str)) -> boo
 fn names_in<'a>(expression: &'a LogicalExpression, spell: &mut impl FnMut(&'a str)) -> bool {
     match expression {
         LogicalExpression::Variable(name) => {
-            if name == "*" {
+            if name == STAR {
                 return false;
             }
             spell(name);

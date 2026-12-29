@@ -220,7 +220,7 @@ impl GqlTranslator {
             }
         }
 
-        // What the insert branch claims before it inserts (see
+        // What the insert branch claims (see
         // `claim_merge_pattern`): the nodes in path order, and each edge with
         // whether it matches either way.
         let claim_nodes: Vec<String> = std::iter::once(&path.source)

@@ -503,6 +503,8 @@ WRITE_FIXTURES = {
     "graph_replace": {"EQ"},
     # Writes of a node, an edge or a path to a property (0.6.3 stored ids)
     "element_writes": {"FS"},
+    # Writes that break or follow a changed graph type
+    "altered_type": {"HT"},
 }
 
 
@@ -572,6 +574,19 @@ def type_scope(grafeo):
     db.execute("USE GRAPH bound")
     db.execute("INSERT (:Person {age: 2})")
     db.execute("USE GRAPH default")
+    return db
+
+
+def altered_type(grafeo):
+    """A graph type changed by Cypher's `SET` with two edge patterns and by its `ADD`, and one
+    `Stop` that follows it."""
+    db = grafeo.GrafeoDB()
+    db.execute_cypher(
+        "ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING})-[:LEG]->(:Halt), "
+        "(:Halt)-[:NEAR]-(:Stop) }"
+    )
+    db.execute_cypher("ALTER CURRENT GRAPH TYPE ADD { (:Line {number INT64}) }")
+    db.execute_cypher("CREATE (:Stop {name: 'Centraal'})")
     return db
 
 
@@ -833,6 +848,7 @@ FIXTURES = {
     "unlabeled": unlabeled,
     "raising": raising,
     "type_scope": type_scope,
+    "altered_type": altered_type,
     "rules_over_data": rules_over_data,
     "label_mix": label_mix,
     "label_writes": label_writes,
@@ -5170,6 +5186,19 @@ case("HS2", "UNWIND [5, 5, 7] AS x RETURN x AS y, count(*) AS x ORDER BY y")
 case("HS3", "MATCH (n:Person) WITH n AS a, count(*) AS n RETURN a.name AS name, n ORDER BY name")
 case("HS4", "MATCH (n:Person) WITH n, null AS `*` RETURN count(`*`) AS c")
 case("HS5", "UNWIND [5, 5, 7] AS x RETURN x + 1 AS y, count(*) AS x ORDER BY y")
+case("HS6", "WITH 1 AS a, 2 AS `*` RETURN `*`")
+
+# HT: the types Cypher's ALTER CURRENT GRAPH TYPE writes with properties are rules (0.6.5): those
+#     of an edge pattern's ends (HT1, HT2) and of ADD (HT4), which 0.6.4 did not keep. An ADD that states
+#     other properties is refused (HT6), and an edge written without a direction runs both ways (HT7).
+#     An edge against its direction (HT3) and a write that follows the rules (HT5) are as in 0.6.4
+case("HT1", "CREATE (s:Stop {name: 5}) RETURN s.name AS name", CYPHER, "altered_type")
+case("HT2", "SHOW NODE TYPES", GQL, "altered_type")
+case("HT3", "CREATE (:Halt)-[r:LEG]->(:Stop) RETURN type(r) AS type", CYPHER, "altered_type")
+case("HT4", "CREATE (l:Line {number: 'one'}) RETURN l.number AS number", CYPHER, "altered_type")
+case("HT5", "CREATE (s:Stop {name: 'Zuid'})-[r:LEG]->(:Halt) RETURN s.name AS name, type(r) AS type", CYPHER, "altered_type")
+case("HT6", "ALTER CURRENT GRAPH TYPE ADD { (:Stop {name INT64}) }", CYPHER, "altered_type")
+case("HT7", "CREATE (:Stop)-[r:NEAR]->(:Halt) RETURN type(r) AS type", CYPHER, "altered_type")
 
 # HX: a SPARQL FILTER over the join of a sub-SELECT, VALUES or a UNION reads the joined row, not one side of
 #     the join (0.6.5; HX1 gave a row per person, HX2 and HX3 kept or lost rows by the order of the rows and
@@ -5178,5 +5207,18 @@ case("HX1", RDF_PREFIXES + "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ex:age ?a }
 case("HX2", "SELECT ?z WHERE { VALUES ?z { 2 UNDEF } FILTER(?z > 1) VALUES ?z { UNDEF 2 } }", SPARQL, "rdf")
 case("HX3", "SELECT ?y ?z WHERE { VALUES ?z { 2 UNDEF } FILTER(!BOUND(?z)) { BIND(1 AS ?y) } UNION { BIND(2 AS ?z) } }", SPARQL, "rdf")
 case("HX4", "SELECT ?z WHERE { VALUES ?z { 1 2 } FILTER(?z > 1) VALUES ?z { 2 3 } }", SPARQL, "rdf")
+
+# A sum or a difference of dates, datetimes and durations that does not fit (0.6.5; a wrong value
+#     without an error), and a time that goes round the clock. HJ127 is right
+case("HJ124", "RETURN toString(localdatetime('2400-01-01T00:00') - localdatetime('2000-01-01T00:00')) AS d")
+case("HJ125", "RETURN toString(localdatetime('2024-01-01T00:00') + duration({days: 200000000})) AS a")
+case("HJ126", "RETURN toString(duration({hours: 2000000}) + duration({hours: 2000000})) AS d, toString(date('2024-01-01') + duration({years: 9000000})) AS a")
+case("HJ127", "RETURN toString(localdatetime('2292-01-01T00:00') - localdatetime('2000-01-01T00:00')) AS d, toString(date('2400-01-01') - date('2000-01-01')) AS e")
+case("HJ128", "RETURN toString(localtime('23:59') + duration({hours: 2562047})) AS a, toString(localtime('00:01') - duration({hours: 2562047})) AS b")
+case("HJ132", "RETURN CAST([1, null] AS LIST<INT64>) AS a, CAST(['2.5', ' 4 '] AS LIST<INT64>) AS b, CAST(['2024-03-15'] AS LIST<DATE>) AS c", GQL)
+case("HJ133", "RETURN CAST([1, 'Alix'] AS LIST<INT64>) AS a", GQL)
+case("HJ134", "RETURN CAST([1e300] AS LIST<INT64>) AS a", GQL)
+case("HJ135", "RETURN datetime({year: 2024, timezone: 'Europe/Amsterdam'}) AS a")
+case("HJ136", "RETURN toString(datetime({year: 2024, timezone: '+02:00'})) AS a, datetime({year: 2024, timezone: null}) AS b, time('12:00+19:00') AS c")
 
 # fmt: on

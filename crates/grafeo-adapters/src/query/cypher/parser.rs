@@ -10,8 +10,17 @@ use crate::query::keywords::unescape_string;
 use crate::query::limits::{
     Chain, DEFAULT_MAX_IDENTIFIER_LENGTH, NameLimit, Nesting, nesting_error_message,
 };
-use crate::query::schema::IndexOptionValue;
+use crate::query::schema::{IndexOptionValue, InlineElementType};
 use grafeo_common::utils::error::{QueryError, QueryErrorKind, Result};
+
+/// An element type written in the body of `ALTER CURRENT GRAPH TYPE`.
+struct WrittenType {
+    element: InlineElementType,
+    /// Whether it has a property block, an empty one too.
+    stated: bool,
+    /// Whether it is an end of an edge pattern.
+    is_end: bool,
+}
 
 /// Cypher query parser.
 pub struct Parser<'a> {
@@ -2349,7 +2358,7 @@ impl<'a> Parser<'a> {
         let mut names = Vec::new();
         if self.current.kind == TokenKind::Star {
             self.advance();
-            names.push("*".to_string());
+            names.push(grafeo_common::types::STAR.to_string());
         } else if self.current.kind != TokenKind::RParen {
             loop {
                 names.push(self.expect_identifier()?);
@@ -2825,14 +2834,16 @@ impl<'a> Parser<'a> {
         // Determine the operation: SET, ADD, or DROP
         if self.current.kind == TokenKind::Set {
             self.advance(); // consume SET
-            let (node_types, edge_types) = self.parse_inline_graph_type_body()?;
+            let written = self.parse_inline_graph_type_body()?;
+            let inline_types: Vec<_> = written.into_iter().map(|t| t.element).collect();
+            let (node_types, edge_types) = gql::element_type_names(&inline_types);
             // SET replaces the entire graph type: map to CreateGraphType with or_replace=true
             Ok(Some(Statement::Schema(
                 gql::SchemaStatement::CreateGraphType(gql::CreateGraphTypeStatement {
                     name: "__current__".to_string(),
-                    node_types: node_types.iter().map(|t| t.name().to_string()).collect(),
-                    edge_types: edge_types.iter().map(|t| t.name().to_string()).collect(),
-                    inline_types: node_types.into_iter().chain(edge_types).collect(),
+                    node_types,
+                    edge_types,
+                    inline_types,
                     like_graph: None,
                     open: false,
                     if_not_exists: false,
@@ -2842,17 +2853,18 @@ impl<'a> Parser<'a> {
             )))
         } else if self.is_contextual("ADD") {
             self.advance(); // consume ADD
-            let (node_types, edge_types) = self.parse_inline_graph_type_body()?;
-            let mut alterations = Vec::new();
-            for nt in &node_types {
-                alterations.push(gql::GraphTypeAlteration::AddNodeType(nt.name().to_string()));
-            }
-            for et in &edge_types {
-                alterations.push(gql::GraphTypeAlteration::AddEdgeType(et.name().to_string()));
-            }
+            let mut written = self.parse_inline_graph_type_body()?;
+            // An end of a pattern without a property block only says where the edge goes.
+            written.retain(|t| t.stated || !t.is_end);
+            let (nodes, edges) = gql::element_type_names(written.iter().map(|t| &t.element));
+            let nodes = nodes.into_iter().map(gql::GraphTypeAlteration::AddNodeType);
+            let edges = edges.into_iter().map(gql::GraphTypeAlteration::AddEdgeType);
+            let alterations = nodes.chain(edges).collect();
+            written.retain(|t| t.stated);
             Ok(Some(Statement::Schema(
                 gql::SchemaStatement::AlterGraphType(gql::AlterGraphTypeStatement {
                     name: "__current__".to_string(),
+                    inline_types: written.into_iter().map(|t| t.element).collect(),
                     alterations,
                     span: None,
                 }),
@@ -2861,22 +2873,20 @@ impl<'a> Parser<'a> {
             && self.current.text.eq_ignore_ascii_case("DROP")
         {
             self.advance(); // consume DROP
-            let (node_types, edge_types) = self.parse_inline_graph_type_body()?;
-            let mut alterations = Vec::new();
-            for nt in &node_types {
-                alterations.push(gql::GraphTypeAlteration::DropNodeType(
-                    nt.name().to_string(),
-                ));
-            }
-            for et in &edge_types {
-                alterations.push(gql::GraphTypeAlteration::DropEdgeType(
-                    et.name().to_string(),
-                ));
-            }
+            let mut written = self.parse_inline_graph_type_body()?;
+            written.retain(|t| !t.is_end);
+            let (nodes, edges) = gql::element_type_names(written.iter().map(|t| &t.element));
+            let nodes = nodes
+                .into_iter()
+                .map(gql::GraphTypeAlteration::DropNodeType);
+            let edges = edges
+                .into_iter()
+                .map(gql::GraphTypeAlteration::DropEdgeType);
             Ok(Some(Statement::Schema(
                 gql::SchemaStatement::AlterGraphType(gql::AlterGraphTypeStatement {
                     name: "__current__".to_string(),
-                    alterations,
+                    inline_types: Vec::new(),
+                    alterations: nodes.chain(edges).collect(),
                     span: None,
                 }),
             )))
@@ -2893,25 +2903,20 @@ impl<'a> Parser<'a> {
     /// - `(:Label)` for a node type without properties
     ///
     /// Property types support both `prop TYPE` (GQL) and `prop :: TYPE` (Neo4j) syntax.
-    fn parse_inline_graph_type_body(
-        &mut self,
-    ) -> Result<(
-        Vec<crate::query::schema::InlineElementType>,
-        Vec<crate::query::schema::InlineElementType>,
-    )> {
-        use crate::query::schema::InlineElementType;
-
+    fn parse_inline_graph_type_body(&mut self) -> Result<Vec<WrittenType>> {
         self.expect(TokenKind::LBrace)?;
 
-        let mut node_types = Vec::new();
-        let mut edge_types = Vec::new();
-
+        let mut types = Vec::new();
         while self.current.kind != TokenKind::RBrace && self.current.kind != TokenKind::Eof {
             // Each element starts with a node pattern: (...)
-            let element = self.parse_inline_type_element()?;
-            match element {
-                InlineElementType::Node { .. } => node_types.push(element),
-                InlineElementType::Edge { .. } => edge_types.push(element),
+            let node = self.parse_inline_node_type()?;
+            if matches!(
+                self.current.kind,
+                TokenKind::Minus | TokenKind::LeftArrow | TokenKind::DoubleDash
+            ) {
+                types.extend(self.parse_inline_edge_type(node)?);
+            } else {
+                types.push(node);
             }
 
             // Optional comma between elements
@@ -2921,124 +2926,83 @@ impl<'a> Parser<'a> {
         }
 
         self.expect(TokenKind::RBrace)?;
-        Ok((node_types, edge_types))
+        Ok(types)
     }
 
-    /// Parses a single inline type element.
-    ///
-    /// Starting from `(`, determines whether it is a node type or an edge type
-    /// by looking for a following `-[` pattern.
-    fn parse_inline_type_element(&mut self) -> Result<crate::query::schema::InlineElementType> {
-        use crate::query::schema::InlineElementType;
-
+    /// Parses a node pattern of a graph type body: `(:Label)` or
+    /// `(:Label { prop TYPE [NOT NULL], ... })`.
+    fn parse_inline_node_type(&mut self) -> Result<WrittenType> {
         self.expect(TokenKind::LParen)?;
-
-        // Parse the node label: :Label
         self.expect(TokenKind::Colon)?;
-        let label = self.expect_schema_name()?;
-
-        // Parse optional properties: { prop TYPE [NOT NULL], ... }
-        let properties = if self.current.kind == TokenKind::LBrace {
+        let name = self.expect_schema_name()?;
+        let stated = self.current.kind == TokenKind::LBrace;
+        let properties = if stated {
             self.parse_inline_property_defs()?
         } else {
             Vec::new()
         };
-
         self.expect(TokenKind::RParen)?;
-
-        // Check if this is an edge pattern: (...)-[:TYPE]->(...) or (...)<-[:TYPE]-(...)
-        if self.current.kind == TokenKind::Minus
-            || self.current.kind == TokenKind::Arrow
-            || self.current.kind == TokenKind::LeftArrow
-            || self.current.kind == TokenKind::DoubleDash
-        {
-            // This node is the source of an edge type
-            let source_label = label;
-            let source_props = properties;
-
-            // Parse the edge direction and type
-            self.parse_inline_edge_type(source_label, source_props)
-        } else {
-            // Stand-alone node type
-            Ok(InlineElementType::Node {
-                name: label,
+        Ok(WrittenType {
+            element: InlineElementType::Node {
+                name,
                 properties,
                 key_labels: Vec::new(),
                 is_reference: false,
-            })
-        }
+            },
+            stated,
+            is_end: false,
+        })
     }
 
-    /// Parses an inline edge type pattern after the source node has been parsed.
-    ///
-    /// Handles: `(...)-[:TYPE { props }]->(:Dst)` and `(...)<-[:TYPE { props }]-(:Dst)`
-    fn parse_inline_edge_type(
-        &mut self,
-        source_label: String,
-        _source_props: Vec<crate::query::schema::PropertyDefinition>,
-    ) -> Result<crate::query::schema::InlineElementType> {
-        use crate::query::schema::InlineElementType;
-
-        // Determine direction and consume leading arrow part
-        let (is_outgoing, _is_undirected) = match self.current.kind {
-            TokenKind::Minus => {
-                // - followed by [ => outgoing: -[:TYPE]-> or undirected: -[:TYPE]-
-                self.advance(); // consume -
-                (true, false)
-            }
-            TokenKind::LeftArrow => {
-                // <- is incoming: <-[:TYPE]-
-                self.advance(); // consume <-
-                (false, false)
-            }
-            TokenKind::DoubleDash => {
-                // -- undirected (edge without brackets)
-                self.advance();
-                (true, true)
-            }
-            _ => return Err(self.error("Expected edge pattern (-, <-, or --)")),
-        };
+    /// Parses the edge pattern after its first node, `first`: what
+    /// `(...)-[:TYPE { props }]->(...)`, `(...)<-[:TYPE]-(...)` or the
+    /// undirected `(...)-[:TYPE]-(...)` declares, as GQL reads them. That is
+    /// its two node types, then the edge type.
+    fn parse_inline_edge_type(&mut self, mut first: WrittenType) -> Result<[WrittenType; 3]> {
+        let incoming = self.current.kind == TokenKind::LeftArrow;
+        self.advance(); // consume -, <- or --
 
         // Parse edge type: [:TYPE { props }]
         self.expect(TokenKind::LBracket)?;
         self.expect(TokenKind::Colon)?;
-        let edge_label = self.expect_schema_name()?;
-
-        let edge_props = if self.current.kind == TokenKind::LBrace {
+        let name = self.expect_schema_name()?;
+        let stated = self.current.kind == TokenKind::LBrace;
+        let properties = if stated {
             self.parse_inline_property_defs()?
         } else {
             Vec::new()
         };
-
         self.expect(TokenKind::RBracket)?;
 
-        // Consume trailing arrow
-        if self.current.kind == TokenKind::Arrow {
-            self.advance(); // consume ->
-        } else if self.current.kind == TokenKind::Minus {
-            self.advance(); // consume - (undirected or incoming closing)
+        // Consume trailing arrow: `-` closes an incoming or an undirected edge.
+        let undirected = !incoming && self.current.kind == TokenKind::Minus;
+        if matches!(self.current.kind, TokenKind::Arrow | TokenKind::Minus) {
+            self.advance();
         }
 
-        // Parse target node: (:Label)
-        self.expect(TokenKind::LParen)?;
-        self.expect(TokenKind::Colon)?;
-        let target_label = self.expect_schema_name()?;
-        self.expect(TokenKind::RParen)?;
-
-        let (src_types, tgt_types) = if is_outgoing {
-            (vec![source_label], vec![target_label])
-        } else {
-            (vec![target_label], vec![source_label])
+        let mut second = self.parse_inline_node_type()?;
+        (first.is_end, second.is_end) = (true, true);
+        let mut source_node_types = vec![first.element.name().to_string()];
+        let mut target_node_types = vec![second.element.name().to_string()];
+        if undirected {
+            source_node_types.append(&mut target_node_types);
+            target_node_types.clone_from(&source_node_types);
+        } else if incoming {
+            std::mem::swap(&mut source_node_types, &mut target_node_types);
+        }
+        let edge = WrittenType {
+            element: InlineElementType::Edge {
+                name,
+                properties,
+                key_labels: Vec::new(),
+                source_node_types,
+                target_node_types,
+                is_reference: false,
+            },
+            stated,
+            is_end: false,
         };
-
-        Ok(InlineElementType::Edge {
-            name: edge_label,
-            properties: edge_props,
-            key_labels: Vec::new(),
-            source_node_types: src_types,
-            target_node_types: tgt_types,
-            is_reference: false,
-        })
+        Ok([first, second, edge])
     }
 
     /// Reads the same scalar, temporal and nested list property types as GQL,
@@ -5326,10 +5290,12 @@ mod tests {
         if let Statement::Schema(SchemaStatement::CreateGraphType(create)) = stmt {
             assert_eq!(create.name, "__current__");
             assert!(create.or_replace);
-            // Should have one edge type (no separate node types extracted from patterns)
-            assert_eq!(create.inline_types.len(), 1);
+            // Each end of the pattern, then its edge type; a name is listed once.
+            assert_eq!(create.node_types, ["Person"]);
+            assert_eq!(create.edge_types, ["KNOWS"]);
+            assert_eq!(create.inline_types.len(), 3);
             assert!(matches!(
-                &create.inline_types[0],
+                &create.inline_types[2],
                 InlineElementType::Edge {
                     name,
                     source_node_types,
@@ -5353,15 +5319,12 @@ mod tests {
         );
         if let Statement::Schema(SchemaStatement::CreateGraphType(create)) = stmt {
             assert_eq!(create.name, "__current__");
-            assert_eq!(create.inline_types.len(), 2);
-            // First is a node type
-            assert!(
-                matches!(&create.inline_types[0], InlineElementType::Node { name, .. } if name == "Person")
-            );
-            // Second is an edge type
-            assert!(
-                matches!(&create.inline_types[1], InlineElementType::Edge { name, .. } if name == "KNOWS")
-            );
+            let names: Vec<_> = create.inline_types.iter().map(|t| t.name()).collect();
+            assert_eq!(names, ["Person", "Person", "Person", "KNOWS"]);
+            assert!(matches!(
+                &create.inline_types[0],
+                InlineElementType::Node { properties, .. } if properties.len() == 1
+            ));
         } else {
             panic!("Expected Schema(CreateGraphType), got {stmt:?}");
         }
@@ -5492,10 +5455,10 @@ mod tests {
             "ALTER CURRENT GRAPH TYPE SET { (:Person)-[:KNOWS { since INTEGER }]->(:Person) }",
         );
         if let Statement::Schema(SchemaStatement::CreateGraphType(create)) = stmt {
-            assert_eq!(create.inline_types.len(), 1);
+            assert_eq!(create.inline_types.len(), 3);
             if let InlineElementType::Edge {
                 name, properties, ..
-            } = &create.inline_types[0]
+            } = &create.inline_types[2]
             {
                 assert_eq!(name, "KNOWS");
                 assert_eq!(properties.len(), 1);
@@ -5665,7 +5628,7 @@ mod tests {
         );
         assert_eq!(
             scope_of("MATCH (a) CALL (*) { RETURN 1 AS x } RETURN x"),
-            names(&["*"])
+            names(&[grafeo_common::types::STAR])
         );
         assert_eq!(
             scope_of("MATCH (a) CALL () { RETURN 1 AS x } RETURN x"),

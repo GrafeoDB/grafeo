@@ -34,7 +34,7 @@ use super::bitset::Bitset;
 use super::residency::{ChunkRef, Missing, PartKind};
 use super::section::Bounds;
 use super::slots::GroupRows;
-use super::updates::{Updates, VECTORS};
+use super::updates::{KeptByRow, Updates, VECTORS};
 use super::versions::VECTOR_ROWS;
 use crate::codec::column_chunk::{
     ColumnChunk, DictCursor, DictView, LazyPointView, PointView, StringZoneMap, ZoneMap,
@@ -2459,6 +2459,9 @@ fn column_of<'a>(
     }
 }
 
+/// What the chains of one vector kept of its values, by key.
+pub(super) type KeptValues<'a> = Vec<(u32, KeptByRow<'a, Option<Value>>)>;
+
 /// The columns of a row group, by property key id.
 ///
 /// Each write measures the column it changes before and after, hot (after
@@ -3702,6 +3705,15 @@ impl Columns {
             .and_then(Column::updates)
             .into_iter()
             .flat_map(move |updates| updates.kept_stamped(row))
+    }
+
+    /// What the update chains kept of the vector of `row`, by key (see
+    /// [`Updates::by_row`]).
+    pub(super) fn kept_by_row(&self, row: usize, wanted: impl Fn(u64) -> bool) -> KeptValues<'_> {
+        self.by_key
+            .iter()
+            .filter_map(|(key, column)| Some((*key, column.updates()?.by_row(row, &wanted))))
+            .collect()
     }
 
     /// Every value the update chains keep: its row, the stamp of the write over it, and the

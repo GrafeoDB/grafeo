@@ -105,7 +105,7 @@ GQLSTATUS says what kind of condition it is, as SQL's SQLSTATE does:
 | `22003`   | numeric value out of range     | `RETURN 9223372036854775807 + 1`, an integer `sum` past 64 bits, a decimal `sum` past 38 digits, `CAST(1.0e19 AS INT64)`, `toInteger(Infinity)` |
 | `22007`   | invalid datetime format        | `CAST('Alix' AS DATE)`, `CAST('2024-13-01' AS DATE)`: text that gives no value of the date, time or datetime type it is cast to (`date('Alix')` is null instead) |
 | `22008`   | datetime field overflow        | `localtime.truncate('second', t, {millisecond: 1000})` in Cypher: a field of a temporal value outside its range; the message names the field, the value and the range; `CAST('2024-13-01' AS DATE)` in SQL/PGQ |
-| `22009`   | invalid time zone displacement value | `SESSION SET TIME ZONE 'Europe/Amsterdam'`: a time zone that is not a UTC offset, or one past 14 hours |
+| `22009`   | invalid time zone displacement value | `SESSION SET TIME ZONE 'Europe/Amsterdam'`: a time zone that is not a UTC offset, or one past 14 hours (18 in `datetime({..., timezone: '+19:00'})`) |
 | `22012`   | division by zero               | `RETURN 10 / 0`, `RETURN 10 % 0`                 |
 | `22018`   | invalid character value for cast | `CAST('Alix' AS INT64)`: text that spells no number, cast to an integer, a float or a decimal (`toInteger('Alix')` is null instead) |
 | `22023`   | invalid parameter value        | a procedure argument outside the values it allows, `CALL grafeo.pagerank(2.0)` (a damping above 1); an edge weight an algorithm cannot use, such as NaN, an infinity, or a negative weight for `grafeo.dijkstra`; a negative-cost cycle in `grafeo.min_cost_max_flow` |

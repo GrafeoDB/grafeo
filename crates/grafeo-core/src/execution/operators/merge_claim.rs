@@ -1,11 +1,13 @@
-//! The key a MERGE claims before it creates.
+//! The key a MERGE claims for what it creates.
 //!
 //! Two transactions that MERGE one pattern each read a snapshot without the
 //! other's element, so both would create it. A MERGE that decides to create
-//! claims the pattern's key first, in the transaction (through
+//! claims the pattern's key in the transaction (through
 //! [`ConstraintValidator::claim_pattern`](super::ConstraintValidator::claim_pattern)),
-//! and of two transactions that claim one key the second fails with a
-//! retryable write conflict: its retry sees the element and matches it.
+//! a MERGE of one node before it creates and a MERGE of a path after, in the
+//! same statement. Of two transactions that claim one key the second fails with
+//! a retryable write conflict, which undoes the statement: its retry sees the
+//! element and matches it.
 //!
 //! The key is canonical: two MERGEs claim one key exactly when each would
 //! match what the other creates, as a second run of one MERGE matches the
@@ -19,6 +21,10 @@
 //! - a node the row holds: its id;
 //! - a relationship: its type, its match properties as for a node, and its
 //!   direction.
+//!
+//! A value that reads another element of the pattern (`id(a)`) is left out as
+//! well: it may differ in each transaction, and one key too many in common is
+//! only a conflict that a retry solves.
 //!
 //! A path and its reverse are one key (the smaller fingerprint of the two
 //! orientations), and a pattern with an undirected relationship claims two:
@@ -339,7 +345,7 @@ impl<'a> PatternKey<'a> {
 
 /// Where an element of a MERGE pattern is, in path order, for the
 /// [`CreateOperator`](super::CreateOperator) of the MERGE's create branch,
-/// which claims the pattern before it creates (see
+/// which claims the pattern once it created it (see
 /// [`CreateOperator::with_claim`](super::CreateOperator::with_claim)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimSource {

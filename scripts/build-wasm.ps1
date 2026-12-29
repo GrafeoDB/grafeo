@@ -111,9 +111,12 @@ $($moduleField)  "types": "grafeo_wasm.d.ts",
 $packageJson | Out-File -FilePath (Join-Path $OutDir "package.json") -Encoding utf8 -NoNewline
 
 # Step 2c: optimize with the pinned wasm-opt verified in the preflight above.
+# The three passes left out make the gzipped module larger.
 $wasmPath = Join-Path $OutDir "grafeo_wasm_bg.wasm"
-Write-Host "  wasm-opt (-O1)..."
-& wasm-opt -O1 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int $wasmPath -o "$wasmPath.opt"
+Write-Host "  wasm-opt (-O3)..."
+& wasm-opt -O3 --converge --skip-pass=reorder-functions `
+    --skip-pass=local-cse --skip-pass=inlining-optimizing `
+    --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int $wasmPath -o "$wasmPath.opt"
 if ($LASTEXITCODE -ne 0) { throw "wasm-opt failed" }
 Move-Item -Force "$wasmPath.opt" $wasmPath
 

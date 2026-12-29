@@ -44,10 +44,10 @@ Edge:
 ```
 Subject-Predicate-Object Triples:
 
-<http://example.org/Alix> <rdf:type> <http://example.org/Person>
-<http://example.org/Alix> <foaf:name> "Alix"
-<http://example.org/Alix> <foaf:age> "30"^^xsd:integer
-<http://example.org/Alix> <foaf:knows> <http://example.org/Gus>
+<http://example.org/Alix> rdf:type <http://example.org/Person>
+<http://example.org/Alix> foaf:name "Alix"
+<http://example.org/Alix> foaf:age "30"^^xsd:integer
+<http://example.org/Alix> foaf:knows <http://example.org/Gus>
 ```
 
 ## When to Use Each

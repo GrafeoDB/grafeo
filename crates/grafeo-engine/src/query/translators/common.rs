@@ -37,6 +37,8 @@ use crate::query::plan::{ReturnItem, ReturnOp};
 pub(crate) use crate::query::planner::lpg::subquery::subquery_reads;
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 use crate::query::planner::lpg::subquery::{names_in_subqueries, unbound_reads};
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+use grafeo_common::types::STAR;
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 use grafeo_common::types::Value;
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
@@ -63,7 +65,7 @@ pub(crate) fn expand_subquery_return_star(
     let [item] = ret.items.as_slice() else {
         return Ok(());
     };
-    if !matches!(&item.expression, LogicalExpression::Variable(name) if name == "*") {
+    if !item.expression.is_star() {
         return Ok(());
     }
     let (Some(outer), Some(bound)) = (outer, ret.input.bound_variables(outer)) else {
@@ -814,7 +816,7 @@ pub(crate) fn call_imports(
     shared_variables: &[String],
     outer: Option<&HashSet<String>>,
 ) -> Vec<String> {
-    if shared_variables.iter().any(|name| name == "*") {
+    if shared_variables.iter().any(|name| name == STAR) {
         let mut names: Vec<String> = outer.into_iter().flatten().cloned().collect();
         names.retain(|name| !name.starts_with(HIDDEN_COLUMN));
         names.sort_unstable();
@@ -1665,7 +1667,7 @@ impl GeneratedNames {
 fn may_hold_other_names(plan: &LogicalOperator) -> bool {
     match plan {
         LogicalOperator::CallProcedure(_) => true,
-        LogicalOperator::ParameterScan(scan) => scan.columns.iter().any(|column| column == "*"),
+        LogicalOperator::ParameterScan(scan) => scan.columns.iter().any(|column| column == STAR),
         _ => plan.children().into_iter().any(may_hold_other_names),
     }
 }
@@ -2865,7 +2867,7 @@ pub(crate) fn push_set_property(
                 && set
                     .properties
                     .iter()
-                    .all(|(name, value)| name != "*" && constant(value)) =>
+                    .all(|(name, value)| name != STAR && constant(value)) =>
         {
             set.properties.push((property, value));
             LogicalOperator::SetProperty(set)
@@ -2967,7 +2969,7 @@ fn write_input_mut(op: &mut LogicalOperator) -> Option<&mut LogicalOperator> {
 fn join_input(op: &mut LogicalOperator, input: LogicalOperator) {
     if let LogicalOperator::SetProperty(set) = op
         && !set.replace
-        && set.properties.iter().all(|(name, _)| name != "*")
+        && set.properties.iter().all(|(name, _)| name != STAR)
     {
         let variable = std::mem::take(&mut set.variable);
         *op = std::mem::take(&mut set.properties)
@@ -3023,11 +3025,7 @@ pub(crate) fn wrap_limit(input: LogicalOperator, count: impl Into<CountExpr>) ->
 pub(crate) fn branch_output_columns(op: &LogicalOperator) -> Option<Vec<Option<String>>> {
     match op {
         LogicalOperator::Return(ret) => {
-            if ret
-                .items
-                .iter()
-                .any(|item| matches!(&item.expression, LogicalExpression::Variable(v) if v == "*"))
-            {
+            if ret.is_star() {
                 return None;
             }
             Some(

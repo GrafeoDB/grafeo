@@ -2329,6 +2329,463 @@ fn a_list_that_nothing_reads_is_not_built() {
     assert!(!plan(&db, read).contains("[reachability"), "{read}");
 }
 
+/// The condition of a part binds the part's names itself, so it reads none of their lists.
+#[test]
+fn a_list_that_only_the_condition_of_its_part_names_is_not_built() {
+    let db = TWO_ROUTES.open();
+    let two = [
+        "((_a)-[_e:F]->(m)-[_f:F]->(_b) WHERE m.k > 2)",
+        "(()-[:F]->(m)-[:F]->() WHERE m.k > 2)",
+    ];
+    let one = [
+        "((_a)-[_e:F]->(m) WHERE m.k > 2)",
+        "(()-[:F]->(m) WHERE m.k > 2)",
+    ];
+    // Rows, the lengths of `m` together, and the rows whose `m` has the last node, k = 4
+    for ([named, unnamed], times, count, sizes, with_last) in [
+        (two, "{1}", "1", "1", "1"),
+        (two, "{1,2}", "1", "1", "1"),
+        (one, "{1}", "3", "3", "1"),
+        (one, "{1,2}", "4", "5", "2"),
+    ] {
+        let query = format!("MATCH {named}{times} RETURN count(*) AS c");
+        assert_eq!(rows(&db, &query), [[count]], "{query}");
+        let of_named = plan(&db, &query);
+        assert!(!of_named.contains(" AS m"), "{query}: {of_named}");
+        let query = format!("MATCH {unnamed}{times} RETURN count(*) AS c");
+        assert_eq!(rows(&db, &query), [[count]], "{query}");
+        // The constant in place of the lists has the first one's name
+        let of_unnamed = plan(&db, &query).replace("true AS m", "true AS _");
+        assert_eq!(of_named, of_unnamed, "{query}");
+
+        // One that is read is built, also where the reader binds the same name
+        let query = format!("MATCH {named}{times} RETURN sum(size(m)) AS n");
+        assert_eq!(rows(&db, &query), [[sizes]], "{query}");
+        for any in ["any(x IN m WHERE x.k = 4)", "any(m IN m WHERE m.k = 4)"] {
+            let query = format!("MATCH {named}{times} WHERE {any} RETURN count(*) AS c");
+            assert_eq!(rows(&db, &query), [[with_last]], "{query}");
+            assert!(plan(&db, &query).contains(" AS m"), "{query}");
+        }
+    }
+    // A condition that reads only the row, and one that reads nothing
+    for (condition, count) in [
+        ("s.k = 1", "2"),
+        ("s.k = 2", "0"),
+        ("true", "2"),
+        ("false", "0"),
+    ] {
+        for times in ["{1}", "{1,2}"] {
+            let query = format!(
+                "MATCH (s {{k: 1}}) RETURN COUNT {{ MATCH ((a)-[:F]->(m)-[:F]->(b) WHERE {condition}){times} }} AS c"
+            );
+            assert_eq!(rows(&db, &query), [[count]], "{query}");
+        }
+    }
+}
+
+/// The condition of a part that may raise sees only what matches the whole part: not the last
+/// node of the chain (k = 4), which has no edge to go on. No list is built for it either. A
+/// null, or a list with one, is not true, wherever the condition stands.
+#[test]
+fn a_condition_that_may_raise_sees_no_row_its_part_drops() {
+    let db = chain();
+    for (condition, count) in [
+        ("10 / (4 - m.k) > 4", "2"),
+        ("10 / (4 - a.k) > 0", "2"),
+        ("10 / (m.k - 1) > 0", "2"),
+        ("10 / (b.k - 1) > 2", "2"),
+        ("m.k > 1 AND 10 / (4 - m.k) > 4", "2"),
+        ("NOT (10 / (4 - m.k) > 5)", "1"),
+        ("size(m.missing) > 0", "0"),
+        ("m.k IN null", "0"),
+        ("m.k IN [2, null]", "1"),
+        ("NOT (m.k IN [2, null])", "0"),
+        ("m.k > null", "0"),
+    ] {
+        for times in ["{1}", "{1,2}"] {
+            let part = format!("((a)-[:R]->(m)-[:R]->(b) WHERE {condition}){times}");
+            for query in [
+                format!("MATCH {part} RETURN count(*) AS c"),
+                format!("MATCH (x) {part} (y) RETURN count(*) AS c"),
+                format!("MATCH (x:P {{k: 3}}) RETURN COUNT {{ MATCH {part} }} AS c"),
+            ] {
+                assert_eq!(rows(&db, &query), [[count]], "{query}");
+            }
+            let query = format!("MATCH {part} RETURN count(*) AS c");
+            let plan = plan(&db, &query);
+            assert!(!plan.contains(" AS m"), "{query}: {plan}");
+        }
+    }
+    // The own condition of an edge: the last edge (w = 3) goes to the last node
+    for (edge, once, twice) in [
+        // Without the first edge, each of the three is the second one
+        ("-[e:R WHERE 10 / (3 - e.w) > 0]->?", "5", "9"),
+        ("-[e:R WHERE 10 / (3 - e.w) > 0]->{1,1}", "2", "2"),
+        ("-[e:R WHERE 10 / (3 - e.w) > 0]->", "2", "2"),
+    ] {
+        for (times, count) in [("{1}", once), ("{1,2}", twice)] {
+            let query = format!("MATCH ((a){edge}(m)-[:R]->(b)){times} RETURN count(*) AS c");
+            assert_eq!(rows(&db, &query), [[count]], "{query}");
+        }
+    }
+    // SQL/PGQ does not compare a number with a text, here of a node without an edge
+    #[cfg(feature = "sql-pgq")]
+    {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(
+            "INSERT (a:P {k: 1})-[:R]->(:P {k: 2})-[:R]->(:P {k: 3}), (a)-[:R]->(:P {k: 'x'})",
+        )
+        .unwrap();
+        let query = "SELECT * FROM GRAPH_TABLE (MATCH ((a)-[:R]->(m)-[:R]->(b) WHERE m.k > 1){1} COLUMNS (1 AS n))";
+        let result = db.session().execute_sql(query).unwrap();
+        assert_eq!(result.rows().len(), 1);
+    }
+}
+
+/// So does the condition of a pattern in parentheses without a quantifier, also beside one that
+/// cannot raise, which still goes to the node it reads, and beside a subquery.
+#[test]
+fn a_condition_that_may_raise_sees_no_row_its_parentheses_drop() {
+    let db = chain();
+    // The same chain, but the node with k = 4 has the second edge
+    let raises = GrafeoDB::new_in_memory();
+    raises
+        .execute("INSERT (:P {k: 1})-[:R {w: 1}]->(:P {k: 4})-[:R {w: 2}]->(:P {k: 3})")
+        .unwrap();
+    let division = "10 / (4 - m.k) > 4";
+    let part = |condition: &str| format!("((a)-[:R]->(m)-[:R]->(b) WHERE {condition})");
+    let of_m = part(division);
+    for (query, count) in [
+        (format!("MATCH {of_m} RETURN count(*)"), "2"),
+        (format!("MATCH p = {of_m} RETURN count(*)"), "2"),
+        (format!("MATCH (s) {of_m} (t) RETURN count(*)"), "2"),
+        (
+            format!("MATCH (x:P) RETURN sum(COUNT {{ MATCH {of_m} WHERE a.k = x.k }})"),
+            "2",
+        ),
+        (
+            format!("MATCH (a:P) WHERE EXISTS {{ MATCH {of_m} }} RETURN count(*)"),
+            "2",
+        ),
+        (
+            format!("MATCH (a:P) OPTIONAL MATCH {of_m} RETURN count(b)"),
+            "2",
+        ),
+        (
+            format!(
+                "MATCH {} RETURN count(*)",
+                part(&format!("a.k = 1 AND {division}"))
+            ),
+            "1",
+        ),
+        (
+            format!(
+                "MATCH {} RETURN count(*)",
+                part(&format!("{division} AND a.k = 1"))
+            ),
+            "1",
+        ),
+        (
+            format!(
+                "MATCH {} RETURN count(*)",
+                part(&format!("{division} OR a.k = 9"))
+            ),
+            "2",
+        ),
+        (
+            format!(
+                "MATCH {} RETURN count(*)",
+                part(&format!("{division} AND EXISTS {{ MATCH (m)-[:R]->(b) }}"))
+            ),
+            "2",
+        ),
+        (
+            format!(
+                "MATCH {} RETURN count(*)",
+                part(&format!("EXISTS {{ MATCH (m)-[:R]->(b) }} AND {division}"))
+            ),
+            "2",
+        ),
+    ] {
+        assert_eq!(rows(&db, &query), [[count]], "{query}");
+        let error = raises.execute(&query).unwrap_err().to_string();
+        assert!(error.contains("division by zero"), "{query}: {error}");
+    }
+    // One edge, with a quantifier of its own or not: the last node has none
+    for (edge, condition, count) in [
+        ("-[:R]->", "10 / (4 - a.k) > 2", "3"),
+        ("-[r:R]->", "10 / (4 - a.k) > r.w", "3"),
+        ("-[:R]->{1}", "10 / (4 - a.k) > 2", "3"),
+        ("-[r:R]->{1}", "10 / (4 - a.k) > 2", "3"),
+        ("-[r:R]->{1}", "r.w > 0 AND 10 / (4 - a.k) > 2", "3"),
+        ("-[r:R]->{1}", "10 / (4 - a.k) > 2 AND r.w > 0", "3"),
+        (
+            "-[r:R]->{1}",
+            "EXISTS { MATCH (a)-[r]->() } AND 10 / (4 - a.k) > 2",
+            "3",
+        ),
+        (
+            "-[r:R]->{1}",
+            "10 / (4 - a.k) > r.w AND EXISTS { MATCH (a)-[r]->() }",
+            "3",
+        ),
+        ("-[r:R]->{1,2}", "10 / (4 - a.k) > 2", "5"),
+        ("-[r:R]->{1,2}", "10 / (4 - a.k) > 2 AND size(r) = 1", "3"),
+    ] {
+        let query = format!("MATCH ((a){edge}(b) WHERE {condition}) RETURN count(*)");
+        assert_eq!(rows(&db, &query), [[count]], "{query}");
+    }
+    // Nor does it when nothing it reads is bound in the parentheses, or an end has no name
+    for (query, count) in [
+        (
+            "MATCH (a:P), (b:P) MATCH ((a)-[:R]->(m)-[:R]->(b) WHERE 10 / (a.k - b.k) < 0) RETURN count(*)",
+            "2",
+        ),
+        (
+            "MATCH (a:P), (b:P) MATCH ((a)-[:R]->(b) WHERE 10 / (a.k - b.k) < 0) RETURN count(*)",
+            "3",
+        ),
+        (
+            "MATCH (b:P) MATCH ((a)-[:R]->(m)-[:R]->(b) WHERE 10 / (4 - m.k) > 4) RETURN count(*)",
+            "2",
+        ),
+        (
+            "MATCH ((a)-[:R]->(m)-[:R]->() WHERE 10 / (4 - m.k) > 4) RETURN count(*)",
+            "2",
+        ),
+        (
+            "MATCH ((a)-[r:R]->{1}(b {k: 3}) WHERE 10 / (r.w - 1) > 0) RETURN count(*)",
+            "1",
+        ),
+        (
+            "MATCH (b:P {k: 3}) MATCH ((a)-[r:R]->{1}(b) WHERE 10 / (r.w - 1) > 0) RETURN count(*)",
+            "1",
+        ),
+        (
+            "MATCH ((a)-[r:R]->{1}(b:Q) WHERE 10 / (r.w - 1) > 0) RETURN count(*)",
+            "0",
+        ),
+        (
+            "MATCH (s) ((a)-[r:R]->{1}(b) WHERE 10 / (r.w - 1) > 0) (t {k: 3}) RETURN count(*)",
+            "1",
+        ),
+        (
+            "MATCH (s) ((a)-[r:R]->(b) WHERE 10 / (r.w - 1) > 0) (t WHERE t.k > 2) RETURN count(*)",
+            "2",
+        ),
+        (
+            "MATCH (s) ((a)-[:R]->(b) WHERE s.k > 1 AND t.k > 3) (t) RETURN count(*)",
+            "1",
+        ),
+        (
+            "MATCH ((a)-[r:R]->(b:Q) WHERE 10 / (r.w - 1) > 0) RETURN count(*)",
+            "0",
+        ),
+        (
+            "MATCH ((a)-[r:R]->{1}(b {k: 3}) WHERE r.w > 0 AND 10 / (r.w - 1) > a.k) RETURN count(*)",
+            "1",
+        ),
+        (
+            "MATCH ((a)-[:R]->(m)-[:R]->(b) WHERE a <> b AND 10 / (4 - m.k) > 4) MATCH (b)-[:R]->(c) RETURN count(*)",
+            "1",
+        ),
+    ] {
+        assert_eq!(rows(&db, query), [[count]], "{query}");
+    }
+    // One that is kept raises, and what is no truth value keeps nothing
+    let kept = "MATCH ((a)-[r:R]->{1}(b) WHERE 10 / (r.w - 1) > 0) RETURN count(*)";
+    let error = db.execute(kept).unwrap_err().to_string();
+    assert!(error.contains("division by zero"), "{error}");
+    for condition in ["a.k + 1", "a.none / 2 > 1"] {
+        let query = format!("MATCH {} RETURN count(*)", part(condition));
+        assert_eq!(rows(&db, &query), [["0"]], "{query}");
+    }
+    // Behind an OPTIONAL MATCH a node keeps its row, with nulls, where the pattern drops it
+    for (pattern, read, found) in [
+        (
+            "((x)-[:R]->(m)-[:R]->(b) WHERE 10 / (4 - m.k) > x.k + 4)",
+            "b",
+            ["4", "1"],
+        ),
+        (
+            "((x)-[:R]->(m)-[:R]->(b) WHERE 10 / (4 - m.k) > x.k)",
+            "b",
+            ["4", "2"],
+        ),
+        (
+            "(x) ((a)-[:R]->(m)-[:R]->(b) WHERE 10 / (4 - m.k) > x.k){1,2}",
+            "size(b)",
+            ["4", "2"],
+        ),
+        (
+            "((x)-[r:R]->{1,2}(b) WHERE 10 / (4 - x.k) > size(r))",
+            "b",
+            ["6", "5"],
+        ),
+    ] {
+        let query = format!("MATCH (x:P) OPTIONAL MATCH {pattern} RETURN count(*), count({read})");
+        assert_eq!(rows(&db, &query), [found], "{query}");
+    }
+    // What cannot raise is asked of its node, before the edges
+    let query = format!(
+        "MATCH {} RETURN count(*)",
+        part(&format!("a.k = 1 AND {division}"))
+    );
+    let plan = plan(&db, &query);
+    let (first, second) = (
+        plan.rfind("Expand").unwrap(),
+        plan.rfind("(a.k Eq 1)").unwrap(),
+    );
+    assert!(first < second, "{query}: {plan}");
+    #[cfg(feature = "sql-pgq")]
+    {
+        let query = format!("SELECT * FROM GRAPH_TABLE (MATCH {of_m} COLUMNS (a.k AS k))");
+        assert_eq!(db.session().execute_sql(&query).unwrap().rows().len(), 2);
+        assert!(raises.session().execute_sql(&query).is_err());
+    }
+}
+
+/// The own `WHERE` of an element inside parentheses that have a `WHERE` too sees no row that the
+/// rest of the pattern drops, and keeps its names and its place in the plan.
+#[test]
+fn the_own_where_of_an_element_sees_no_row_its_parentheses_drop() {
+    let db = chain();
+    let raises = GrafeoDB::new_in_memory();
+    raises
+        .execute("INSERT (:P {k: 1})-[:R {w: 3}]->(:P {k: 4})-[:R {w: 2}]->(:P {k: 3})")
+        .unwrap();
+    let part = |m: &str, e: &str, condition: &str| {
+        format!("((a)-[e:R {e}]->(m {m})-[:R]->(b) WHERE {condition})")
+    };
+    for (pattern, count) in [
+        (part("WHERE 10 / (4 - m.k) > 4", "", "a.k > 0"), "2"),
+        (part("", "WHERE 10 / (3 - e.w) > 0", "a.k > 0"), "2"),
+        (
+            part("WHERE 10 / (4 - m.k) > 4", "WHERE e.w > 1", "true"),
+            "1",
+        ),
+        (
+            part("WHERE 10 / (4 - m.k) > 4", "", "a.k > 1 OR a.k < 0"),
+            "1",
+        ),
+        (part("WHERE b.k = 3", "", "a.k > 0"), "1"),
+        // The outer condition drops the row that the own one would fail on
+        (part("WHERE 10 / (m.k - 2) > 0", "", "a.k > 1"), "1"),
+        (part("", "WHERE 10 / (e.w - 1) > 0", "a.k > 1"), "1"),
+        (part("WHERE 10 / (b.k - 4) < 0", "", "b.k = 3"), "1"),
+        (part("WHERE 10 / (m.k - 2) > 0", "", "a.k IN [2, 3]"), "1"),
+        (part("WHERE 10 / (m.k - 2) > 0", "", "a.k + 0 > 1"), "1"),
+        (
+            part("", "", "a.k > 1").replace("(a)", "(a WHERE 10 / (a.k - 1) > 0)"),
+            "1",
+        ),
+        // Over one edge it is asked first, but not where the outer one reads only the edge
+        (
+            "((a WHERE a.k > 1)-[e:R]->(b) WHERE 10 / (a.k - 1) > 5)".to_string(),
+            "1",
+        ),
+        (
+            "((a)-[e:R]->(b WHERE 10 / (b.k - 2) > 0) WHERE e.w > 1)".to_string(),
+            "2",
+        ),
+        (
+            "((a)-[e:R]->{1}(b WHERE 10 / (b.k - 2) > 0) WHERE e.w > 1)".to_string(),
+            "2",
+        ),
+        (
+            "((a)-[e:R WHERE e.w < 3]->(b WHERE 10 / (b.k - 2) > 0) WHERE e.w > 1)".to_string(),
+            "1",
+        ),
+        (
+            "((a)-[e:R]->(b WHERE 10 / (b.k - 2) > 0) WHERE e.none + 0 > 1)".to_string(),
+            "0",
+        ),
+        (
+            "((a)-[e:R]->{1}(b WHERE 10 / (b.k - 2) > 0) WHERE e.none + 0 > 1)".to_string(),
+            "0",
+        ),
+        (
+            "((b WHERE b.k > 1)<-[e:R]-(a WHERE 10 / (a.k - 3) < 0) WHERE e.w < 2)".to_string(),
+            "1",
+        ),
+    ] {
+        let query = format!("MATCH {pattern} RETURN count(*)");
+        assert_eq!(rows(&db, &query), [[count]], "{query}");
+        #[cfg(feature = "sql-pgq")]
+        {
+            let query = format!("SELECT * FROM GRAPH_TABLE (MATCH {pattern} COLUMNS (a.k AS k))");
+            let found = db.session().execute_sql(&query).unwrap().rows().len();
+            assert_eq!(found.to_string(), count, "{query}");
+        }
+    }
+    for own in [
+        ("WHERE 10 / (4 - m.k) > 4", ""),
+        ("", "WHERE 10 / (3 - e.w) > 0"),
+    ] {
+        let query = format!("MATCH {} RETURN count(*)", part(own.0, own.1, "a.k > 0"));
+        let error = raises.execute(&query).unwrap_err().to_string();
+        assert!(error.contains("division by zero"), "{query}: {error}");
+    }
+    // A name that nothing binds is an error, and what cannot raise has the plan it has outside
+    let unknown = format!(
+        "MATCH {} RETURN count(*)",
+        part("WHERE zed.k = 1", "", "a.k > 0")
+    );
+    let error = db.execute(&unknown).unwrap_err().to_string();
+    assert!(error.contains("zed"), "{error}");
+    db.create_property_index("k").unwrap();
+    let own = format!(
+        "MATCH {} RETURN count(*)",
+        part("WHERE m.k = 2", "", "a.k > 0")
+    );
+    let outside = format!(
+        "MATCH {} RETURN count(*)",
+        part("", "", "m.k = 2 AND a.k > 0")
+    );
+    assert_eq!(plan(&db, &own), plan(&db, &outside));
+    assert_eq!(rows(&db, &own), [["1"]]);
+}
+
+/// In SQL/PGQ a comparison of two kinds is an error, and a condition written before it, or on an
+/// element, still keeps it from the rows it would fail on.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn a_comparison_in_parentheses_waits_for_the_conditions_that_guard_it() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:P {k: 'x', t: '', n: 1})-[:R]->(:P {k: 2, t: 'ab', n: 2})-[:R]->(:P {k: 3, t: 'ab', n: 3})",
+    )
+    .unwrap();
+    let ask = |part: &str| {
+        db.session().execute_sql(&format!(
+            "SELECT * FROM GRAPH_TABLE (MATCH {part} COLUMNS (a.n AS n))"
+        ))
+    };
+    for part in [
+        "((a)-[:R]->(b) WHERE size(a.t) > 0 AND a.k > 1)",
+        "((a)-[:R]->(b) WHERE a.n + 0 > 1 AND a.k > 1)",
+        "((a WHERE a.n + 0 > 1)-[:R]->(b) WHERE a.k > 1)",
+        "((a)-[:R]->(b WHERE b.n + 0 > 2) WHERE a.k > 1)",
+    ] {
+        assert_eq!(ask(part).unwrap().rows().len(), 1, "{part}");
+    }
+    for part in [
+        "((a)-[:R]->(b) WHERE a.k > 1)",
+        "((a)-[:R]->(b) WHERE a.k > 1 AND a.n + 0 > 1)",
+    ] {
+        let error = ask(part).unwrap_err().to_string();
+        assert!(error.contains("not comparable"), "{part}: {error}");
+    }
+    db.execute("INSERT (:Q {k: 1, n: 1})-[:S]->(:Q {k: 'x'}), (:Q {k: 2, n: 2})-[:S]->(:Q {k: 7})")
+        .unwrap();
+    for part in [
+        "((a)-[:S]->(m) WHERE a.k > 1 AND m.k > 5)",
+        "((a)-[:S]->(m) WHERE 10 / a.k > 0 AND a.k > 1 AND m.k > 5)",
+    ] {
+        assert_eq!(ask(part).unwrap().rows().len(), 1, "{part}");
+    }
+}
+
 /// A chain of four nodes, `k` 1 to 4, whose edges have `w` 1 to 3.
 fn chain() -> GrafeoDB {
     let db = GrafeoDB::new_in_memory();
@@ -2992,30 +3449,218 @@ fn a_subquery_does_not_read_the_list_of_an_edge_repeated_once() {
     assert_eq!(rows(&db, "MATCH (n) RETURN count(*) AS c"), [["4"]]);
 }
 
-/// The condition reads the edge from its list in place: only a subquery needs the edge in a column
-/// of its own.
+/// The condition reads the edge from a column of its own, which is made once, and what is beside it
+/// is still asked of its node, before the edges.
 #[test]
-fn a_condition_on_an_edge_repeated_once_adds_no_step_to_the_plan() {
+fn a_condition_on_an_edge_repeated_once_leaves_the_others_where_they_were() {
     let db = chain();
-    let query = |condition: &str| {
-        format!("MATCH ((a)-[r:R]->{{1}}(b) WHERE {condition}) RETURN a.k AS a, b.k AS b")
-    };
+    db.create_property_index("k").unwrap();
     for condition in [
-        "r.w > 1",
-        "r.w > 1 AND a.k > 0",
+        "r.w > 0",
         "size(r) = 1",
         "type(r) = 'R'",
+        "r.w > 0 AND EXISTS { MATCH (b)-[:R]->() }",
+        "EXISTS { MATCH ()-[r]->(b) }",
     ] {
-        let plan = plan(&db, &query(condition));
-        assert!(!plan.contains("Project"), "{condition}: {plan}");
+        for condition in [
+            format!("{condition} AND a.k = 1"),
+            format!("a.k = 1 AND {condition}"),
+        ] {
+            let query = format!("MATCH ((a)-[r:R]->{{1}}(b) WHERE {condition}) RETURN b.k AS b");
+            let plan = plan(&db, &query);
+            assert_eq!(plan.matches("Project").count(), 1, "{query}: {plan}");
+            // Right above the scan of its node, where it uses the index
+            let below = plan.split("(a.k Eq 1)").nth(1).unwrap_or_default();
+            let next = below.lines().nth(1).unwrap_or_default();
+            assert!(next.contains("NodeScan"), "{query}: {plan}");
+            assert_eq!(rows(&db, &query), [["2"]], "{query}");
+        }
     }
-    let subquery = query("EXISTS { MATCH (a)-[r]->() }");
-    assert!(plan(&db, &subquery).contains("Project"), "{subquery}");
 }
 
-/// The search checks such a condition edge by edge, as it does for an edge without `{1}`.
+/// An `EXISTS` over a repeated part starts from the rows' own nodes, also where its condition reads
+/// a column the part adds.
 #[test]
-fn a_condition_on_an_edge_repeated_once_is_checked_in_the_search() {
+fn exists_over_a_repeated_part_stays_a_semi_join() {
+    let db = chain();
+    for (body, with, without) in [
+        ("((a)-[r:R]->{1}(b) WHERE r.w > 1)", "2 3", "1 4"),
+        (
+            "((a)-[r:R]->{1}(b) WHERE size(r) = 1 AND r.w > 1)",
+            "2 3",
+            "1 4",
+        ),
+        (
+            "(a) ((x)-[r:R]->(y)){1,2} (b) WHERE size(x) = 2",
+            "1 2",
+            "3 4",
+        ),
+        (
+            "(a) ((x)-[r:R]->(y)){1,2} (b) WHERE y[0].k = 3",
+            "2",
+            "1 3 4",
+        ),
+    ] {
+        for (exists, join, expected) in [("EXISTS", "Semi", with), ("NOT EXISTS", "Anti", without)]
+        {
+            let query =
+                format!("MATCH (a:P) WHERE {exists} {{ MATCH {body} }} RETURN a.k AS k ORDER BY k");
+            let plan = plan(&db, &query);
+            assert!(plan.contains(&format!("Join ({join})")), "{query}: {plan}");
+            assert!(plan.contains("DelimScan (a)"), "{query}: {plan}");
+            let found: Vec<_> = rows(&db, &query).into_iter().flatten().collect();
+            assert_eq!(found.join(" "), expected, "{query}");
+        }
+    }
+}
+
+/// A condition that reads only an edge repeated once is the edge's own, so a body that runs once per
+/// row makes no column for it.
+#[test]
+fn a_condition_on_only_an_edge_repeated_once_is_the_edges_own() {
+    let db = chain();
+    let count = |body: &str| format!("MATCH (a:P) RETURN COUNT {{ MATCH {body} }} AS n");
+    for (condition, column) in [
+        ("r.w > 1", false),
+        ("type(r) = 'R' AND r.w > 1", false),
+        ("10 / r.w < 10", false),
+        ("r.w > 1 AND b.k > 1", true),
+    ] {
+        let query = count(&format!("((a)-[r:R]->{{1}}(b) WHERE {condition})"));
+        let plan = plan(&db, &query);
+        assert_eq!(plan.contains("Project"), column, "{query}: {plan}");
+        assert_eq!(rows(&db, &query), [["0"], ["0"], ["1"], ["1"]], "{query}");
+    }
+}
+
+/// A condition that may raise waits for the subquery written before it, over an edge repeated once
+/// as over a plain one, in a read and in a delete.
+#[test]
+fn a_condition_that_may_raise_waits_for_an_exists_over_an_edge_repeated_once() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:N {k: 1})-[:R {w: 1}]->(:N {k: 2})-[:R {w: 2}]->(x:N {k: 3}),
+                (x)-[:R {w: 3}]->(:N {k: 4}), (x)-[:R {w: 2}]->(:N {k: 5})",
+    )
+    .unwrap();
+    for body in [
+        "EXISTS { MATCH (b)-[:R]->() }",
+        "r.w > 0 AND EXISTS { MATCH (b)-[:R]->() }",
+    ] {
+        for (times, raising) in [
+            ("", "6 / (r.w - 3) < 0"),
+            ("{1}", "6 / (r.w - 3) < 0"),
+            ("{1}", "6 / (b.k - 4) < 0"),
+        ] {
+            let part = format!("((a)-[r:R]->{times}(b) WHERE {body} AND {raising})");
+            let query = format!("MATCH {part} RETURN a.k AS a, b.k AS b");
+            assert_eq!(rows(&db, &query), [["1", "2"], ["2", "3"]], "{query}");
+        }
+    }
+    db.execute(
+        "MATCH ((a)-[r:R]->{1}(b) WHERE EXISTS { MATCH (b)-[:R]->() } AND 6 / (r.w - 3) < 0) \
+         DETACH DELETE a",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&db, "MATCH (n:N) RETURN n.k AS k"),
+        [["3"], ["4"], ["5"]]
+    );
+}
+
+/// In SQL/PGQ a function of the edge's path reads that path beside a subquery too.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn a_function_of_the_path_of_an_edge_repeated_once_stands_beside_a_subquery() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:N {k: 1})-[:R {w: 1}]->(:N {k: 2})-[:R {w: 2}]->(:N {k: 3})-[:R {w: 3}]->(:N {k: 4})",
+    )
+    .unwrap();
+    for (condition, ends) in [
+        (
+            "size(nodes(r)) = 2 AND EXISTS { MATCH (b)-[:R]->() }",
+            vec![2, 3],
+        ),
+        (
+            "EXISTS { MATCH (b)-[:R]->() } AND edges(r)[0].w > 1",
+            vec![3],
+        ),
+        (
+            "EXISTS { MATCH (b)-[:R]->() } OR edges(r)[0].w > 2",
+            vec![2, 3, 4],
+        ),
+        (
+            "NOT (length(r) = 1 AND EXISTS { MATCH (b)-[:R]->() })",
+            vec![4],
+        ),
+    ] {
+        let query = format!(
+            "SELECT * FROM GRAPH_TABLE (MATCH ((a)-[r:R]->{{1}}(b) WHERE {condition}) COLUMNS (b.k AS b))"
+        );
+        let result = db.execute_sql(&query).unwrap();
+        let mut found: Vec<_> = result.rows().iter().map(|row| row[0].clone()).collect();
+        found.sort_by_key(Value::as_int64);
+        assert_eq!(
+            found,
+            Vec::from_iter(ends.into_iter().map(Value::Int64)),
+            "{query}"
+        );
+    }
+}
+
+/// Around one edge without a quantifier the edge is one edge in SQL/PGQ too, and a named path has
+/// its length beside it.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn a_named_path_gives_the_length_beside_the_one_edge_of_its_parentheses() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:N {k: 1})-[:R {w: 7}]->(:N {k: 2})")
+        .unwrap();
+    for pattern in [
+        "p = ((a)-[r:R]->(b) WHERE length(p) = 1)",
+        "(p = (a)-[r:R]->(b) WHERE a.k > 0)",
+    ] {
+        let query = format!(
+            "SELECT * FROM GRAPH_TABLE (MATCH {pattern} COLUMNS (length(p) AS l, r.w AS w, length(r) AS n))"
+        );
+        let found = db.execute_sql(&query).unwrap();
+        assert_eq!(
+            found.rows(),
+            [[Value::Int64(1), Value::Int64(7), Value::Null]],
+            "{query}"
+        );
+    }
+}
+
+/// A misspelled name stays an error, beside a condition on the edge too.
+#[test]
+fn a_misspelled_name_beside_an_edge_repeated_once_is_an_error() {
+    let db = chain();
+    for condition in [
+        "zed.k = 1",
+        "r.w > 0 AND zed.k = 1",
+        "zed.k = 1 AND r.w > 0",
+        "r.w > zed.k",
+        "size(r) = zed.k",
+        "r.w > zed.k AND EXISTS { MATCH (a)-[r]->() }",
+    ] {
+        let part = format!("((a)-[r:R]->{{1}}(b) WHERE {condition})");
+        let gql = db.execute(&format!("MATCH {part} RETURN count(*) AS c"));
+        let sql = db.execute_sql(&format!(
+            "SELECT count(*) AS c FROM GRAPH_TABLE (MATCH {part} COLUMNS (1 AS one))"
+        ));
+        for answer in [gql, sql] {
+            let error = answer.err().unwrap_or_else(|| panic!("{part} ran"));
+            assert!(error.to_string().contains("zed"), "{part}: {error}");
+        }
+    }
+}
+
+/// It holds as for an edge without `{1}`, and in a repeated part the search checks it as it does
+/// there.
+#[test]
+fn a_condition_on_an_edge_repeated_once_holds_as_on_an_edge() {
     let db = chain();
     let query = |edge: &str, condition: &str, outer: &str| {
         format!("MATCH ((a)-{edge}(b) WHERE {condition}){outer} RETURN count(*) AS c")
@@ -3039,7 +3684,6 @@ fn a_condition_on_an_edge_repeated_once_is_checked_in_the_search() {
         // Without a quantifier on its part, as the `WHERE` of the edge itself
         let once = query("[r:R]->{1}", condition, "");
         let own = format!("MATCH ((a)-[r:R WHERE {on_one_edge}]->{{1}}(b)) RETURN count(*) AS c");
-        assert_eq!(plan(&db, &once), plan(&db, &own), "{once}");
         assert_eq!(rows(&db, &once), rows(&db, &own), "{once}");
     }
 }

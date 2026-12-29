@@ -1076,8 +1076,8 @@ fn texts_written_as_literals_are_freed_by_compact() {
     compact_frees(&literal_insert());
 }
 
-/// A scalar-quantized index below its training threshold keeps its training samples as ids,
-/// so a deleted vector is freed with its entry and never trains the quantizer.
+/// A scalar-quantized index learns nothing from its vectors, so a deleted one is freed with its
+/// entry.
 #[cfg(feature = "vector-index")]
 #[test]
 fn a_scalar_quantized_vector_index_frees_deleted_vectors() {

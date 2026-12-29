@@ -195,6 +195,24 @@ fn edge_names_of(root: &LogicalOperator) -> GrafeoSet<String> {
     names
 }
 
+/// Adds the types of the edges that the plan under `op` creates to `types`.
+fn note_created_types(op: &LogicalOperator, types: &std::cell::RefCell<Vec<String>>) {
+    match op {
+        LogicalOperator::CreateEdge(create) => types.borrow_mut().push(create.edge_type.clone()),
+        LogicalOperator::Create(create) => {
+            for element in &create.elements {
+                if let CreateElement::Edge { edge_type, .. } = element {
+                    types.borrow_mut().push(edge_type.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    for child in op.each_child() {
+        note_created_types(child, types);
+    }
+}
+
 /// How the planned query's rows reach the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivery {
@@ -381,6 +399,10 @@ pub struct Planner {
     /// The store's edge type names, read once per plan when a pattern names
     /// a type (see [`stored_edge_types`](Self::stored_edge_types)).
     edge_type_names: std::cell::OnceCell<Vec<String>>,
+    /// The types of the edges the plan creates, noted before any of it is
+    /// planned: a body that runs once a row may read a type before it
+    /// creates it.
+    created_edge_types: std::cell::RefCell<Vec<String>>,
     /// Where the plan's writers write and record their writes: the active
     /// graph's store and the transaction's changes in it. `None` outside a
     /// transaction, where writers write through the write store; a plan in
@@ -476,6 +498,7 @@ impl Planner {
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             edge_type_names: std::cell::OnceCell::new(),
+            created_edge_types: std::cell::RefCell::default(),
             recording: None,
             write_counter: Arc::default(),
             read_counter: Arc::default(),
@@ -563,6 +586,7 @@ impl Planner {
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             edge_type_names: std::cell::OnceCell::new(),
+            created_edge_types: std::cell::RefCell::default(),
             recording: None,
             write_counter: Arc::default(),
             read_counter: Arc::default(),
@@ -746,11 +770,10 @@ impl Planner {
     }
 
     /// The stored edge type names a pattern's `names` match: each name
-    /// itself, and every type of the store that differs from it only in
-    /// ASCII case (a pattern's types match regardless of case; the store
-    /// matches the names it is given exactly). The store's types are read
-    /// once per plan; a type a statement creates in another case while it
-    /// runs is not among them.
+    /// itself, and every type of the store, or of an edge the statement
+    /// creates, that differs from it only in ASCII case (a pattern's
+    /// types match regardless of case; the store matches the names it is
+    /// given exactly). The store's types are read once per plan.
     ///
     /// # Errors
     ///
@@ -771,6 +794,7 @@ impl Planner {
             for candidate in std::iter::once(name).chain(
                 stored
                     .iter()
+                    .chain(self.created_edge_types.borrow().iter())
                     .filter(|stored| *stored != name && stored.eq_ignore_ascii_case(name)),
             ) {
                 if !resolved.contains(candidate) {
@@ -1215,10 +1239,12 @@ impl Planner {
     }
 
     /// Records the names of `logical_plan` that the column names the planner
-    /// makes up for anonymous edges skip, and the ones a `*` stands for.
+    /// makes up for anonymous edges skip, the ones a `*` stands for, and the
+    /// types of the edges it creates.
     fn take_names(&self, logical_plan: &LogicalPlan) {
         *self.taken_edge_names.borrow_mut() = edge_names_of(&logical_plan.root);
         self.take_names_beside_calls(&logical_plan.root);
+        note_created_types(&logical_plan.root, &self.created_edge_types);
         self.written_names
             .borrow_mut()
             .clone_from(&logical_plan.written_names);
@@ -1230,8 +1256,6 @@ impl Planner {
         *self.names_beside_calls.borrow_mut() = without_call_columns(plan).map(|plan| {
             let mut names = HashSet::new();
             subquery::names_given(&plan, &mut names);
-            // A column `*` keeps its name: a plan reads a variable of that name as all of them
-            names.remove("*");
             names
         });
     }

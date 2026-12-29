@@ -1,8 +1,8 @@
 //! Schema DDL whose effect is checked after the statement: a failed second
 //! index of one name leaves the first; Cypher's `ALTER CURRENT GRAPH TYPE
-//! SET` with an edge pattern declares its node types in the current graph's
-//! type; a projection reports the labels its nodes carry. The statement forms
-//! are in `tests/spec/lpg/gql/index_and_graph_type_ddl.gtest`.
+//! SET` changes the current graph's type; a projection reports the labels its
+//! nodes carry. The statement forms are in
+//! `tests/spec/lpg/gql/index_and_graph_type_ddl.gtest`.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main schema_ddl_followups::
@@ -52,13 +52,13 @@ fn a_failed_second_index_of_one_name_leaves_the_first() {
     );
 }
 
-/// `ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING})-[:LEG]->(:Halt) }`
-/// in Cypher declares Stop (with its property), Halt and LEG in the current
-/// graph's type; it made a graph type named `__current__` instead.
+/// `ALTER CURRENT GRAPH TYPE SET` in Cypher changes the current graph's type; it
+/// makes a graph type named `__current__` instead. The types it declares are in
+/// `cypher_type_ddl.rs`.
 #[cfg(feature = "cypher")]
 #[test]
-#[ignore = "Cypher ALTER CURRENT GRAPH TYPE SET with a pattern makes a graph type named __current__ instead of declaring the pattern's types"]
-fn cypher_alter_current_graph_type_declares_the_pattern_types() {
+#[ignore = "open question: Cypher ALTER CURRENT GRAPH TYPE SET makes a graph type named __current__, whose types are rules in every graph"]
+fn cypher_alter_current_graph_type_changes_the_type_of_the_graph() {
     let db = GrafeoDB::new_in_memory();
     for statement in [
         "CREATE NODE TYPE Depot",
@@ -71,35 +71,11 @@ fn cypher_alter_current_graph_type_declares_the_pattern_types() {
     }
     db.execute_cypher("ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING})-[:LEG]->(:Halt) }")
         .unwrap();
-
-    let mut failures = Vec::new();
     let graph_types = rows(&db, "SHOW GRAPH TYPES");
-    if graph_types.iter().any(|row| row[0].contains("__current__")) {
-        failures.push(format!("a graph type named __current__: {graph_types:?}"));
-    }
-    let node_types = rows(&db, "SHOW NODE TYPES");
-    for (name, properties) in [("Stop", "name STRING"), ("Halt", "")] {
-        if !node_types.iter().any(|row| {
-            row[0] == format!("String({name:?})") && row[1] == format!("String({properties:?})")
-        }) {
-            failures.push(format!(
-                "no node type {name} ({properties}): {node_types:?}"
-            ));
-        }
-    }
-    let edge_types = rows(&db, "SHOW EDGE TYPES");
-    if !edge_types.iter().any(|row| row[0] == "String(\"LEG\")") {
-        failures.push(format!("no edge type LEG: {edge_types:?}"));
-    }
-    // The current graph's type holds them: a Stop with a name of another
-    // type is refused, a well-formed one is written.
-    if db.execute("INSERT (:Stop {name: 7})").is_ok() {
-        failures.push("a Stop with an integer name was written".to_string());
-    }
-    if let Err(error) = db.execute("INSERT (:Stop {name: 'Centraal'})-[:LEG]->(:Halt)") {
-        failures.push(format!("a well-formed Stop and LEG were refused: {error}"));
-    }
-    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    assert!(
+        !graph_types.iter().any(|row| row[0].contains("__current__")),
+        "a graph type named __current__: {graph_types:?}"
+    );
 }
 
 /// A projection's labels are the labels its nodes carry: an `Admin` label on

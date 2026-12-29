@@ -8,8 +8,9 @@ use super::lexer::{Lexer, Token, TokenKind};
 use crate::query::limits::{
     Chain, DEFAULT_MAX_IDENTIFIER_LENGTH, NameLimit, Nesting, nesting_error_message,
 };
-use grafeo_common::types::rdf::{resolve_iri, unescape_iri};
+use grafeo_common::types::rdf::{read_unicode_escape, resolve_iri, unescape_iri};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
+use std::collections::HashMap;
 
 /// SPARQL Parser.
 pub struct Parser<'a> {
@@ -24,17 +25,11 @@ pub struct Parser<'a> {
     /// How deep the query parsed so far nests (see
     /// [`MAX_NESTING_DEPTH`](crate::query::limits::MAX_NESTING_DEPTH)).
     nesting: Nesting,
-    /// The prefixes in scope: the predefined ones ([`PREDEFINED_PREFIXES`])
-    /// and those the query declared so far.
-    prefixes: std::collections::HashSet<String>,
+    /// The namespaces of the prefixes in scope: the predefined ones
+    /// ([`PREDEFINED_PREFIXES`]) and those the query declared so far.
+    prefixes: HashMap<String, String>,
     /// The base IRI the prologue declared last.
     base: Option<Iri>,
-    /// Whether the parser is reading a `PREFIX` declaration, whose name is
-    /// not a use of the prefix.
-    declaring_prefix: bool,
-    /// The first prefixed name whose prefix is not in scope, with its token:
-    /// the query is refused with it once parsed.
-    undeclared: Option<Token>,
 }
 
 /// The error for a quoted triple (`<< s p o >>`, RDF-star), wherever a
@@ -44,13 +39,38 @@ const QUOTED_TRIPLES_UNSUPPORTED: &str =
 
 /// The prefixes a query can use without declaring them, as Jena and GraphDB
 /// predefine them; a query's own `PREFIX` redefines one.
-pub const PREDEFINED_PREFIXES: [(&str, &str); 5] = [
+const PREDEFINED_PREFIXES: [(&str, &str); 5] = [
     ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
     ("rdfs", "http://www.w3.org/2000/01/rdf-schema#"),
     ("xsd", "http://www.w3.org/2001/XMLSchema#"),
     ("owl", "http://www.w3.org/2002/07/owl#"),
     ("fn", "http://www.w3.org/2005/xpath-functions#"),
 ];
+
+/// What `text`, a string without its quotes, spells, or why one of its `\u`
+/// or `\U` escapes spells no character: SPARQL escapes code points, so a pair
+/// of surrogates is not one either.
+fn unescape_string(text: &str) -> std::result::Result<String, String> {
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        if ch != '\\' {
+            result.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some((_, 'n')) => result.push('\n'),
+            Some((_, 'r')) => result.push('\r'),
+            Some((_, 't')) => result.push('\t'),
+            Some((_, quoted @ ('\\' | '"' | '\''))) => result.push(quoted),
+            Some((_, 'u')) => result.push(read_unicode_escape(&mut chars, 4, offset)?),
+            Some((_, 'U')) => result.push(read_unicode_escape(&mut chars, 8, offset)?),
+            Some((_, other)) => result.extend(['\\', other]),
+            None => {}
+        }
+    }
+    Ok(result)
+}
 
 impl<'a> Parser<'a> {
     /// Creates a new parser for the given query string.
@@ -78,11 +98,9 @@ impl<'a> Parser<'a> {
             nesting: Nesting::default(),
             prefixes: PREDEFINED_PREFIXES
                 .iter()
-                .map(|(prefix, _)| (*prefix).to_string())
+                .map(|(prefix, namespace)| ((*prefix).to_string(), (*namespace).to_string()))
                 .collect(),
             base: None,
-            declaring_prefix: false,
-            undeclared: None,
         }
     }
 
@@ -115,15 +133,6 @@ impl<'a> Parser<'a> {
                 self.current.text
             )));
         }
-        // A prefix must be declared (SPARQL 1.1, 4.1.1), or be one of the
-        // predefined ones.
-        if let Some(token) = self.undeclared.take() {
-            let prefix = token.text.split(':').next().unwrap_or_default().to_string();
-            self.current = token;
-            return Err(self.error(&format!(
-                "the prefix '{prefix}:' is not declared (add PREFIX {prefix}: <...>)"
-            )));
-        }
 
         Ok(Query {
             base: self.base.take(),
@@ -140,30 +149,37 @@ impl<'a> Parser<'a> {
         let mut prefixes = Vec::new();
         while matches!(self.current.kind, TokenKind::Base | TokenKind::Prefix) {
             if self.take(TokenKind::Base) {
-                self.base = Some(self.parse_iri()?);
+                self.base = Some(self.current_iri()?);
+                self.advance();
                 continue;
             }
-            self.declaring_prefix = true;
             self.advance();
-            self.declaring_prefix = false;
 
             // Parse prefix name (can be empty for default prefix)
             let prefix = if self.current.kind == TokenKind::PrefixedName {
-                let text = self.current.text.clone();
+                let text = &self.current.text;
+                let prefix = text.strip_suffix(':').unwrap_or(text).to_string();
+                if prefix.contains(':') {
+                    return Err(self.error("expected a prefix name with one ':', at its end"));
+                }
                 self.advance();
-                // Remove trailing colon if present
-                let prefix = text.trim_end_matches(':').to_string();
-                self.prefixes.insert(prefix.clone());
                 prefix
             } else if self.current.kind == TokenKind::Colon {
                 self.advance();
-                self.prefixes.insert(String::new());
                 String::new() // Default prefix
             } else {
                 return Err(self.error("expected prefix name or ':'"));
             };
 
-            let namespace = self.expect_iri()?;
+            let namespace = if self.current.kind == TokenKind::Iri {
+                let iri = self.current_iri()?;
+                self.advance();
+                iri
+            } else {
+                self.expect_iri()?
+            };
+            self.prefixes
+                .insert(prefix.clone(), namespace.as_str().to_string());
             prefixes.push(PrefixDeclaration { prefix, namespace });
         }
         Ok(prefixes)
@@ -2316,7 +2332,9 @@ impl<'a> Parser<'a> {
         // Check for language tag or datatype
         if self.current.kind == TokenKind::At {
             self.advance();
-            let lang = if self.current.kind == TokenKind::PrefixedName {
+            let lang = if self.current.kind == TokenKind::PrefixedName
+                && !self.current.text.contains(':')
+            {
                 let text = self.current.text.clone();
                 self.advance();
                 text
@@ -2334,78 +2352,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_string_value(&mut self) -> Result<String> {
-        let text = self.current.text.clone();
-
-        let value = if self.current.kind == TokenKind::LongString {
-            self.advance();
-            // Remove triple quotes
-            let quote = text
-                .chars()
-                .next()
-                .ok_or_else(|| self.error("empty string literal token"))?;
-            let inner = &text[3..text.len() - 3];
-            self.unescape_string(inner, quote)
-        } else if self.current.kind == TokenKind::String {
-            self.advance();
-            // Remove single quotes
-            let quote = text
-                .chars()
-                .next()
-                .ok_or_else(|| self.error("empty string literal token"))?;
-            let inner = &text[1..text.len() - 1];
-            self.unescape_string(inner, quote)
-        } else {
-            return Err(self.error("expected string literal"));
+        // How many quotes it has on each side
+        let quotes = match self.current.kind {
+            TokenKind::String => 1,
+            TokenKind::LongString => 3,
+            _ => return Err(self.error("expected string literal")),
         };
-
+        let text = &self.current.text;
+        let value = unescape_string(&text[quotes..text.len() - quotes])
+            .map_err(|reason| self.error(&format!("in this string, {reason}")))?;
+        self.advance();
         Ok(value)
-    }
-
-    fn unescape_string(&self, s: &str, _quote: char) -> String {
-        let mut result = String::with_capacity(s.len());
-        let mut chars = s.chars().peekable();
-
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(&next) = chars.peek() {
-                    chars.next();
-                    match next {
-                        'n' => result.push('\n'),
-                        'r' => result.push('\r'),
-                        't' => result.push('\t'),
-                        '\\' => result.push('\\'),
-                        '"' => result.push('"'),
-                        '\'' => result.push('\''),
-                        'u' => {
-                            // Unicode escape \uXXXX
-                            let hex: String = chars.by_ref().take(4).collect();
-                            if let Ok(code) = u32::from_str_radix(&hex, 16)
-                                && let Some(ch) = char::from_u32(code)
-                            {
-                                result.push(ch);
-                            }
-                        }
-                        'U' => {
-                            // Unicode escape \UXXXXXXXX
-                            let hex: String = chars.by_ref().take(8).collect();
-                            if let Ok(code) = u32::from_str_radix(&hex, 16)
-                                && let Some(ch) = char::from_u32(code)
-                            {
-                                result.push(ch);
-                            }
-                        }
-                        _ => {
-                            result.push('\\');
-                            result.push(next);
-                        }
-                    }
-                }
-            } else {
-                result.push(c);
-            }
-        }
-
-        result
     }
 
     /// A numeric literal with an optional sign (`-1`, `+2.5`), as a VALUES
@@ -2461,12 +2418,32 @@ impl<'a> Parser<'a> {
 
     // ==================== IRIs ====================
 
-    /// The IRI written between `<` and `>`, resolved against the base IRI.
+    /// The IRI in angle brackets, outside the prologue. One that a prefix in scope would make
+    /// another IRI of is refused: up to 0.6.4 `<foaf:name>` was read as the name `foaf:name`,
+    /// and a query that counts on it must not change its answer without a word.
     fn parse_iri(&mut self) -> Result<Iri> {
+        let iri = self.current_iri()?;
+        if let Some((prefix, local)) = iri.as_str().split_once(':')
+            && !local.starts_with("//")
+            && let Some(namespace) = self.prefixes.get(prefix)
+            && iri.as_str().strip_suffix(local) != Some(namespace.as_str())
+        {
+            return Err(self.error(&format!(
+                "<{iri}> is not the prefixed name {iri}: write that without the angle brackets, \
+                 or for the IRI itself declare PREFIX iri: <{iri}> and write iri:",
+                iri = iri.as_str()
+            )));
+        }
+        self.advance();
+        Ok(iri)
+    }
+
+    /// The IRI written between `<` and `>`, resolved against the base IRI. Not read past yet.
+    fn current_iri(&self) -> Result<Iri> {
         if self.current.kind != TokenKind::Iri {
             return Err(self.error("expected IRI"));
         }
-        let text = self.current.text.clone();
+        let text = &self.current.text;
         // Between the angle brackets, a `\u` or `\U` escape stands for its
         // code point (SPARQL 1.1, section 19.2), so both spellings of an IRI
         // are one IRI, as the N-Triples and Turtle loaders read them. The
@@ -2478,21 +2455,34 @@ impl<'a> Parser<'a> {
                 self.error(&format!("the IRI {text} has {reason}"))
             })?
             .into_owned();
-        self.advance();
         Ok(match &self.base {
             Some(base) => Iri::new(resolve_iri(base.as_str(), &iri)),
             None => Iri::new(iri),
         })
     }
 
+    /// The IRI of a prefixed name: the namespace of its prefix, which must be
+    /// declared (SPARQL 1.1, 4.1.1) or predefined, with the rest behind it. The
+    /// lexer reads a bare name (a function such as `STRLEN`) as a prefixed name
+    /// too, which stays as it is.
     fn parse_prefixed_iri(&mut self) -> Result<Iri> {
         if self.current.kind != TokenKind::PrefixedName {
             return Err(self.error("expected prefixed name"));
         }
-        let text = self.current.text.clone();
+        let text = &self.current.text;
+        let iri = match text.split_once(':') {
+            Some((prefix, local)) => match self.prefixes.get(prefix) {
+                Some(namespace) => format!("{namespace}{local}"),
+                None => {
+                    return Err(self.error(&format!(
+                        "the prefix '{prefix}:' is not declared (add PREFIX {prefix}: <...>)"
+                    )));
+                }
+            },
+            None => text.clone(),
+        };
         self.advance();
-        // For now, store as-is; resolution happens during binding
-        Ok(Iri::new(text))
+        Ok(Iri::new(iri))
     }
 
     fn parse_variable_or_iri(&mut self) -> Result<VariableOrIri> {
@@ -2517,19 +2507,6 @@ impl<'a> Parser<'a> {
 
     fn advance(&mut self) {
         self.current = self.lexer.next_token();
-        // Notes the first use of a prefix not in scope (see `parse`).
-        if self.current.kind == TokenKind::PrefixedName
-            && !self.declaring_prefix
-            && self.undeclared.is_none()
-        {
-            // The lexer reads a bare name (a function such as `STRLEN`) as a
-            // prefixed name too: only one with a colon uses a prefix.
-            if let Some((prefix, _)) = self.current.text.split_once(':')
-                && !self.prefixes.contains(prefix)
-            {
-                self.undeclared = Some(self.current.clone());
-            }
-        }
     }
 
     /// Whether the current token is a `kind`, which is then read.
@@ -2943,12 +2920,148 @@ mod tests {
         );
         let (_, _, term) =
             the_pattern("PREFIX ex: <urn:ex:> SELECT ?s WHERE { ?s <urn:p> ex:a-1 }");
-        assert_eq!(term, TripleTerm::Iri(Iri::new("ex:a-1")));
+        assert_eq!(term, TripleTerm::Iri(Iri::new("urn:ex:a-1")));
         let (subject, _, _) = the_pattern("SELECT ?o WHERE { _:b-1 <urn:p> ?o }");
         assert_eq!(
             subject,
             TripleTerm::BlankNode(BlankNode::Labeled("b-1".to_string()))
         );
+    }
+
+    /// An IRI in angle brackets is that IRI, also where its scheme is a prefix too, and a
+    /// prefixed name is its namespace with the rest behind it: in a pattern, a datatype and a
+    /// function.
+    #[test]
+    fn only_a_prefixed_name_uses_a_prefix() {
+        let prologue = "PREFIX http: <urn:x:> PREFIX : <urn:y:>";
+        let (subject, predicate, object) = the_pattern(&format!(
+            "{prologue} SELECT * WHERE {{ <http://ex.org/a> http:p \"5\"^^xsd:int }}"
+        ));
+        assert_eq!(subject, TripleTerm::Iri(Iri::new("http://ex.org/a")));
+        assert_eq!(predicate, PropertyPath::Predicate(Iri::new("urn:x:p")));
+        let int = Iri::new("http://www.w3.org/2001/XMLSchema#int");
+        assert_eq!(object, TripleTerm::Literal(Literal::typed("5", int)));
+
+        let (subject, predicate, object) = the_pattern(&format!(
+            "{prologue} SELECT * WHERE {{ :a:b <urn:p> <https:c>.}}"
+        ));
+        assert_eq!(subject, TripleTerm::Iri(Iri::new("urn:y:a:b")));
+        assert_eq!(predicate, PropertyPath::Predicate(Iri::new("urn:p")));
+        assert_eq!(object, TripleTerm::Iri(Iri::new("https:c")));
+    }
+
+    /// `<foaf:name>` is refused where `foaf:name` is another IRI, wherever an IRI may stand, also
+    /// when it takes the base to spell it. The prologue may name any IRI.
+    #[test]
+    fn an_iri_that_looks_like_a_prefixed_name_is_refused() {
+        for query in [
+            "PREFIX foaf: <urn:f:> SELECT * WHERE { ?s <foaf:name> ?o }",
+            "PREFIX foaf: <urn:f:> SELECT * WHERE { ?s <urn:p>/^<foaf:name>+ ?o }",
+            "PREFIX foaf: <urn:f:> SELECT * WHERE { ?s !(<foaf:name>|a) ?o }",
+            "PREFIX foaf: <urn:f:> BASE <foaf:x/> SELECT * WHERE { ?s <name> ?o }",
+            "PREFIX : <urn:f:> SELECT * WHERE { ?s <:name> ?o }",
+            "PREFIX urn: <urn:x:> SELECT * WHERE { <urn:a> ?p ?o }",
+            "SELECT * WHERE { ?s <rdf:type> ?o }",
+            "SELECT * WHERE { ?s ?p '5'^^<xsd:integer> }",
+            "SELECT * WHERE { ?s ?p ?o FILTER(<xsd:integer>(?o) = 5) }",
+            "SELECT * WHERE { VALUES ?s { <xsd:a> } }",
+            "SELECT * FROM <xsd:g> WHERE { ?s ?p ?o }",
+            "SELECT * FROM NAMED <xsd:g> WHERE { ?s ?p ?o }",
+            "SELECT * WHERE { GRAPH <xsd:g> { ?s ?p ?o } }",
+            "DESCRIBE <xsd:a>",
+            "CONSTRUCT { ?s <xsd:p> ?o } WHERE { ?s ?p ?o }",
+            "WITH <xsd:g> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+            "CLEAR GRAPH <xsd:g>",
+            "COPY <urn:g> TO <xsd:g>",
+        ] {
+            let error = parse(query).expect_err(query).to_string();
+            assert!(
+                error.contains("is not the prefixed name"),
+                "{query}: {error}"
+            );
+        }
+        for query in [
+            "PREFIX urn: <urn:> SELECT * WHERE { <urn:a> urn:p <urn:b> }",
+            "PREFIX foaf: <urn:f:> PREFIX iri: <foaf:name> SELECT * WHERE { ?s iri: ?o }",
+            "PREFIX foaf: <urn:f:> BASE <foaf:x/> SELECT * WHERE { ?s ?p ?o }",
+            "PREFIX http: <urn:x:> SELECT * WHERE { ?s <http://ex.org/p> <https:c> }",
+            "SELECT * WHERE { ?s <foaf:name> ?o }",
+        ] {
+            parse(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+        }
+    }
+
+    /// A prefix must be declared before its use, and the last declaration of a name counts.
+    #[test]
+    fn a_prefix_stands_for_its_last_declaration() {
+        let (subject, ..) = the_pattern(
+            "PREFIX ex: <urn:one:> PREFIX ex: <urn:two:> SELECT * WHERE { ex:a ?p ?o }",
+        );
+        assert_eq!(subject, TripleTerm::Iri(Iri::new("urn:two:a")));
+        let error = parse("PREFIX ex: <urn:one:> SELECT * WHERE { ex:a no:p ?o }").unwrap_err();
+        assert!(error.to_string().contains("'no:'"), "{error}");
+    }
+
+    /// What the string `written` spells as the object of a pattern, with a `~` for each
+    /// backslash.
+    fn the_string(written: &str) -> Result<String> {
+        let query = escaped(&format!("SELECT * WHERE {{ ?s ?p {written} }}"));
+        parse(&query)?;
+        match the_pattern(&query) {
+            (.., TripleTerm::Literal(literal)) => Ok(literal.value),
+            (.., object) => panic!("expected a literal: {object:?}"),
+        }
+    }
+
+    const QUOTES: [&str; 4] = ["'", "\"", "'''", "\"\"\""];
+
+    #[test]
+    fn an_escape_in_a_string_is_its_character() {
+        for (written, value) in [
+            ("a~tb~nc~rd", "a\tb\nc\rd"),
+            ("~~ ~' ~u0022", "\\ ' \""),
+            ("Krak~u00F3w ~U0001F6B2", "Kraków \u{1F6B2}"),
+            (
+                "~u00f3~uD7FF~uE000~U0010FFFF",
+                "ó\u{D7FF}\u{E000}\u{10FFFF}",
+            ),
+            ("~~uD83D", "\\uD83D"),
+            ("~u0041BC", "ABC"),
+        ] {
+            for quotes in QUOTES {
+                let read = the_string(&format!("{quotes}{written}{quotes}"));
+                assert_eq!(read.unwrap(), value, "{quotes}{written}");
+            }
+        }
+    }
+
+    /// An escape without all its hexadecimal digits, one of a surrogate and one past the last
+    /// code point are parse errors: the string lost them before (0.6.5).
+    #[test]
+    fn an_escape_in_a_string_that_spells_no_character_is_a_parse_error() {
+        for written in [
+            "x~uD83Dy",
+            "~uD83D~uDE00",
+            "~uDE00",
+            "~uDFFF",
+            "~U0000D800",
+            "~U00110000",
+            "~UFFFFFFFF",
+            "~u",
+            "~u12",
+            "~u12G4",
+            "~u+041",
+            "~u 041",
+            "~U0001F6B",
+            "~U+001F6B2",
+        ] {
+            for quotes in QUOTES {
+                let error = the_string(&format!("{quotes}{written}{quotes}"))
+                    .expect_err(written)
+                    .to_string();
+                assert!(error.contains("the escape at byte"), "{written}: {error}");
+            }
+        }
     }
 
     /// LIMIT and OFFSET take an unsigned integer (grammar [26], [27]).

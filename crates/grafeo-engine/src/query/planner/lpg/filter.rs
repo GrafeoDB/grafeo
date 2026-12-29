@@ -51,7 +51,9 @@ use super::{
     GraphStore, HashJoinOperator, HashMap, LogicalExpression, LogicalOperator, NodeListOperator,
     NodeScanOp, Operator, PhysicalJoinType, RangeScanOperator, Result, UnaryOp, Value, common,
 };
-use crate::query::optimizer::{close_cycles, holds_conditions, names_each_once, place_conditions};
+use crate::query::optimizer::{
+    close_cycles, guard_of, held_in_place, holds_conditions, names_each_once, place_conditions,
+};
 #[cfg(feature = "vector-index")]
 use crate::query::plan::{BuiltinFunction, Callee};
 use crate::query::plan::{PatternElements, PushdownHint};
@@ -2737,6 +2739,11 @@ pub(crate) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<Bindi
             binding_kind(&expand.input, variable)
         }
         LogicalOperator::Filter(filter) => binding_kind(&filter.input, variable),
+        LogicalOperator::Project(project) if project.pass_through_input => {
+            let mut added = project.projections.iter().map(|added| &added.alias);
+            let kept = added.all(|name| name.as_deref() != Some(variable));
+            kept.then(|| binding_kind(&project.input, variable))?
+        }
         LogicalOperator::Sort(sort) => binding_kind(&sort.input, variable),
         LogicalOperator::Limit(limit) => binding_kind(&limit.input, variable),
         LogicalOperator::Skip(skip) => binding_kind(&skip.input, variable),
@@ -2825,24 +2832,17 @@ fn path_below(filter: &FilterOp) -> Option<(&ExpandOp, &str)> {
 /// The `all(hop IN edges(path) WHERE condition)` conjuncts of a filter over the variable-length
 /// expand that binds `path`, whose condition reads the one edge and the input row only (a
 /// conjunct that reads anything else is kept). Other filters may stand between the two, as the
-/// optimizer puts what cannot raise lowest: a condition that may raise passes no written check
-/// among them. `None` when no conjunct qualifies. The search for reachability expands asks this
-/// too, so that both know the same conjuncts to leave the filter.
+/// optimizer puts what cannot raise lowest: a condition that may raise passes none of them, not
+/// even a label check, and only its guard, if it has one, goes into the search. `None` when no
+/// conjunct qualifies. The search for reachability expands asks this too, so that both know the
+/// same conjuncts to leave the filter.
 pub(super) fn edge_conditions(
     filter: &FilterOp,
     kinds: grafeo_core::execution::operators::value_utils::EqualAcrossKinds,
 ) -> Option<EdgeConditions<'_>> {
     let (expand, path) = path_below(filter)?;
-    let mut below = filter.input.as_ref();
-    let mut between = Vec::new();
-    while let LogicalOperator::Filter(check) = below {
-        split_conjuncts(&check.predicate, &mut between);
-        below = check.input.as_ref();
-    }
     let row = expand.input.bound_variables(None)?;
-    let checked_before = between.iter().any(|check| {
-        label_union_variable(check).is_none() && crate::query::optimizer::is_written_check(check)
-    });
+    let checked_before = matches!(*filter.input, LogicalOperator::Filter(_));
     let mut conjuncts = Vec::new();
     split_conjuncts(&filter.predicate, &mut conjuncts);
     let mut taken = Vec::new();
@@ -2855,7 +2855,15 @@ pub(super) fn edge_conditions(
             {
                 taken.push(condition);
             }
-            _ => kept.push(conjunct),
+            Some((hop, condition)) => {
+                // Over one edge there is no longer walk that the guard could end
+                if expand.max_hops != Some(1) {
+                    taken.extend(guard_of(&condition, &[]).map(|guard| (hop, guard)));
+                }
+                // Marked, so that the filter it stays in does not ask for its guard again
+                kept.push(held_in_place(conjunct));
+            }
+            None => kept.push(conjunct),
         }
     }
     (!taken.is_empty()).then_some(EdgeConditions {
@@ -3094,7 +3102,10 @@ pub(super) struct RangeBounds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::plan::Callee;
+    use crate::query::plan::{
+        BuiltinFunction, Callee, ExpandDirection, ListPredicateKind, PathMode,
+    };
+    use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
 
     fn has_label(variable: &str, label: &str) -> LogicalExpression {
         LogicalExpression::FunctionCall {
@@ -3142,6 +3153,96 @@ mod tests {
             BinaryOp::Or,
             has_label("p", "Guest"),
         )
+    }
+
+    /// `all(hop IN edges(path) WHERE condition)`, joined for each of `conditions`, over an edge of
+    /// `hops` whose far node a filter checks before when `labelled`.
+    fn over_an_edge(
+        conditions: &[LogicalExpression],
+        hops: (u32, Option<u32>),
+        labelled: bool,
+    ) -> FilterOp {
+        let variable = |name: &str| LogicalExpression::Variable(name.to_string());
+        let over = |predicate, input| FilterOp {
+            predicate,
+            input: Box::new(input),
+            pushdown_hint: None,
+        };
+        let mut plan = LogicalOperator::Expand(ExpandOp {
+            from_variable: "a".to_string(),
+            to_variable: "b".to_string(),
+            edge_variable: Some("r".to_string()),
+            direction: ExpandDirection::Outgoing,
+            edge_types: Vec::new(),
+            min_hops: hops.0,
+            max_hops: hops.1,
+            input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
+                variable: "a".to_string(),
+                label: None,
+                input: None,
+            })),
+            path_alias: Some("path".to_string()),
+            path_mode: PathMode::Walk,
+            quantified: true,
+        });
+        if labelled {
+            plan = LogicalOperator::Filter(over(has_label("b", "Person"), plan));
+        }
+        let of_each = conditions
+            .iter()
+            .map(|condition| LogicalExpression::ListPredicate {
+                kind: ListPredicateKind::All,
+                variable: "hop".to_string(),
+                list_expr: Box::new(LogicalExpression::builtin(
+                    BuiltinFunction::Edges,
+                    vec![variable("path")],
+                )),
+                predicate: Box::new(condition.clone()),
+            });
+        over(LogicalExpression::conjunction(of_each).unwrap(), plan)
+    }
+
+    /// A comparison that may raise waits above a label check and leaves its guard to the search,
+    /// but not to one of a single edge, which no guard shortens. What cannot raise goes there whole.
+    #[test]
+    fn a_search_of_one_edge_takes_no_guard() {
+        let w = LogicalExpression::Property {
+            variable: "hop".to_string(),
+            property: "w".to_string(),
+        };
+        let both = [
+            LogicalExpression::Unary {
+                op: UnaryOp::IsNotNull,
+                operand: Box::new(w.clone()),
+            },
+            joined(
+                w,
+                BinaryOp::Gt,
+                LogicalExpression::Literal(Value::Int64(100)),
+            ),
+        ];
+        let one = (1, Some(1));
+        for (conditions, hops, labelled, wanted) in [
+            // Taken, of which guards, and kept
+            (&both[..], one, false, Some((2, 0, 0))),
+            (&both, one, true, Some((1, 0, 1))),
+            (&both, (0, Some(1)), true, Some((1, 0, 1))),
+            (&both, (1, Some(2)), true, Some((2, 1, 1))),
+            (&both, (1, None), true, Some((2, 1, 1))),
+            (&both[1..], one, false, Some((1, 0, 0))),
+            (&both[1..], one, true, None),
+            (&both[1..], (1, Some(2)), true, Some((1, 1, 1))),
+        ] {
+            let filter = over_an_edge(conditions, hops, labelled);
+            let found = edge_conditions(&filter, EqualAcrossKinds::Raises).map(|split| {
+                let guards = split.taken.iter().filter(|(_, condition)| {
+                    matches!(condition, LogicalExpression::Binary { left, op: BinaryOp::Or, .. }
+                        if matches!(**left, LogicalExpression::Binary { op: BinaryOp::OfTwoKinds, .. }))
+                });
+                (split.taken.len(), guards.count(), split.kept.len())
+            });
+            assert_eq!(found, wanted, "{hops:?}, a label below: {labelled}");
+        }
     }
 
     #[test]

@@ -417,11 +417,16 @@ tests:
 
   # an offset is 18 hours at most, with or without separators, in a text and in
   # a map
-  - name: an_offset_past_18_hours_is_null
-    query: "RETURN time('21:40+19:00') AS a, time('2140+19') AS b, time('21:40+02:60') AS c, time({hour: 1, timezone: '+99:00'}) AS d, toString(time('21:40+18:00')) AS ok"
+  - name: an_offset_past_18_hours_is_null_in_a_text
+    query: "RETURN time('21:40+19:00') AS a, time('2140+19') AS b, time('21:40+02:60') AS c, toString(time('21:40+18:00')) AS ok"
     expect:
       rows:
-        - [null, null, null, null, "21:40+18:00"]
+        - [null, null, null, "21:40+18:00"]
+
+  - name: an_offset_past_18_hours_fails_in_a_map
+    query: "RETURN time({hour: 1, timezone: '+99:00'}) AS t"
+    expect:
+      error: "'+99:00' is not an offset"
 
   # January 3rd 2021 is in the last week of 2020
   - name: a_day_of_the_week_of_a_date_in_the_week_year_before

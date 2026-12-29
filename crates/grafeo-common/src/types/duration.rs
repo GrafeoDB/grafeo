@@ -121,24 +121,63 @@ impl Duration {
         }
     }
 
-    /// Adds two durations component-wise.
+    /// Negates all components; `None` when one does not fit, which only `i64::MIN` does not.
+    #[must_use]
+    pub fn checked_neg(self) -> Option<Self> {
+        Some(Self {
+            months: self.months.checked_neg()?,
+            days: self.days.checked_neg()?,
+            nanos: self.nanos.checked_neg()?,
+        })
+    }
+
+    /// Whether a part of it is negative: a sum with it that does not fit is then taken to be
+    /// before the first value, else after the last.
+    pub(super) const fn goes_back(&self) -> bool {
+        self.months < 0 || self.days < 0 || self.nanos < 0
+    }
+
+    /// Adds two durations component-wise; a component that does not fit is the least or the most.
+    #[deprecated(since = "0.6.5", note = "use `checked_add`")]
     #[must_use]
     pub const fn add(self, other: Self) -> Self {
         Self {
-            months: self.months + other.months,
-            days: self.days + other.days,
-            nanos: self.nanos + other.nanos,
+            months: self.months.saturating_add(other.months),
+            days: self.days.saturating_add(other.days),
+            nanos: self.nanos.saturating_add(other.nanos),
         }
     }
 
-    /// Subtracts another duration component-wise.
+    /// Subtracts another duration component-wise; a component that does not fit is the least or
+    /// the most.
+    #[deprecated(since = "0.6.5", note = "use `checked_sub`")]
     #[must_use]
     pub const fn sub(self, other: Self) -> Self {
         Self {
-            months: self.months - other.months,
-            days: self.days - other.days,
-            nanos: self.nanos - other.nanos,
+            months: self.months.saturating_sub(other.months),
+            days: self.days.saturating_sub(other.days),
+            nanos: self.nanos.saturating_sub(other.nanos),
         }
+    }
+
+    /// Adds two durations component-wise; `None` when a component does not fit.
+    #[must_use]
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        Some(Self {
+            months: self.months.checked_add(other.months)?,
+            days: self.days.checked_add(other.days)?,
+            nanos: self.nanos.checked_add(other.nanos)?,
+        })
+    }
+
+    /// Subtracts another duration component-wise; `None` when a component does not fit.
+    #[must_use]
+    pub fn checked_sub(self, other: Self) -> Option<Self> {
+        Some(Self {
+            months: self.months.checked_sub(other.months)?,
+            days: self.days.checked_sub(other.days)?,
+            nanos: self.nanos.checked_sub(other.nanos)?,
+        })
     }
 
     /// Multiplies all components by a factor.
@@ -391,19 +430,12 @@ impl fmt::Debug for Duration {
 
 impl fmt::Display for Duration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (neg, months, days, nanos) = if self.months < 0 || self.days < 0 || self.nanos < 0 {
-            // If any component is negative, display as negative duration
-            if self.months <= 0 && self.days <= 0 && self.nanos <= 0 {
-                (true, -self.months, -self.days, -self.nanos)
-            } else {
-                // Mixed signs: display as-is (unusual but valid)
-                (false, self.months, self.days, self.nanos)
-            }
-        } else {
-            (false, self.months, self.days, self.nanos)
-        };
-
-        if neg {
+        // In `i128`: the negative of `i64::MIN` does not fit
+        let parts = [self.months, self.days, self.nanos].map(i128::from);
+        // Mixed signs are written as they are (unusual but valid)
+        let negative = !self.is_zero() && parts.iter().all(|&part| part <= 0);
+        let [months, days, nanos] = parts.map(|part| if negative { -part } else { part });
+        if negative {
             write!(f, "-")?;
         }
         write!(f, "P")?;
@@ -422,12 +454,12 @@ impl fmt::Display for Duration {
         }
 
         // Time part
-        let hours = nanos / NANOS_PER_HOUR;
-        let remaining = nanos % NANOS_PER_HOUR;
-        let minutes = remaining / NANOS_PER_MINUTE;
-        let remaining = remaining % NANOS_PER_MINUTE;
-        let secs = remaining / NANOS_PER_SECOND;
-        let sub_nanos = remaining % NANOS_PER_SECOND;
+        let hours = nanos / i128::from(NANOS_PER_HOUR);
+        let remaining = nanos % i128::from(NANOS_PER_HOUR);
+        let minutes = remaining / i128::from(NANOS_PER_MINUTE);
+        let remaining = remaining % i128::from(NANOS_PER_MINUTE);
+        let secs = remaining / i128::from(NANOS_PER_SECOND);
+        let sub_nanos = remaining % i128::from(NANOS_PER_SECOND);
 
         if hours != 0 || minutes != 0 || secs != 0 || sub_nanos != 0 {
             write!(f, "T")?;
@@ -452,7 +484,7 @@ impl fmt::Display for Duration {
         }
 
         // Handle zero duration
-        if !neg && years == 0 && m == 0 && days == 0 && nanos == 0 {
+        if self.is_zero() {
             write!(f, "T0S")?;
         }
 
@@ -673,10 +705,11 @@ mod tests {
     fn test_arithmetic() {
         let a = Duration::new(1, 2, 3);
         let b = Duration::new(4, 5, 6);
-        assert_eq!(a.add(b), Duration::new(5, 7, 9));
-        assert_eq!(a.sub(b), Duration::new(-3, -3, -3));
+        assert_eq!(a.checked_add(b), Some(Duration::new(5, 7, 9)));
+        assert_eq!(a.checked_sub(b), Some(Duration::new(-3, -3, -3)));
         assert_eq!(a.mul(3), Duration::new(3, 6, 9));
         assert_eq!(a.neg(), Duration::new(-1, -2, -3));
+        assert_eq!(a.checked_neg(), Some(a.neg()));
     }
 
     #[test]
@@ -696,6 +729,20 @@ mod tests {
         let z = Duration::default();
         assert!(z.is_zero());
         assert_eq!(z.to_string(), "PT0S");
+    }
+
+    #[test]
+    fn the_least_parts_are_written_and_have_no_negative() {
+        for (parts, text) in [
+            ([i64::MIN, 0, 0], "-P768614336404564650Y8M"),
+            ([0, i64::MIN, 0], "-P9223372036854775808D"),
+            ([0, 0, i64::MIN], "-PT2562047H47M16.854775808S"),
+        ] {
+            let [months, days, nanos] = parts;
+            let least = Duration::new(months, days, nanos);
+            assert_eq!(least.to_string(), text);
+            assert_eq!(least.checked_neg(), None, "{text}");
+        }
     }
 
     #[test]

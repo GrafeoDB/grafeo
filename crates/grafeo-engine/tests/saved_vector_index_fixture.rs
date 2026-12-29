@@ -20,7 +20,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use grafeo_common::storage::SectionType;
+use grafeo_common::storage::section::ChunkKind;
+use grafeo_common::storage::{SectionType, read_stream};
 use grafeo_core::graph::rowgroup::RowGroupStore;
 use grafeo_core::graph::rowgroup::saved::{read_meta, read_vector_index};
 use grafeo_core::index::vector::{
@@ -34,6 +35,9 @@ const FIXTURE_DIR: &str = "tests/fixtures/saved-vector-indexes/0.6.4";
 
 /// The fixture's database file, in [`FIXTURE_DIR`], with its WAL beside it.
 const FIXTURE_FILE: &str = "vectors.grafeo";
+
+/// The database the published 0.6.4 wrote with a fitted scalar index, which no later one writes.
+const SCALAR_DIR: &str = "tests/fixtures/saved-vector-indexes/0.6.4-scalar";
 
 /// The released file with a vector index and no saved one: 0.6.0 saved no vector index.
 const RELEASED: &str = "tests/fixtures/released/0.6.0/closed.grafeo";
@@ -192,9 +196,14 @@ fn copy_files(from: &Path, to: &Path) {
 
 /// A copy of the fixture (the file and its WAL), and the path of the copied file.
 fn fixture() -> (tempfile::TempDir, PathBuf) {
+    copy_of(FIXTURE_DIR)
+}
+
+/// A copy of the database in `fixture`, a directory under the crate.
+fn copy_of(fixture: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     copy_files(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIR),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture),
         dir.path(),
     );
     let path = dir.path().join(FIXTURE_FILE);
@@ -373,4 +382,105 @@ fn a_released_file_saves_its_vector_index_at_the_next_checkpoint() {
         built
     );
     db.close().unwrap();
+}
+
+/// Whether the one saved index of the file at `path` has a fitted quantizer, and whether the file
+/// holds the numbers of the doc 0.6.4 fitted it to and deleted, two of them side by side.
+fn fitted_and_outlier(path: &Path) -> (bool, bool) {
+    let manager = GrafeoFileManager::open_read_only(path, None).unwrap();
+    let fitted = manager
+        .read_image(|image| {
+            let source = image
+                .section_source(SectionType::VectorStore)
+                .expect("a VectorStore section");
+            let meta = read_meta(source.as_ref())?;
+            let [index] = &meta.indexes[..] else {
+                panic!("{meta:?}");
+            };
+            let column = index.quantizer_column.expect("a quantized index");
+            let mut chunks = source.chunks().iter();
+            assert!(chunks.any(|chunk| chunk.kind == ChunkKind::Column));
+            let quantizer = read_stream(source.as_ref(), index.graph_id, column)?;
+            Ok(quantizer[1] == 1)
+        })
+        .unwrap();
+    manager.close().unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let outlier = [-50.123_f32, -50.5].map(f32::to_le_bytes).concat();
+    (fitted, bytes.windows(8).any(|window| window == outlier))
+}
+
+/// The nearest five docs 0.6.4 found in the scalar fixture, its WAL replayed.
+const SCALAR_ANSWERS: [([f32; 4], [u64; 5]); 6] = [
+    ([0.0, 0.0, 0.0, 0.0], [186, 538, 619, 105, 861]),
+    ([50.0, 50.0, 50.0, 50.0], [835, 565, 564, 78, 1078]),
+    ([99.0, 1.0, 99.0, 1.0], [467, 765, 35, 1035, 657]),
+    ([12.5, 80.0, 33.0, 61.0], [984, 334, 768, 822, 793]),
+    ([70.0, 20.0, 20.0, 90.0], [207, 17, 1017, 233, 721]),
+    ([5.0, 95.0, 40.0, 10.0], [15, 1015, 285, 907, 717]),
+];
+
+/// Asserts that `db` finds what 0.6.4 found, with a beam as narrow as the result too.
+fn assert_scalar_answers(db: &GrafeoDB, case: &str) {
+    for (query, want) in SCALAR_ANSWERS {
+        for ef in [None, Some(5)] {
+            let found = db.vector_search("Doc", "emb", &query, 5, ef, None).unwrap();
+            let found: Vec<u64> = found.iter().map(|(id, _)| id.as_u64()).collect();
+            assert_eq!(found, want, "{case}: {query:?}, beam {ef:?}");
+        }
+    }
+}
+
+/// A scalar index 0.6.4 fitted answers as it did there, the writes of the WAL among them. The
+/// close after its first use writes it without codes and quantizer, and it answers the same.
+#[test]
+fn a_scalar_index_of_0_6_4_answers_the_same_and_is_saved_without_its_codes() {
+    let (_dir, path) = copy_of(SCALAR_DIR);
+    assert!(path.with_extension("grafeo.wal").is_dir());
+    assert_eq!(fitted_and_outlier(&path), (true, true), "the fixture");
+    let db = GrafeoDB::open(&path).unwrap();
+    assert_scalar_answers(&db, "after the replay");
+    db.close().unwrap();
+    assert!(!fitted_and_outlier(&path).0);
+    let db = GrafeoDB::open(&path).unwrap();
+    assert_scalar_answers(&db, "saved anew");
+    db.close().unwrap();
+}
+
+/// A copy and a backup of a database whose scalar index of 0.6.4 nothing used yet answer as it
+/// does.
+#[test]
+fn copies_of_an_unused_scalar_index_of_0_6_4_answer_the_same() {
+    let (dir, path) = copy_of(SCALAR_DIR);
+    let db = GrafeoDB::open(&path).unwrap();
+    let copy = dir.path().join("copy.grafeo");
+    db.save(&copy).unwrap();
+    let backups = dir.path().join("backups");
+    let segment = db.backup_full(&backups).unwrap();
+    db.close().unwrap();
+    let restored = dir.path().join("restored.grafeo");
+    GrafeoDB::restore_to_epoch(&backups, segment.end_epoch, &restored).unwrap();
+    for path in [copy, restored] {
+        let db = GrafeoDB::open(&path).unwrap();
+        assert_scalar_answers(&db, &path.display().to_string());
+        db.close().unwrap();
+    }
+}
+
+/// What 0.6.4 learned from a vector deleted since is gone after the first `compact()`, though
+/// nothing changed or searched the index. A close alone keeps it.
+#[test]
+fn compact_clears_what_a_scalar_index_of_0_6_4_learned() {
+    let (_dir, path) = copy_of(SCALAR_DIR);
+    // The checkpoint alone: the writes of the WAL would have the index loaded.
+    std::fs::remove_dir_all(path.with_extension("grafeo.wal")).unwrap();
+    let mut db = GrafeoDB::open(&path).unwrap();
+    db.execute("INSERT (:Company {name: 'Pied Piper'})")
+        .unwrap();
+    db.close().unwrap();
+    assert_eq!(fitted_and_outlier(&path), (true, true), "after a close");
+    db = GrafeoDB::open(&path).unwrap();
+    db.compact().unwrap();
+    db.close().unwrap();
+    assert_eq!(fitted_and_outlier(&path), (false, false), "after compact()");
 }

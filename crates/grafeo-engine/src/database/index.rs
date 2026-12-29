@@ -1453,7 +1453,8 @@ impl super::GrafeoDB {
     /// * `m` - HNSW links per node (default: 16). Higher = better recall, more memory.
     /// * `ef_construction` - Construction beam width (default: 128). Higher = better index quality, slower build.
     /// * `quantization` - Quantization mode: `None` (default), `"scalar"`, `"binary"`, or `"product"`.
-    ///   Quantized indexes use less memory at the cost of slightly lower recall.
+    ///   An index reads the vectors from the nodes in each mode. `"binary"` and `"product"` keep a
+    ///   code per vector beside its graph; only `"product"` chooses by it, at slightly lower recall.
     ///
     /// The index is built from the data without holding commits off, then
     /// logged and installed (in place of an index on the same label and

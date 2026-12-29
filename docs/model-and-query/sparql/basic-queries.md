@@ -67,7 +67,8 @@ WHERE {
 
 Five prefixes are predefined and work without a `PREFIX` line: `rdf`, `rdfs`, `xsd`, `owl` and `fn` (the XPath
 functions). A query can redefine any of them with its own `PREFIX`, and any other prefix it uses without declaring it
-is a syntax error that names the prefix.
+is a syntax error that names the prefix. A prefixed name has no angle brackets: `<foaf:name>` is an error where `foaf:`
+is such a prefix.
 
 ## Multiple Triple Patterns
 

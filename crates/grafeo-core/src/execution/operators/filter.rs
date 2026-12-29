@@ -13,9 +13,10 @@ use crate::graph::GraphStore;
 use crate::graph::lpg::{Edge, Node};
 use grafeo_common::types::{
     Decimal, DecimalError, EdgeId, HashableValue, LogicalType, NodeId, PropertyDataType,
-    PropertyKey, PropertyMap, ReadView, StatementLanguage, TemporalComparison, Value, ValueType,
-    map_of_entries,
+    PropertyKey, PropertyMap, ReadView, STAR, StatementLanguage, TemporalComparison, Value,
+    ValueType, map_of_entries,
 };
+use grafeo_common::utils::error::QueryErrorKind;
 use grafeo_common::utils::hash::FxHashMap;
 use grafeo_common::utils::warning::{Warning, WarningSink};
 #[cfg(feature = "regex")]
@@ -696,6 +697,18 @@ fn value_text(value: &Value) -> String {
         Value::Timestamp(ts) => ts.to_local_text(),
         // ISO 8601 for temporal values, `[1, 2]` for lists.
         _ => value.to_string(),
+    }
+}
+
+/// The error of a sum or a difference of temporal values that its type does not hold: GQLSTATUS
+/// 22003 for a duration (of two durations or two datetimes), 22008 for the others.
+fn temporal_out_of_range(left: &Value, op: BinaryFilterOp, right: &Value) -> OperatorError {
+    let text = binary_text(left, op, right);
+    let is_duration = |value: &Value| matches!(value, Value::Duration(_));
+    if is_duration(left) == is_duration(right) {
+        OperatorError::numeric_out_of_range(text)
+    } else {
+        OperatorError::query_data(QueryErrorKind::DatetimeFieldOverflow, text)
     }
 }
 
@@ -2033,7 +2046,7 @@ impl ExpressionPredicate {
                 let mut map = BTreeMap::new();
                 for (k, v) in pairs {
                     let val = self.eval_expr(v, chunk, row);
-                    if k == "*" {
+                    if k == STAR {
                         // AllProperties marker: flatten the inner map into the result
                         if let Some(Value::Map(inner)) = val {
                             map.extend(inner.iter().map(|(pk, pv)| (pk.clone(), pv.clone())));
@@ -2389,7 +2402,7 @@ impl ExpressionPredicate {
             FilterExpression::Map(pairs) => struct_type(
                 pairs
                     .iter()
-                    .filter(|(key, _)| key != "*")
+                    .filter(|(key, _)| key != STAR)
                     .map(|(key, value)| (key.clone(), self.shape(value, chunk, row)))
                     .collect(),
             ),
@@ -2415,6 +2428,9 @@ impl ExpressionPredicate {
     /// For structural equality (DISTINCT, GROUP BY), use [`values_equal`]
     /// directly, which treats NULL == NULL as true.
     fn eval_binary_op(&self, left: &Value, op: BinaryFilterOp, right: &Value) -> Option<Value> {
+        let held = |value: Option<Value>| {
+            value.or_else(|| self.fail(temporal_out_of_range(left, op, right)))
+        };
         match op {
             // Three-valued logic for AND/OR/XOR (ISO/IEC 39075 Section 21)
             BinaryFilterOp::And => match (left.as_bool(), right.as_bool()) {
@@ -2540,7 +2556,7 @@ impl ExpressionPredicate {
                     // Temporal addition
                     (Value::Date(d), Value::Duration(dur))
                     | (Value::Duration(dur), Value::Date(d)) => {
-                        Some(Value::Date(d.add_duration(dur)))
+                        held(d.checked_add_duration(dur).map(Value::Date))
                     }
                     (Value::Time(t), Value::Duration(dur))
                     | (Value::Duration(dur), Value::Time(t)) => {
@@ -2548,13 +2564,15 @@ impl ExpressionPredicate {
                     }
                     (Value::Timestamp(ts), Value::Duration(dur))
                     | (Value::Duration(dur), Value::Timestamp(ts)) => {
-                        Some(Value::Timestamp(ts.add_duration(dur)))
+                        held(ts.checked_add_duration(dur).map(Value::Timestamp))
                     }
                     (Value::ZonedDatetime(zdt), Value::Duration(dur))
                     | (Value::Duration(dur), Value::ZonedDatetime(zdt)) => {
-                        Some(Value::ZonedDatetime(zdt.add_duration(dur)))
+                        held(zdt.checked_add_duration(dur).map(Value::ZonedDatetime))
                     }
-                    (Value::Duration(a), Value::Duration(b)) => Some(Value::Duration(a.add(*b))),
+                    (Value::Duration(a), Value::Duration(b)) => {
+                        held(a.checked_add(*b).map(Value::Duration))
+                    }
                     // GQL's and SQL/PGQ's `+` joins two lists as `||` does, deprecated since
                     // 0.6.2.
                     (Value::List(a), Value::List(b)) => {
@@ -2579,15 +2597,22 @@ impl ExpressionPredicate {
             }
             BinaryFilterOp::Sub => match (left, right) {
                 // Temporal subtraction
-                (Value::Date(a), Value::Duration(dur)) => Some(Value::Date(a.sub_duration(dur))),
+                (Value::Date(a), Value::Duration(dur)) => {
+                    held(a.checked_sub_duration(dur).map(Value::Date))
+                }
                 (Value::Time(a), Value::Duration(dur)) => {
-                    Some(Value::Time(a.add_duration(&dur.neg())))
+                    // Without its whole days the negative fits; a time reads no other part
+                    let nanos = dur.nanos() % 86_400_000_000_000;
+                    let back = grafeo_common::types::Duration::from_nanos(-nanos);
+                    Some(Value::Time(a.add_duration(&back)))
                 }
                 (Value::Timestamp(a), Value::Duration(dur)) => {
-                    Some(Value::Timestamp(a.add_duration(&dur.neg())))
+                    let sum = (dur.checked_neg()).and_then(|back| a.checked_add_duration(&back));
+                    held(sum.map(Value::Timestamp))
                 }
                 (Value::ZonedDatetime(a), Value::Duration(dur)) => {
-                    Some(Value::ZonedDatetime(a.add_duration(&dur.neg())))
+                    let sum = (dur.checked_neg()).and_then(|back| a.checked_add_duration(&back));
+                    held(sum.map(Value::ZonedDatetime))
                 }
                 (Value::Date(a), Value::Date(b)) => {
                     let days = a.as_days() as i64 - b.as_days() as i64;
@@ -2604,19 +2629,16 @@ impl ExpressionPredicate {
                     )))
                 }
                 (Value::Timestamp(a), Value::Timestamp(b)) => {
-                    let micros = a.duration_since(*b);
-                    Some(Value::Duration(grafeo_common::types::Duration::from_nanos(
-                        micros * 1000,
-                    )))
+                    held(a.checked_duration_since(*b).map(Value::Duration))
                 }
                 // Two zoned datetimes: the time between their instants
                 (Value::ZonedDatetime(a), Value::ZonedDatetime(b)) => {
-                    let micros = a.as_timestamp().duration_since(b.as_timestamp());
-                    Some(Value::Duration(grafeo_common::types::Duration::from_nanos(
-                        micros * 1000,
-                    )))
+                    let since = a.as_timestamp().checked_duration_since(b.as_timestamp());
+                    held(since.map(Value::Duration))
                 }
-                (Value::Duration(a), Value::Duration(b)) => Some(Value::Duration(a.sub(*b))),
+                (Value::Duration(a), Value::Duration(b)) => {
+                    held(a.checked_sub(*b).map(Value::Duration))
+                }
                 _ => self.eval_arithmetic(
                     left,
                     right,
@@ -2901,7 +2923,6 @@ impl ExpressionPredicate {
                 | "DURATION" | "ZONED TIME" | "ZONED DATETIME",
                 Value::String(text),
             ) => {
-                use grafeo_common::utils::error::QueryErrorKind;
                 let trimmed = trim_spaces(&text);
                 temporal_of_cast_text(target, trimmed).or_else(|| {
                     let kind = if target == "DURATION" {
@@ -3445,7 +3466,7 @@ impl ExpressionPredicate {
                 // Coerce each element to the target type
                 let coerced: Option<Vec<Value>> = items
                     .into_iter()
-                    .map(|v| Self::coerce_to_type(v, &elem_type))
+                    .map(|v| self.coerce_to_type(v, &elem_type))
                     .collect();
                 coerced.map(|v| Value::List(v.into()))
             }
@@ -4581,7 +4602,7 @@ impl ExpressionPredicate {
                     Some(arg) => Some(self.eval_expr(arg, chunk, row)?),
                     None => None,
                 };
-                temporal::clock(kind, instant, zone.as_ref())
+                self.temporal_value(temporal::clock(kind, instant, zone.as_ref()))
             }
             _ => None,
         }
@@ -5180,7 +5201,10 @@ impl ExpressionPredicate {
                 },
                 Value::Float64(f) => Some(Value::Float64(-f)),
                 Value::Decimal(d) => Some(Value::Decimal(d.neg())),
-                Value::Duration(d) => Some(Value::Duration(d.neg())),
+                Value::Duration(d) => match d.checked_neg() {
+                    Some(negated) => Some(Value::Duration(negated)),
+                    None => self.fail(OperatorError::numeric_out_of_range(format!("-({d})"))),
+                },
                 Value::Null => None,
                 other => self.fail(sign_of_a_non_number('-', &other)),
             },
@@ -5260,54 +5284,46 @@ impl ExpressionPredicate {
         ValueType::from_name(type_name).is_some_and(|value_type| value_type.is_type_of(val))
     }
 
-    /// Coerces a value to a target GQL type. Returns None if coercion is impossible.
-    fn coerce_to_type(val: Value, type_name: &str) -> Option<Value> {
+    /// An item of a list as `CAST(... AS LIST<type_name>)` gives it, by the scalar CAST's rules
+    /// (see [`cast_operand`](Self::cast_operand)): a null stays null, and `None` is a value the
+    /// type does not take.
+    fn coerce_to_type(&self, val: Value, type_name: &str) -> Option<Value> {
+        if val.is_null() {
+            return Some(val);
+        }
+        let was_text = matches!(val, Value::String(_));
         match type_name.to_uppercase().as_str() {
-            "INTEGER" | "INT" | "INT64" => match val {
-                Value::Int64(_) => Some(val),
-                // reason: type coercion intentionally truncates float to int
-                #[allow(clippy::cast_possible_truncation)]
-                Value::Float64(f) => Some(Value::Int64(f as i64)),
-                Value::Decimal(d) => d.trunc_to_i64().map(Value::Int64),
-                Value::String(ref s) => s.parse::<i64>().ok().map(Value::Int64),
-                Value::Bool(b) => Some(Value::Int64(i64::from(b))),
-                _ => None,
-            },
-            "FLOAT" | "FLOAT64" | "DOUBLE" => match val {
-                Value::Float64(_) => Some(val),
+            "INTEGER" | "INT" | "INT64" | "BIGINT" => {
+                self.number_to_integer(self.cast_operand(val, "INTEGER")?)
+            }
+            "FLOAT" | "FLOAT64" | "DOUBLE" | "REAL" => match self.cast_operand(val, "FLOAT")? {
+                Value::Float64(f) => Some(Value::Float64(f)),
                 Value::Int64(i) => Some(Value::Float64(i as f64)),
-                Value::Bool(b) => Some(Value::Float64(if b { 1.0 } else { 0.0 })),
                 Value::Decimal(d) => Some(Value::Float64(d.to_f64())),
-                Value::String(ref s) => s.parse::<f64>().ok().map(Value::Float64),
                 _ => None,
             },
-            "DECIMAL" | "DEC" => to_decimal(&val).map(Value::Decimal),
-            "STRING" => match val {
+            "DECIMAL" | "DEC" => {
+                to_decimal(&self.cast_operand(val, "DECIMAL")?).map(Value::Decimal)
+            }
+            "STRING" | "VARCHAR" | "TEXT" => match val {
                 Value::String(_) => Some(val),
                 Value::Timestamp(ts) => Some(Value::String(ts.to_local_text().into())),
                 Value::Float64(f) => Some(Value::String(super::value_utils::float_text(f).into())),
                 other => Some(Value::String(other.to_string().into())),
             },
-            "BOOLEAN" | "BOOL" => match val {
-                Value::Bool(_) => Some(val),
-                Value::Int64(i) => Some(Value::Bool(i != 0)),
-                Value::Float64(f) => Some(Value::Bool(f != 0.0)),
-                Value::Decimal(d) => Some(Value::Bool(d.signum() != 0)),
-                Value::String(ref s) => match s.to_lowercase().as_str() {
+            "BOOLEAN" | "BOOL" => match self.cast_operand(val, "BOOLEAN")? {
+                Value::String(s) => match s.to_lowercase().as_str() {
                     "true" => Some(Value::Bool(true)),
                     "false" => Some(Value::Bool(false)),
                     _ => None,
                 },
-                _ => None,
+                val => matches!(val, Value::Bool(_)).then_some(val),
             },
-            _ => {
-                // For unknown types, keep value as-is if it already matches
-                if Self::value_matches_type(&val, &type_name.to_uppercase()) {
-                    Some(val)
-                } else {
-                    None
-                }
-            }
+            name if Self::value_matches_type(&val, name) => Some(val),
+            // Only a temporal type reads another value: a text.
+            name => self
+                .cast_operand(val, name)
+                .filter(|cast| was_text && !matches!(cast, Value::String(_))),
         }
     }
 

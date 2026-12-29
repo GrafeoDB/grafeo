@@ -16,14 +16,14 @@ use super::common::{
     CallImports, GeneratedNames, SubqueryKeys, add_write_clause, build_left_join_with_predicates,
     call_imports, check_branch_columns, collect_expression_variables, combine_with_and,
     comma_part_join_variables, comma_part_reads_earlier_rows, concatenation, condition_reads,
-    every_edge_matches, expand_subquery_return_star, grouped_subquery_reads, has_all_labels,
-    is_aggregate_function, is_binary_set_function, join_and_conjuncts, no_result, on_checked_rows,
-    optional_join, push_set_property, split_conjuncts, subquery_reads, with_imports, wrap_distinct,
-    wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    expand_subquery_return_star, grouped_subquery_reads, has_all_labels, is_aggregate_function,
+    is_binary_set_function, join_and_conjuncts, no_result, on_checked_rows, optional_join,
+    push_set_property, split_conjuncts, subquery_reads, with_imports, wrap_distinct, wrap_filter,
+    wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::pattern_conditions::PatternConditions;
 use crate::query::group_variables;
-use crate::query::optimizer::{bound_names, cannot_raise};
+use crate::query::optimizer::{bound_names, cannot_raise, held_in_place, stays_in_place};
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
     CallProcedureOp, Callee, CountExpr, CreateElement, CreateOp, DeleteOp, DistinctColumns,
@@ -37,7 +37,7 @@ use crate::query::plan::{
 #[cfg(test)]
 use crate::query::plan::{FilterOp, LimitOp, SkipOp};
 use grafeo_adapters::query::gql::{self, ast};
-use grafeo_common::types::Value;
+use grafeo_common::types::{STAR, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use grafeo_core::execution::operators::Volatility;
 use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
@@ -170,7 +170,7 @@ struct GqlTranslator {
 fn return_as_with(plan: LogicalOperator, names: &GeneratedNames) -> LogicalOperator {
     match plan {
         LogicalOperator::Return(ret) => {
-            if returns_star(&ret) {
+            if ret.is_star() {
                 return if ret.distinct {
                     names.distinct_star(*ret.input)
                 } else {
@@ -198,7 +198,7 @@ fn return_as_with(plan: LogicalOperator, names: &GeneratedNames) -> LogicalOpera
             }
         }
         LogicalOperator::Sort(mut sort) => match *sort.input {
-            LogicalOperator::Return(mut ret) if !returns_star(&ret) => {
+            LogicalOperator::Return(mut ret) if !ret.is_star() => {
                 match keys_before_return(&sort.keys, &ret) {
                     Some(keys) => {
                         sort.keys = keys;
@@ -281,13 +281,6 @@ fn cut_rows(
         }
         plan => cut(Box::new(plan)),
     }
-}
-
-/// Whether `ret` is a `RETURN *`.
-fn returns_star(ret: &ReturnOp) -> bool {
-    ret.items
-        .iter()
-        .any(|item| matches!(&item.expression, LogicalExpression::Variable(name) if name == "*"))
 }
 
 /// The alias under which `item` of a `RETURN` is a column of a projection: its
@@ -1408,7 +1401,7 @@ impl GqlTranslator {
             let return_items = if query.return_clause.is_wildcard {
                 // RETURN *: emit a wildcard marker that the planner expands
                 vec![ReturnItem {
-                    expression: LogicalExpression::Variable("*".into()),
+                    expression: LogicalExpression::Variable(STAR.into()),
                     alias: None,
                 }]
             } else {
@@ -2173,7 +2166,7 @@ impl GqlTranslator {
                 ),
                 ast::SetItem::Map(map) => LogicalOperator::SetProperty(SetPropertyOp {
                     variable: map.variable.clone(),
-                    properties: vec![("*".to_string(), value)],
+                    properties: vec![(STAR.to_string(), value)],
                     replace: map.replace,
                     input: Box::new(plan),
                 }),
@@ -2512,7 +2505,7 @@ impl GqlTranslator {
         let shared_variables: Vec<String> = match scope {
             Some(names) => names.to_vec(),
             None if matches!(outer, LogicalOperator::Empty) => Vec::new(),
-            None => vec!["*".to_string()],
+            None => vec![STAR.to_string()],
         };
         let input = if shared_variables.is_empty() {
             LogicalOperator::Empty
@@ -2564,8 +2557,7 @@ impl GqlTranslator {
                         && !ret.distinct
                         && matches!(ret.items.as_slice(), [item]
                             if item.alias.is_none()
-                                && matches!(&item.expression,
-                                    LogicalExpression::Variable(name) if name == "*")) =>
+                                && item.expression.is_star()) =>
                 {
                     Ok(*ret.input)
                 }
@@ -3446,7 +3438,8 @@ impl GqlTranslator {
                             plan = wrap_filter(plan, same);
                         }
                         if let Some(condition) = &condition {
-                            plan = wrap_filter(plan, bound_as(names.clone(), condition.clone()));
+                            let bind = self.binding_of(condition);
+                            plan = wrap_filter(plan, bind(names.clone(), condition.clone()));
                         }
                     }
                     (plan, repetitions)
@@ -3499,6 +3492,29 @@ impl GqlTranslator {
         })
     }
 
+    /// What comparing two kinds does in the language this translates for: SQL/PGQ raises.
+    fn across_kinds(&self) -> EqualAcrossKinds {
+        if self.group_variables_as_paths {
+            EqualAcrossKinds::Raises
+        } else {
+            EqualAcrossKinds::False
+        }
+    }
+
+    /// How `condition`, written in a repeated part, reads the part's names. One that may raise
+    /// reads them all, and so waits for every named element: the rest of the part may still drop
+    /// the row.
+    fn binding_of(
+        &self,
+        condition: &LogicalExpression,
+    ) -> fn(Vec<(String, String)>, LogicalExpression) -> LogicalExpression {
+        if cannot_raise(condition, self.across_kinds()) {
+            bound_as
+        } else {
+            bound_as_all
+        }
+    }
+
     /// The own `WHERE` of `edge`, an edge of a repeated part with a quantifier of its own or a
     /// questioned one: that `condition` holds for each edge it has in the repetition with the
     /// columns `names`, where `column` is the edge's.
@@ -3509,10 +3525,8 @@ impl GqlTranslator {
         names: &[(String, String)],
         condition: LogicalExpression,
     ) -> LogicalExpression {
-        let mut read = HashSet::new();
-        let all_known = condition_reads(&condition, &mut read);
         let mut names = names.to_vec();
-        names.retain(|(name, _)| !all_known || read.contains(name));
+        let bind = self.binding_of(&condition);
         if edge.questioned {
             let no_edge = LogicalExpression::Unary {
                 op: UnaryOp::IsNull,
@@ -3521,7 +3535,7 @@ impl GqlTranslator {
             return LogicalExpression::Binary {
                 left: Box::new(no_edge),
                 op: BinaryOp::Or,
-                right: Box::new(bound_as(names, condition)),
+                right: Box::new(bind(names, condition)),
             };
         }
         let name = edge.variable.as_deref().unwrap_or(column);
@@ -3532,7 +3546,7 @@ impl GqlTranslator {
             list_expr: Box::new(self.list_of_edges(column)),
             predicate: Box::new(condition),
         };
-        bound_as(names, each)
+        bind(names, each)
     }
 
     /// The path of a repeated part without a repetition: the one node `first`,
@@ -3565,10 +3579,8 @@ impl GqlTranslator {
 
         let mut plan = self.translate_node_pattern(&node, input)?;
         for condition in conditions {
-            let mut read = HashSet::new();
-            let all_known = condition_reads(&condition, &mut read);
             let condition = match last {
-                Some(last) if last != first && (!all_known || read.contains(last)) => {
+                Some(last) if last != first => {
                     bound_as(vec![(last.clone(), first.to_string())], condition)
                 }
                 _ => condition,
@@ -3636,7 +3648,7 @@ impl GqlTranslator {
         let imports: Vec<String> = if bound.is_empty() {
             Vec::new()
         } else {
-            vec!["*".to_string()]
+            vec![STAR.to_string()]
         };
         let row = (!bound.is_empty()).then(|| {
             LogicalOperator::ParameterScan(ParameterScanOp {
@@ -4221,10 +4233,19 @@ impl GqlTranslator {
     fn with_pattern_where(
         &self,
         plan: LogicalOperator,
-        condition: &ast::Expression,
+        condition: LogicalExpression,
     ) -> Result<LogicalOperator> {
-        let condition = self.translate_expression(condition)?;
-        self.with_condition(plan, self.pattern_conditions.with_nulls(condition)?)
+        // What may raise waits for the whole pattern, which may still drop the row. Any other goes
+        // where its names are bound, to an index or a scan, or stays anyway
+        let parts = split_conjuncts(self.pattern_conditions.with_nulls(condition)?).into_iter();
+        let parts = parts.map(|part| {
+            if cannot_raise(&part, self.across_kinds()) || stays_in_place(&part) {
+                part
+            } else {
+                held_in_place(part)
+            }
+        });
+        self.with_condition(plan, combine_with_and(parts.collect())?)
     }
 
     /// A condition that always holds and reads `names`: names are checked where a filter reads
@@ -4244,64 +4265,26 @@ impl GqlTranslator {
 
     /// [`Self::with_pattern_where`] for a pattern whose one edge, named `edge`, has `{1}` of its
     /// own: a list in the rows, and in the `WHERE` where only a list can stand, but its one edge
-    /// in every other place there.
+    /// in every other place there. That edge gets a column of its own, which the engine reads faster
+    /// than the list.
     fn with_where_on_one_edge(
         &self,
-        plan: LogicalOperator,
-        condition: &ast::Expression,
+        mut plan: LogicalOperator,
+        written: LogicalExpression,
         edge: &str,
     ) -> Result<LogicalOperator> {
-        let written = self.translate_expression(condition)?;
         let mut read = HashSet::new();
         if condition_reads(&written, &mut read) && !read.contains(edge) {
-            return self.with_condition(plan, self.pattern_conditions.with_nulls(written)?);
+            return self.with_pattern_where(plan, written);
         }
-        let (condition, _) = group_variables::with_edge_as_list(written, edge, &self.names);
-        let path = self.group_list_variables.borrow().get(edge).cloned();
-        let bound = plan.bound_variables(self.call_scope.borrow().as_ref());
-        if let Some(path) = path.flatten().filter(|_| !plan::has_subquery(&condition)) {
-            // Asked of every edge of the path, which is that one, as the edge's own `WHERE`:
-            // the search takes what reads no other element
-            let kinds = if self.group_variables_as_paths {
-                EqualAcrossKinds::Raises
-            } else {
-                EqualAcrossKinds::False
-            };
-            let reads_the_edge = |part: &LogicalExpression| {
-                let mut read = HashSet::new();
-                !condition_reads(part, &mut read) || read.contains(edge)
-            };
-            let condition = self.pattern_conditions.with_nulls(condition)?;
-            read.clear();
-            condition_reads(&condition, &mut read);
-            read.retain(|name| {
-                name != edge && !bound.as_ref().is_some_and(|bound| bound.contains(name))
-            });
-            let mut first = split_conjuncts(condition);
-            // What may raise stays behind the parts before it, which the search may not know;
-            // those of a node alone stand by themselves too, for its scan
-            let may_raise = first.iter().rposition(|part| !cannot_raise(part, kinds));
-            let rest = first.split_off(may_raise.map_or(0, |last| last + 1));
-            let mut asked: Vec<_> = first
-                .iter()
-                .filter(|part| cannot_raise(part, kinds) && !reads_the_edge(part))
-                .cloned()
-                .collect();
-            if !first.is_empty() {
-                asked.push(combine_with_and(first)?);
-            }
-            asked.extend(rest);
-            for part in &mut asked {
-                if reads_the_edge(part) {
-                    let condition =
-                        std::mem::replace(part, LogicalExpression::Literal(Value::Null));
-                    *part = every_edge_matches(path.clone(), edge.to_string(), condition);
-                }
-            }
-            if !read.is_empty() {
-                asked.push(self.names_are_bound(read));
-            }
-            return self.with_condition(plan, combine_with_and(asked)?);
+        // Asked before the edge gets its column, which no condition moves past beside one on it
+        let (first, rest): (Vec<_>, _) = split_conjuncts(written).into_iter().partition(|part| {
+            let mut read = HashSet::new();
+            let known = condition_reads(part, &mut read);
+            known && !read.contains(edge) && cannot_raise(part, self.across_kinds())
+        });
+        if !first.is_empty() {
+            plan = self.with_pattern_where(plan, combine_with_and(first)?)?;
         }
         let column = self.names.next("_rep_");
         let plan = LogicalOperator::Project(ProjectOp {
@@ -4316,8 +4299,16 @@ impl GqlTranslator {
             pass_through_input: true,
             group_variables: Vec::new(),
         });
-        let condition = bound_as(vec![(edge.to_string(), column)], condition);
-        self.with_condition(plan, self.pattern_conditions.with_nulls(condition)?)
+        let edge_column = [(
+            edge.to_string(),
+            LogicalExpression::Variable(column.clone()),
+        )];
+        let parts = rest.into_iter().map(|part| {
+            let (part, _) = group_variables::with_edge_as_list(part, edge, &self.names);
+            try_inline_let_bindings(part.clone(), &edge_column)
+                .unwrap_or_else(|| bound_as(vec![(edge.to_string(), column.clone())], part))
+        });
+        self.with_pattern_where(plan, combine_with_and(parts.collect())?)
     }
 
     /// The edges of `column`, that of an edge with a quantifier of its own.
@@ -4438,29 +4429,67 @@ impl GqlTranslator {
     /// The rows of `written`, a parenthesized pattern that is there once.
     fn translate_as_written(
         &self,
-        written: AsWritten,
+        mut written: AsWritten,
         where_clause: Option<&ast::Expression>,
         input: Option<LogicalOperator>,
         path_alias: Option<&str>,
         path_mode: PathMode,
     ) -> Result<LogicalOperator> {
+        let mut where_clause = where_clause.cloned();
+        if let (Some(condition), ast::Pattern::Path(path)) = (&where_clause, &mut written.pattern) {
+            if is_one_edge(path) {
+                let edge = &mut path.edges[0];
+                if let Some(name) = &edge.variable {
+                    let translated = self.translate_expression(condition)?;
+                    // In SQL/PGQ `nodes(r)` of a repeated edge is known only after its pattern
+                    if !(self.group_variables_as_paths && has_a_quantifier(edge)) {
+                        where_clause = Some(self.standing_for(condition.clone(), &translated));
+                    }
+                    let (condition, as_list) =
+                        group_variables::with_edge_as_list(translated, name, &self.names);
+                    let mut read = HashSet::new();
+                    // One that reads only the edge is the edge's, unless it may raise on a row that
+                    // a node after the parentheses drops: it drops its rows before the far node's
+                    // own `WHERE`, which may raise, also where it is null
+                    if !(as_list && has_a_quantifier(edge))
+                        && condition_reads(&condition, &mut read)
+                        && read.iter().eq([name])
+                        && (written.after.is_none()
+                            || cannot_raise(&condition, self.across_kinds()))
+                    {
+                        let own = edge.where_clause.take().into_iter();
+                        edge.where_clause = own.chain(where_clause.take()).reduce(both);
+                    }
+                }
+            } else if path.edges.len() > 1 {
+                // The own `WHERE` of an element may raise too, and comes after this one
+                let mut own = Vec::from_iter(path.source.where_clause.take());
+                for edge in &mut path.edges {
+                    let of_one = !may_have_no_or_more_edges(edge);
+                    own.extend(edge.where_clause.take_if(|_| of_one));
+                    own.extend(edge.target.where_clause.take());
+                }
+                where_clause = where_clause.into_iter().chain(own).reduce(both);
+            }
+        }
         let input = match &written.before {
             Some((node, first)) => Some(self.node_before(node, first, input)?),
             None => input,
         };
         let mut plan =
             self.translate_pattern_with_alias(&written.pattern, input, path_alias, path_mode)?;
-        if let Some(condition) = where_clause {
-            plan = match repeated_once(&written.pattern) {
-                Some(edge) => self.with_where_on_one_edge(plan, condition, edge)?,
-                None => self.with_pattern_where(plan, condition)?,
-            };
-        }
         if let Some((node, last)) = &written.after {
             if let Some(name) = &node.variable {
                 plan = Self::also_named(plan, last, name);
             }
             plan = self.translate_node_pattern(node, Some(plan))?;
+        }
+        if let Some(condition) = &where_clause {
+            let condition = self.translate_expression(condition)?;
+            plan = match repeated_once(&written.pattern) {
+                Some(edge) => self.with_where_on_one_edge(plan, condition, edge)?,
+                None => self.with_pattern_where(plan, condition)?,
+            };
         }
         Ok(plan)
     }
@@ -5575,10 +5604,18 @@ fn joined_node(first: &ast::NodePattern, second: &ast::NodePattern) -> ast::Node
     node
 }
 
+/// [`bound_as_all`] for the names that `predicate` reads.
+fn bound_as(mut names: Vec<(String, String)>, predicate: LogicalExpression) -> LogicalExpression {
+    let mut read = HashSet::new();
+    let all_known = condition_reads(&predicate, &mut read);
+    names.retain(|(name, _)| !all_known || read.contains(name));
+    bound_as_all(names, predicate)
+}
+
 /// `predicate` with each name of `names` bound to its column, `all(name IN
 /// [column] WHERE ...)` per name: a condition written on one repetition's
 /// variables reads that repetition's columns.
-fn bound_as(names: Vec<(String, String)>, predicate: LogicalExpression) -> LogicalExpression {
+fn bound_as_all(names: Vec<(String, String)>, predicate: LogicalExpression) -> LogicalExpression {
     names
         .into_iter()
         .rev()
@@ -5664,6 +5701,10 @@ mod tests {
             // On its edge, and the WHERE of the pattern
             "MATCH ((a)-[e:R WHERE EXISTS { BODY }]->(b)){1,2}",
             "MATCH ((a)-[e:R]->(b) WHERE EXISTS { BODY }){1,2}",
+            // The WHERE of parentheses without a quantifier, around one edge
+            "MATCH ((a)-[e:R]->(b) WHERE EXISTS { BODY })",
+            "MATCH ((a)-[e:R]->{1}(b) WHERE EXISTS { BODY })",
+            "MATCH ((a)-[e:R]->(b WHERE b.k > 0) WHERE e.w > 0 AND EXISTS { BODY })",
         ] {
             let (two, four, eight) = (made_up(form, 2), made_up(form, 4), made_up(form, 8));
             assert_eq!(

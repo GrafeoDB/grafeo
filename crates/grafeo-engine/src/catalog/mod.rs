@@ -693,6 +693,16 @@ impl Catalog {
             .map_or_default(SchemaCatalog::all_constraints)
     }
 
+    /// The rules that the named constraints on `label` hold its node type to. A new definition of
+    /// the type takes them over: they hold until `DROP CONSTRAINT`.
+    #[cfg(feature = "gql")]
+    pub(crate) fn rules_on(&self, label: &str) -> Vec<TypeConstraint> {
+        let named = self.constraints().into_iter();
+        (named.filter(|def| def.label == label))
+            .flat_map(|def| def.type_constraints())
+            .collect()
+    }
+
     /// Registers the names of constraints whose type constraints the loaded
     /// node types already hold (loading a `.grafeo` catalog section).
     pub fn restore_constraint_names(&self, constraints: Vec<ConstraintDefinition>) {

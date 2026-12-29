@@ -194,6 +194,26 @@ impl InlineElementType {
     }
 }
 
+/// The names of the node types and of the edge types among `elements`, in
+/// order of their first occurrence, each once.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn element_type_names<'a>(
+    elements: impl IntoIterator<Item = &'a InlineElementType>,
+) -> (Vec<String>, Vec<String>) {
+    let mut node_types: Vec<String> = Vec::new();
+    let mut edge_types: Vec<String> = Vec::new();
+    for element in elements {
+        let (names, name) = match element {
+            InlineElementType::Node { name, .. } => (&mut node_types, name),
+            InlineElementType::Edge { name, .. } => (&mut edge_types, name),
+        };
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    (node_types, edge_types)
+}
+
 /// A CREATE GRAPH TYPE statement.
 #[derive(Debug, Clone)]
 pub struct CreateGraphTypeStatement {
@@ -605,6 +625,8 @@ pub enum TypeAlteration {
 pub struct AlterGraphTypeStatement {
     /// Graph type name to alter.
     pub name: String,
+    /// The element types it declares, before the changes list them.
+    pub inline_types: Vec<InlineElementType>,
     /// Changes to apply.
     pub alterations: Vec<GraphTypeAlteration>,
     /// Source span.

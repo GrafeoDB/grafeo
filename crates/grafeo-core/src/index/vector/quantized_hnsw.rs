@@ -1,7 +1,7 @@
 //! Quantized HNSW index with rescoring support.
 //!
-//! This module provides memory-efficient vector search by combining
-//! quantization with HNSW approximate nearest neighbor search:
+//! This module combines quantization with HNSW approximate nearest neighbor
+//! search:
 //!
 //! 1. **Search phase**: Use quantized vectors for fast approximate search
 //! 2. **Rescore phase**: Re-rank top candidates using full-precision vectors
@@ -15,7 +15,7 @@
 //! | Quantization | Codes per vector | Recall@10 | Best For |
 //! |--------------|------------------|-----------|----------|
 //! | None         | none             | ~98%      | Small datasets, max accuracy |
-//! | Scalar       | 25% of the vector | ~97%     | Most production use cases |
+//! | Scalar       | none             | ~98%      | As None: a search measures exact distances |
 //! | Binary       | ~3% of the vector | ~85%     | Very large datasets |
 //!
 //! # Example
@@ -28,10 +28,10 @@
 //! use std::collections::HashMap;
 //! use std::sync::Arc;
 //!
-//! // Create config with scalar quantization
+//! // Create config with binary quantization
 //! let config = HnswConfig::new(384, DistanceMetric::Cosine);
 //! let mut builder =
-//!     VectorIndexBuilder::new(QuantizedHnswIndex::new(config, QuantizationType::Scalar));
+//!     VectorIndexBuilder::new(QuantizedHnswIndex::new(config, QuantizationType::Binary));
 //!
 //! // The vectors live outside the index; the accessor reads them
 //! let mut vectors: HashMap<NodeId, Arc<[f32]>> = HashMap::new();
@@ -64,8 +64,9 @@ pub enum SavedQuantizer {
     /// Nothing to fit: no quantization, or binary quantization.
     Stateless,
     /// Not fitted yet: the ids of the training samples, in insert order.
+    /// Scalar quantization is saved so, without samples: it fits nothing.
     Unfitted(Vec<NodeId>),
-    /// A fitted scalar quantizer.
+    /// A fitted scalar quantizer, as 0.6.4 saved it.
     Scalar(ScalarQuantizer),
     /// A fitted product quantizer.
     Product(ProductQuantizer),
@@ -85,12 +86,8 @@ pub struct QuantizedHnswIndex {
     hnsw: HnswIndex,
     /// Quantization type.
     quantization_type: QuantizationType,
-    /// Scalar quantizer (if using scalar quantization).
-    scalar_quantizer: RwLock<Option<ScalarQuantizer>>,
     /// Product quantizer (if using product quantization).
     product_quantizer: RwLock<Option<ProductQuantizer>>,
-    /// Quantized scalar vectors: NodeId -> quantized u8 vector.
-    scalar_vectors: RwLock<HashMap<NodeId, Vec<u8>>>,
     /// Quantized binary vectors: NodeId -> binary bits.
     binary_vectors: RwLock<HashMap<NodeId, Vec<u64>>>,
     /// Product quantization codes: NodeId -> M u8 codes.
@@ -137,9 +134,7 @@ impl QuantizedHnswIndex {
         Self {
             hnsw,
             quantization_type: quantization,
-            scalar_quantizer: RwLock::new(None),
             product_quantizer: RwLock::new(None),
-            scalar_vectors: RwLock::new(HashMap::new()),
             binary_vectors: RwLock::new(HashMap::new()),
             product_codes: RwLock::new(HashMap::new()),
             rescore: true,
@@ -183,10 +178,10 @@ impl QuantizedHnswIndex {
         self
     }
 
-    /// Sets the number of vectors to collect before training the scalar quantizer.
-    ///
-    /// For scalar quantization, the quantizer learns min/max ranges from
-    /// training data. More samples = better quantization quality.
+    /// Sets the number of vectors to collect before training the product
+    /// quantizer: more samples give better codes. A scalar index, which trains
+    /// nothing, widens its searches by the rescore factor from this many
+    /// members on.
     ///
     /// Default: 1000
     #[must_use]
@@ -226,15 +221,14 @@ impl QuantizedHnswIndex {
     }
 
     /// The bytes of one member's code, or `None` while the index keeps no
-    /// codes (no quantization, or a quantizer not fitted yet).
+    /// codes (no quantization, scalar quantization, or a quantizer not fitted
+    /// yet).
     #[must_use]
     pub fn code_length(&self) -> Option<usize> {
         let keeps_codes = match self.quantization_type {
-            QuantizationType::None => false,
+            QuantizationType::None | QuantizationType::Scalar => false,
             QuantizationType::Binary => true,
-            QuantizationType::Scalar | QuantizationType::Product { .. } => {
-                *self.quantizer_trained.read()
-            }
+            QuantizationType::Product { .. } => *self.quantizer_trained.read(),
         };
         keeps_codes.then(|| self.quantization_type.code_bytes(self.config().dimensions))
     }
@@ -245,24 +239,23 @@ impl QuantizedHnswIndex {
         self.hnsw.len() * self.code_length().unwrap_or(0)
     }
 
-    /// Returns the theoretical compression ratio of the quantization scheme.
+    /// Returns the size of the full-precision vectors compared to the codes
+    /// the index keeps of them.
     ///
-    /// This returns what the compression would be if ONLY quantized vectors
-    /// were stored (without full-precision vectors for rescoring).
-    ///
-    /// - None: 1.0 (no compression)
-    /// - Scalar: 4.0 (f32 -> u8)
+    /// - None, Scalar: 1.0 (no codes)
     /// - Binary: 32.0 (f32 -> 1 bit)
     /// - Product(M): (dimensions * 4) / M
     #[must_use]
     pub fn theoretical_compression_ratio(&self) -> f32 {
-        self.quantization_type
-            .compression_ratio(self.config().dimensions) as f32
+        match self.quantization_type {
+            QuantizationType::Scalar => 1.0,
+            kept => kept.compression_ratio(self.config().dimensions) as f32,
+        }
     }
 
     /// Returns the size of the codes compared to the full-precision vectors
-    /// they stand for (which the index does not keep): below 1.0 once the
-    /// quantizer is fitted, 0.0 while it keeps no codes.
+    /// they stand for (which the index does not keep): below 1.0 with codes,
+    /// 0.0 while it keeps none.
     #[must_use]
     pub fn memory_ratio(&self) -> f32 {
         let full_size = self.hnsw.len() * self.config().dimensions * 4;
@@ -275,9 +268,9 @@ impl QuantizedHnswIndex {
     /// Inserts a vector into the index.
     ///
     /// The vector is quantized for search; `accessor` reads the vectors of
-    /// the other members (this one's is `vector`, stored or not). For scalar
-    /// and product quantization, the first `training_threshold` vectors are
-    /// used to train the quantizer.
+    /// the other members (this one's is `vector`, stored or not). For product
+    /// quantization, the first `training_threshold` vectors are used to train
+    /// the quantizer.
     ///
     /// # Panics
     ///
@@ -295,8 +288,8 @@ impl QuantizedHnswIndex {
             }
         };
         match self.quantization_type {
-            QuantizationType::None => {}
-            QuantizationType::Scalar => self.insert_scalar_quantized(id, vector, &newest),
+            // Nothing would read a scalar code: its searches measure the vectors themselves.
+            QuantizationType::None | QuantizationType::Scalar => {}
             QuantizationType::Binary => self.insert_binary_quantized(id, vector),
             QuantizationType::Product { num_subvectors } => {
                 self.insert_product_quantized(id, vector, num_subvectors, &newest);
@@ -343,38 +336,6 @@ impl QuantizedHnswIndex {
             .into_iter()
             .filter_map(|id| accessor.get_vector(id).map(|vector| (id, vector)))
             .collect()
-    }
-
-    /// Inserts with scalar quantization.
-    fn insert_scalar_quantized(&self, id: NodeId, vector: &[f32], accessor: &impl VectorAccessor) {
-        let trained = *self.quantizer_trained.read();
-
-        if trained {
-            // Quantizer is ready, quantize and store
-            if let Some(ref quantizer) = *self.scalar_quantizer.read() {
-                let quantized = quantizer.quantize(vector);
-                self.scalar_vectors.write().insert(id, quantized);
-            }
-        } else {
-            // Still collecting training samples
-            let mut samples = self.training_samples.write();
-            if let Some(set) = self.live_training_set(&mut samples, id, accessor) {
-                // Time to train the quantizer
-                let refs: Vec<&[f32]> = set.iter().map(AsRef::as_ref).collect();
-                let quantizer = ScalarQuantizer::train(&refs);
-
-                // Code every member
-                let mut scalar_vecs = self.scalar_vectors.write();
-                for (member, member_vector) in self.member_vectors(accessor) {
-                    scalar_vecs.insert(member, quantizer.quantize(&member_vector));
-                }
-
-                // Store the quantizer and mark as trained
-                *self.scalar_quantizer.write() = Some(quantizer);
-                *self.quantizer_trained.write() = true;
-                *samples = Vec::new();
-            }
-        }
     }
 
     /// Inserts with binary quantization.
@@ -499,7 +460,13 @@ impl QuantizedHnswIndex {
         }
     }
 
-    /// Search with scalar quantization.
+    /// Search with scalar quantization, at full precision.
+    ///
+    /// 0.6.4 looked at more candidates once its quantizer was fitted, which
+    /// took `training_threshold` live vectors, and never went back; this goes
+    /// by the members of now. An index that shrank below the threshold can
+    /// differ from 0.6.4 when `k` times the rescore factor is above `ef`, and
+    /// in which of several equally distant nodes comes last.
     fn search_scalar_quantized<E>(
         &self,
         query: &[f32],
@@ -509,32 +476,15 @@ impl QuantizedHnswIndex {
         accessor: &impl VectorAccessor,
         visit: &mut impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<Vec<(NodeId, f32)>, E> {
-        let trained = *self.quantizer_trained.read();
-
-        if !trained {
-            // Quantizer not ready, fall back to exact search
+        if !self.rescore || self.len() < self.training_threshold {
             return self
                 .hnsw
                 .search_visiting(query, k, ef, allowlist, accessor, visit);
         }
-
-        // Get candidates using HNSW (with full precision distances for now)
-        // In a production system, you'd modify HNSW to use quantized distances
-        let num_candidates = if self.rescore {
-            k.saturating_mul(self.rescore_factor)
-        } else {
-            k
-        };
-
+        let num_candidates = k.saturating_mul(self.rescore_factor);
         let candidates =
             self.hnsw
                 .search_visiting(query, num_candidates, ef, allowlist, accessor, visit)?;
-
-        if !self.rescore {
-            return Ok(candidates.into_iter().take(k).collect());
-        }
-
-        // Rescore with exact distances
         Ok(self.rescore_candidates(query, candidates, k, accessor))
     }
 
@@ -706,10 +656,7 @@ impl QuantizedHnswIndex {
         let _edit = self.edits.write();
         let removed = self.hnsw.remove(id, accessor);
         match self.quantization_type {
-            QuantizationType::None => {}
-            QuantizationType::Scalar => {
-                self.scalar_vectors.write().remove(&id);
-            }
+            QuantizationType::None | QuantizationType::Scalar => {}
             QuantizationType::Binary => {
                 self.binary_vectors.write().remove(&id);
             }
@@ -821,13 +768,10 @@ impl QuantizedHnswIndex {
         let trained = *self.quantizer_trained.read();
         match self.quantization_type {
             QuantizationType::None | QuantizationType::Binary => SavedQuantizer::Stateless,
-            QuantizationType::Scalar | QuantizationType::Product { .. } if !trained => {
+            QuantizationType::Scalar => SavedQuantizer::Unfitted(Vec::new()),
+            QuantizationType::Product { .. } if !trained => {
                 SavedQuantizer::Unfitted(samples.clone())
             }
-            QuantizationType::Scalar => self.scalar_quantizer.read().clone().map_or_else(
-                || SavedQuantizer::Unfitted(Vec::new()),
-                SavedQuantizer::Scalar,
-            ),
             QuantizationType::Product { .. } => self.product_quantizer.read().clone().map_or_else(
                 || SavedQuantizer::Unfitted(Vec::new()),
                 SavedQuantizer::Product,
@@ -836,14 +780,16 @@ impl QuantizedHnswIndex {
     }
 
     /// Restores the quantizer [`saved_quantizer`](Self::saved_quantizer)
-    /// gave, before the codes ([`restore_code`](Self::restore_code)).
+    /// gave, before the codes ([`restore_code`](Self::restore_code)). Returns
+    /// the bytes of each member's code beside it, `None` without codes: 0.6.4
+    /// saved codes of a scalar index, which this one does not keep.
     ///
     /// # Errors
     ///
     /// [`Error::Corruption`] when it is not of this index's quantization, or
     /// a fitted quantizer is for other dimensions or another number of
     /// subvectors.
-    pub(crate) fn restore_quantizer(&self, saved: SavedQuantizer) -> Result<()> {
+    pub(crate) fn restore_quantizer(&self, saved: SavedQuantizer) -> Result<Option<usize>> {
         let dimensions = self.config().dimensions;
         let refused = |what: &str| {
             Err(Error::corruption(format!(
@@ -854,10 +800,8 @@ impl QuantizedHnswIndex {
         let mut samples = self.training_samples.write();
         match (self.quantization_type, saved) {
             (QuantizationType::None | QuantizationType::Binary, SavedQuantizer::Stateless) => {}
-            (
-                QuantizationType::Scalar | QuantizationType::Product { .. },
-                SavedQuantizer::Unfitted(ids),
-            ) => {
+            (QuantizationType::Scalar, SavedQuantizer::Unfitted(_)) => {}
+            (QuantizationType::Product { .. }, SavedQuantizer::Unfitted(ids)) => {
                 *samples = ids;
                 *self.quantizer_trained.write() = false;
             }
@@ -868,9 +812,7 @@ impl QuantizedHnswIndex {
                         quantizer.dimensions()
                     ));
                 }
-                *self.scalar_quantizer.write() = Some(quantizer);
-                *self.quantizer_trained.write() = true;
-                samples.clear();
+                return Ok(Some(self.quantization_type.code_bytes(dimensions)));
             }
             (QuantizationType::Product { num_subvectors }, SavedQuantizer::Product(quantizer)) => {
                 if quantizer.dimensions() != dimensions
@@ -889,7 +831,7 @@ impl QuantizedHnswIndex {
             }
             (_, other) => return refused(&format!("is {other:?}")),
         }
-        Ok(())
+        Ok(self.code_length())
     }
 
     /// Member `id` as a saved index holds it: its saved form (see
@@ -908,8 +850,7 @@ impl QuantizedHnswIndex {
     #[must_use]
     pub fn code_of(&self, id: NodeId) -> Option<Vec<u8>> {
         match self.quantization_type {
-            QuantizationType::None => None,
-            QuantizationType::Scalar => self.scalar_vectors.read().get(&id).cloned(),
+            QuantizationType::None | QuantizationType::Scalar => None,
             QuantizationType::Binary => self
                 .binary_vectors
                 .read()
@@ -937,10 +878,7 @@ impl QuantizedHnswIndex {
             )));
         }
         match self.quantization_type {
-            QuantizationType::None => {}
-            QuantizationType::Scalar => {
-                self.scalar_vectors.write().insert(id, code.to_vec());
-            }
+            QuantizationType::None | QuantizationType::Scalar => {}
             QuantizationType::Binary => {
                 let words = code
                     .as_chunks::<8>()
@@ -1117,14 +1055,12 @@ mod tests {
         }
 
         assert_eq!(index.len(), 50);
-        // Scalar quantization should give 4x theoretical compression
-        assert_eq!(index.theoretical_compression_ratio(), 4.0);
-        // The index keeps the codes only: a byte per value of 4 bytes
-        assert_eq!(index.memory_ratio(), 0.25);
+        // The index keeps no codes: a search measures the vectors
+        assert_eq!(index.theoretical_compression_ratio(), 1.0);
+        assert_eq!(index.memory_ratio(), 0.0);
 
         let results = index.search(&vectors[25], 5, &store);
         assert_eq!(results.len(), 5);
-        // Should find the correct vector (rescoring fixes quantization errors)
         assert_eq!(results[0].0, NodeId::new(26));
     }
 
@@ -1268,45 +1204,163 @@ mod tests {
 
     #[test]
     fn a_fit_codes_the_inserted_node_by_its_given_vector() {
-        for quantization in [
-            QuantizationType::Scalar,
-            QuantizationType::Product { num_subvectors: 2 },
-        ] {
-            let store = Store::default();
-            let config = HnswConfig::new(4, DistanceMetric::Euclidean);
-            let index =
-                QuantizedHnswIndex::with_seed(config, quantization, 3).with_training_threshold(10);
-            let vectors = create_test_vectors(10, 4);
-            for (i, vector) in vectors.iter().enumerate().take(9) {
-                store.insert(&index, NodeId::new(i as u64), vector);
-            }
-            // The tenth reaches the threshold before the store holds it.
-            index.insert(NodeId::new(9), &vectors[9], &store);
-            assert_eq!(
-                index.memory_usage(),
-                10 * index.code_length().expect("fitted")
-            );
-            assert!(index.code_of(NodeId::new(9)).is_some(), "{quantization:?}");
+        let quantization = QuantizationType::Product { num_subvectors: 2 };
+        let store = Store::default();
+        let config = HnswConfig::new(4, DistanceMetric::Euclidean);
+        let index =
+            QuantizedHnswIndex::with_seed(config, quantization, 3).with_training_threshold(10);
+        let vectors = create_test_vectors(10, 4);
+        for (i, vector) in vectors.iter().enumerate().take(9) {
+            store.insert(&index, NodeId::new(i as u64), vector);
         }
+        // The tenth reaches the threshold before the store holds it.
+        index.insert(NodeId::new(9), &vectors[9], &store);
+        assert_eq!(
+            index.memory_usage(),
+            10 * index.code_length().expect("fitted")
+        );
+        assert!(index.code_of(NodeId::new(9)).is_some(), "{quantization:?}");
     }
 
     #[test]
     fn test_quantized_hnsw_memory_usage() {
-        let store = Store::default();
-        let config = HnswConfig::new(384, DistanceMetric::Cosine);
-        let index =
-            QuantizedHnswIndex::new(config, QuantizationType::Scalar).with_training_threshold(10);
-        assert_eq!(index.memory_usage(), 0);
+        // From the fit on, a code for every member: a byte per subvector.
+        for (quantization, code) in [
+            (QuantizationType::Scalar, 0),
+            (QuantizationType::Product { num_subvectors: 8 }, 8),
+        ] {
+            let store = Store::default();
+            let config = HnswConfig::new(384, DistanceMetric::Cosine);
+            let index = QuantizedHnswIndex::new(config, quantization).with_training_threshold(10);
+            assert_eq!(index.memory_usage(), 0);
 
-        // Before the fit the index keeps no codes, and never a vector copy.
-        store.insert(&index, NodeId::new(1), &vec![0.1f32; 384]);
-        assert_eq!(index.memory_usage(), 0);
+            // Before the fit the index keeps no codes, and never a vector copy.
+            store.insert(&index, NodeId::new(1), &vec![0.1f32; 384]);
+            assert_eq!(index.memory_usage(), 0);
 
-        // From the fit on, a byte per dimension for every member.
-        for (i, vector) in create_test_vectors(11, 384).iter().enumerate().skip(1) {
-            store.insert(&index, NodeId::new(i as u64 + 1), vector);
+            for (i, vector) in create_test_vectors(11, 384).iter().enumerate().skip(1) {
+                store.insert(&index, NodeId::new(i as u64 + 1), vector);
+            }
+            assert_eq!(index.memory_usage(), 11 * code, "{quantization:?}");
         }
-        assert_eq!(index.memory_usage(), 11 * 384);
+    }
+
+    /// Scalar quantization fits nothing and keeps nothing, also past its training threshold: no
+    /// samples, no quantizer, no codes. The index is the size of one without quantization that
+    /// holds the same vectors, and finds what that one finds.
+    #[test]
+    fn a_scalar_index_keeps_what_an_unquantized_one_does() {
+        let config = HnswConfig::new(4, DistanceMetric::Euclidean).with_m(3);
+        let quantized = |quantization| {
+            QuantizedHnswIndex::with_seed(config.clone(), quantization, 5)
+                .with_training_threshold(10)
+        };
+        let scalar = quantized(QuantizationType::Scalar);
+        let unquantized = quantized(QuantizationType::None);
+        let plain = HnswIndex::with_seed(config.clone(), 5);
+        let store = Store::default();
+        for k in 0..40 {
+            let id = node(k % 4, k);
+            store.insert(&scalar, id, &seeded(k));
+            unquantized.insert(id, &seeded(k), &store);
+            plain.insert(id, &seeded(k), &store);
+
+            assert_eq!(scalar.code_length(), None);
+            assert_eq!(scalar.code_of(id), None);
+            assert_eq!(
+                scalar.saved_quantizer(),
+                SavedQuantizer::Unfitted(Vec::new())
+            );
+            assert_eq!(scalar.heap_memory_bytes(), plain.heap_memory_bytes());
+            assert_eq!(scalar.heap_memory_bytes(), unquantized.heap_memory_bytes());
+            assert_eq!(scalar.counted_bytes(), scalar.heap_memory_bytes());
+        }
+        assert!(scalar.training_samples.read().is_empty());
+        assert!(!*scalar.quantizer_trained.read() && scalar.product_quantizer.read().is_none());
+        assert!(scalar.binary_vectors.read().is_empty() && scalar.product_codes.read().is_empty());
+        for k in 0..40 {
+            let query = seeded(1_000 + k);
+            assert_eq!(
+                scalar.search(&query, 5, &store),
+                plain.search(&query, 5, &store)
+            );
+        }
+    }
+
+    /// A scalar search asks the graph for the rescore factor times `k` from the training
+    /// threshold on, where the quantizer of 0.6.4 was fitted, and for `k` below it, whichever way
+    /// the index got its size. With a beam narrower than both the graph finds other nodes for the
+    /// two, which tells them apart.
+    #[test]
+    fn a_scalar_search_widens_from_the_training_threshold_on() {
+        const K: usize = 4;
+        let config = HnswConfig::new(4, DistanceMetric::Euclidean).with_m(2);
+        let index = QuantizedHnswIndex::with_seed(config, QuantizationType::Scalar, 5);
+        let store = Store::default();
+        let queries: Vec<Vec<f32>> = (0..60).map(|n| seeded(50_000 + n)).collect();
+        let even: std::collections::HashSet<NodeId> = (0..500).map(|k| node(0, 2 * k)).collect();
+        // What the index finds is the nearest `K` of `times * K` candidates of its graph, the
+        // lower id first among equally distant ones, with a beam below, at and above `times * K`
+        // and with an allowlist.
+        let assert_asks_for = |index: &QuantizedHnswIndex, times: usize| {
+            for allowed in [None, Some(&even)] {
+                let mut told_apart = 0;
+                for (query, ef) in queries
+                    .iter()
+                    .flat_map(|query| [K, 2 * K, 4 * K, 5 * K].map(|ef| (query, ef)))
+                {
+                    let graph = |candidates| {
+                        let hnsw = index.hnsw();
+                        let mut found = match allowed {
+                            None => hnsw.search_with_ef(query, candidates, ef, &store),
+                            Some(allowed) => hnsw
+                                .search_with_ef_and_filter(query, candidates, ef, allowed, &store),
+                        };
+                        if times > 1 {
+                            found.sort_by_key(|(id, distance)| (OrderedFloat(*distance), *id));
+                        }
+                        found.truncate(K);
+                        found
+                    };
+                    let found = match allowed {
+                        None => index.search_with_ef(query, K, ef, &store),
+                        Some(allowed) => {
+                            index.search_with_ef_and_filter(query, K, ef, allowed, &store)
+                        }
+                    };
+                    let case = format!("{} members, beam {ef}", index.len());
+                    assert_eq!(found, graph(times * K), "{case}");
+                    let other = if times == 1 { 2 } else { 1 };
+                    told_apart += usize::from(graph(times * K) != graph(other * K));
+                }
+                assert!(told_apart > 0, "{} members", index.len());
+            }
+        };
+        for k in 0..999 {
+            store.insert(&index, node(0, k), &seeded(k));
+        }
+        assert_asks_for(&index, 1);
+        store.insert(&index, node(0, 999), &seeded(999));
+        assert_asks_for(&index, 2);
+        store.insert(&index, node(0, 1_000), &seeded(1_000));
+        assert_asks_for(&index, 2);
+        assert!(store.remove(&index, node(0, 19)));
+        assert_eq!(index.len(), 1_000);
+        assert_asks_for(&index, 2);
+        assert!(store.remove(&index, node(0, 88)));
+        assert_asks_for(&index, 1);
+
+        // Duplicates count as members, and lie across the last place of a result.
+        let nearest = index.search_with_ef(&queries[0], K, 5 * K, &store)[K - 1].0;
+        let twin = store.get_vector(nearest).unwrap();
+        store.insert(&index, node(0, 2_000), &twin);
+        assert_eq!(index.len(), 1_000);
+        assert_asks_for(&index, 2);
+        let mut index = index.with_rescore_factor(4);
+        assert_asks_for(&index, 4);
+        index = index.without_rescore();
+        assert_eq!(index.len(), 1_000);
+        assert_asks_for(&index, 1);
     }
 
     #[test]
@@ -1504,7 +1558,7 @@ mod tests {
     /// A quantizer trains on the samples still in the index alone, in their insert order, once
     /// enough of them are live (#712): a vector removed before training, or replaced by a new
     /// insert of its id, does not train it, and the samples hold ids, so a removed vector is
-    /// freed with its entry. Scalar and product quantization.
+    /// freed with its entry.
     #[test]
     fn training_waits_for_live_samples_and_uses_them_alone_in_insert_order() {
         let store = Store::default();
@@ -1516,90 +1570,64 @@ mod tests {
         let extreme = vec![100.0_f32; 4];
         let renewed = vec![0.5_f32, 0.25, 0.75, 0.125];
         let probe = [0.3_f32, 0.9, 1.7, 2.2];
-        for quantization in [
-            QuantizationType::Scalar,
-            QuantizationType::Product { num_subvectors: 2 },
-        ] {
-            let index = QuantizedHnswIndex::with_seed(
-                HnswConfig::new(4, DistanceMetric::Euclidean),
-                quantization,
-                42,
-            )
-            .with_training_threshold(10);
-            for id in 1..=9 {
-                let inserted = if id == 2 { extreme.clone() } else { vector(id) };
-                store.insert(&index, NodeId::new(id), &inserted);
-            }
-            assert!(
-                store.remove(&index, NodeId::new(2)),
-                "{quantization:?}: the extreme one"
-            );
-            assert!(store.remove(&index, NodeId::new(5)));
-            // The tenth sample, a new insert of id 1: seven distinct live ids.
-            store.insert(&index, NodeId::new(1), &renewed);
-            assert!(
-                !*index.quantizer_trained.read(),
-                "{quantization:?}: ten samples, seven live"
-            );
-            store.insert(&index, NodeId::new(10), &vector(10));
-            store.insert(&index, NodeId::new(11), &vector(11));
-            assert!(
-                !*index.quantizer_trained.read(),
-                "{quantization:?}: nine live"
-            );
-            store.insert(&index, NodeId::new(12), &vector(12));
-            assert!(
-                *index.quantizer_trained.read(),
-                "{quantization:?}: ten live"
-            );
-            assert!(
-                index.training_samples.read().is_empty(),
-                "{quantization:?}: the samples go once trained"
-            );
-
-            let live: Vec<Vec<f32>> = [1, 3, 4, 6, 7, 8, 9, 10, 11, 12]
-                .into_iter()
-                .map(|id| if id == 1 { renewed.clone() } else { vector(id) })
-                .collect();
-            let refs: Vec<&[f32]> = live.iter().map(Vec::as_slice).collect();
-            match quantization {
-                QuantizationType::Scalar => {
-                    assert_eq!(
-                        index
-                            .scalar_quantizer
-                            .read()
-                            .as_ref()
-                            .expect("trained")
-                            .quantize(&probe),
-                        ScalarQuantizer::train(&refs).quantize(&probe),
-                        "scalar: trained on the live samples in order"
-                    );
-                    assert_eq!(
-                        index.scalar_vectors.read().len(),
-                        10,
-                        "a code per live vector"
-                    );
-                }
-                QuantizationType::Product { num_subvectors } => {
-                    assert_eq!(
-                        index
-                            .product_quantizer
-                            .read()
-                            .as_ref()
-                            .expect("trained")
-                            .quantize(&probe),
-                        ProductQuantizer::train(&refs, num_subvectors, 256, 10).quantize(&probe),
-                        "product: trained on the live samples in order"
-                    );
-                    assert_eq!(
-                        index.product_codes.read().len(),
-                        10,
-                        "a code per live vector"
-                    );
-                }
-                _ => unreachable!("two quantizations"),
-            }
+        let quantization = QuantizationType::Product { num_subvectors: 2 };
+        let index = QuantizedHnswIndex::with_seed(
+            HnswConfig::new(4, DistanceMetric::Euclidean),
+            quantization,
+            42,
+        )
+        .with_training_threshold(10);
+        for id in 1..=9 {
+            let inserted = if id == 2 { extreme.clone() } else { vector(id) };
+            store.insert(&index, NodeId::new(id), &inserted);
         }
+        assert!(
+            store.remove(&index, NodeId::new(2)),
+            "{quantization:?}: the extreme one"
+        );
+        assert!(store.remove(&index, NodeId::new(5)));
+        // The tenth sample, a new insert of id 1: seven distinct live ids.
+        store.insert(&index, NodeId::new(1), &renewed);
+        assert!(
+            !*index.quantizer_trained.read(),
+            "{quantization:?}: ten samples, seven live"
+        );
+        store.insert(&index, NodeId::new(10), &vector(10));
+        store.insert(&index, NodeId::new(11), &vector(11));
+        assert!(
+            !*index.quantizer_trained.read(),
+            "{quantization:?}: nine live"
+        );
+        store.insert(&index, NodeId::new(12), &vector(12));
+        assert!(
+            *index.quantizer_trained.read(),
+            "{quantization:?}: ten live"
+        );
+        assert!(
+            index.training_samples.read().is_empty(),
+            "{quantization:?}: the samples go once trained"
+        );
+
+        let live: Vec<Vec<f32>> = [1, 3, 4, 6, 7, 8, 9, 10, 11, 12]
+            .into_iter()
+            .map(|id| if id == 1 { renewed.clone() } else { vector(id) })
+            .collect();
+        let refs: Vec<&[f32]> = live.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            index
+                .product_quantizer
+                .read()
+                .as_ref()
+                .expect("trained")
+                .quantize(&probe),
+            ProductQuantizer::train(&refs, 2, 256, 10).quantize(&probe),
+            "trained on the live samples in order"
+        );
+        assert_eq!(
+            index.product_codes.read().len(),
+            10,
+            "a code per live vector"
+        );
     }
 
     /// The index keeps no copy of the vectors (#711): rescoring reads them
@@ -1623,7 +1651,10 @@ mod tests {
             for (i, vec) in vectors.iter().enumerate() {
                 store.insert(&index, NodeId::new(i as u64 + 1), vec);
             }
-            let code = index.code_length().expect("fitted");
+            let code = match quantization {
+                QuantizationType::Scalar => 0,
+                coded => coded.code_bytes(4),
+            };
             assert_eq!(index.memory_usage(), 40 * code, "{quantization:?}");
 
             let query = &vectors[10];
@@ -1658,7 +1689,7 @@ mod tests {
             .collect()
     }
 
-    /// An index of `quantization` fitted after 10 inserts, with 10 nodes in
+    /// An index of `quantization`, product fitted after 10 inserts, with 10 nodes in
     /// each of 4 row groups and an alias of node (1, 0) in group 3; its
     /// touched groups are taken.
     fn quantized_base(quantization: QuantizationType) -> (QuantizedHnswIndex, Store) {
@@ -1716,7 +1747,8 @@ mod tests {
         ] {
             for (name, write) in writes {
                 let (index, store) = quantized_base(quantization);
-                assert!(index.code_length().is_some(), "{quantization:?}: fitted");
+                let coded = quantization != QuantizationType::Scalar;
+                assert_eq!(index.code_length().is_some(), coded, "{quantization:?}");
                 let before = members(&index);
                 let saving = index.hnsw().begin_saving();
                 write(&index, &store);
@@ -1751,40 +1783,36 @@ mod tests {
     /// is never fitted shows which those are).
     #[test]
     fn a_fit_touches_every_member() {
-        for quantization in [
-            QuantizationType::Scalar,
-            QuantizationType::Product { num_subvectors: 2 },
-        ] {
-            let config = HnswConfig::new(4, DistanceMetric::Euclidean).with_m(2);
-            let fitted = QuantizedHnswIndex::with_seed(config.clone(), quantization, 5)
-                .with_training_threshold(12);
-            let twin = QuantizedHnswIndex::with_seed(config, quantization, 5)
-                .with_training_threshold(usize::MAX);
-            let (store, twin_store) = (Store::default(), Store::default());
-            for k in 0..11 {
-                store.insert(&fitted, node(k, k), &seeded(k));
-                twin_store.insert(&twin, node(k, k), &seeded(k));
-            }
-            assert!(
-                fitted.code_length().is_none(),
-                "{quantization:?}: not fitted yet"
-            );
-            let _ = (fitted.hnsw().take_touched(), twin.hnsw().take_touched());
-            store.insert(&fitted, node(11, 20), &seeded(20));
-            twin_store.insert(&twin, node(11, 20), &seeded(20));
-            assert!(fitted.code_length().is_some(), "{quantization:?}: fitted");
-            let by_insert = twin.hnsw().take_touched();
-            assert!(
-                by_insert.len() < 12,
-                "{quantization:?}: the insert alone touches {by_insert:?}"
-            );
-            let touched = fitted.hnsw().take_touched();
-            assert_eq!(
-                touched,
-                (0..12).collect::<FxHashSet<u64>>(),
-                "{quantization:?}"
-            );
+        let quantization = QuantizationType::Product { num_subvectors: 2 };
+        let config = HnswConfig::new(4, DistanceMetric::Euclidean).with_m(2);
+        let fitted = QuantizedHnswIndex::with_seed(config.clone(), quantization, 5)
+            .with_training_threshold(12);
+        let twin = QuantizedHnswIndex::with_seed(config, quantization, 5)
+            .with_training_threshold(usize::MAX);
+        let (store, twin_store) = (Store::default(), Store::default());
+        for k in 0..11 {
+            store.insert(&fitted, node(k, k), &seeded(k));
+            twin_store.insert(&twin, node(k, k), &seeded(k));
         }
+        assert!(
+            fitted.code_length().is_none(),
+            "{quantization:?}: not fitted yet"
+        );
+        let _ = (fitted.hnsw().take_touched(), twin.hnsw().take_touched());
+        store.insert(&fitted, node(11, 20), &seeded(20));
+        twin_store.insert(&twin, node(11, 20), &seeded(20));
+        assert!(fitted.code_length().is_some(), "{quantization:?}: fitted");
+        let by_insert = twin.hnsw().take_touched();
+        assert!(
+            by_insert.len() < 12,
+            "{quantization:?}: the insert alone touches {by_insert:?}"
+        );
+        let touched = fitted.hnsw().take_touched();
+        assert_eq!(
+            touched,
+            (0..12).collect::<FxHashSet<u64>>(),
+            "{quantization:?}"
+        );
     }
 
     /// No quantizer is fitted while the index is saved, since a fit
@@ -1792,8 +1820,8 @@ mod tests {
     #[test]
     fn no_quantizer_is_fitted_while_the_index_is_saved() {
         let config = HnswConfig::new(4, DistanceMetric::Euclidean);
-        let index = QuantizedHnswIndex::with_seed(config, QuantizationType::Scalar, 5)
-            .with_training_threshold(10);
+        let product = QuantizationType::Product { num_subvectors: 2 };
+        let index = QuantizedHnswIndex::with_seed(config, product, 5).with_training_threshold(10);
         let store = Store::default();
         for k in 0..9 {
             store.insert(&index, node(0, k), &seeded(k));
@@ -1820,7 +1848,8 @@ mod tests {
     #[test]
     fn an_emptied_index_keeps_its_settings_only() {
         let config = HnswConfig::new(4, DistanceMetric::Manhattan).with_m(5);
-        let index = QuantizedHnswIndex::with_seed(config, QuantizationType::Scalar, 5)
+        let product = QuantizationType::Product { num_subvectors: 2 };
+        let index = QuantizedHnswIndex::with_seed(config, product, 5)
             .with_training_threshold(10)
             .with_rescore_factor(4)
             .without_rescore();
@@ -1831,7 +1860,7 @@ mod tests {
         assert!(index.code_length().is_some(), "fitted");
         let empty = index.emptied();
         assert!(empty.is_empty() && empty.code_length().is_none());
-        assert_eq!(empty.quantization_type(), QuantizationType::Scalar);
+        assert_eq!(empty.quantization_type(), product);
         assert_eq!(empty.hnsw().seed(), 5);
         assert_eq!(empty.config().metric, DistanceMetric::Manhattan);
         assert_eq!(empty.config().m, 5);
@@ -1851,12 +1880,20 @@ mod tests {
     /// node's new lists and hash with its old code.
     #[test]
     fn a_member_is_read_with_the_code_its_write_left() {
-        let (index, store) = quantized_base(QuantizationType::Scalar);
-        let SavedQuantizer::Scalar(quantizer) = index.saved_quantizer() else {
-            panic!("a fitted scalar quantizer");
+        let (index, store) = quantized_base(QuantizationType::Product { num_subvectors: 2 });
+        let SavedQuantizer::Product(quantizer) = index.saved_quantizer() else {
+            panic!("a fitted product quantizer");
         };
         let id = node(2, 3);
-        let vectors = [seeded(9101), seeded(9102)];
+        // Beside two of the vectors it was fitted to, so each has a code of its own.
+        let vectors = [0, 5].map(|seed| -> Vec<f32> {
+            let near = seeded(seed).into_iter();
+            near.map(|value| value + 0.0001).collect()
+        });
+        assert_ne!(
+            quantizer.quantize(&vectors[0]),
+            quantizer.quantize(&vectors[1])
+        );
         let mut code_of_hash = HashMap::new();
         for vector in &vectors {
             store.insert(&index, id, vector);

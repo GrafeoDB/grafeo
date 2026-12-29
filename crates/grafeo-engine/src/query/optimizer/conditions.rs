@@ -70,7 +70,11 @@ pub(crate) fn holds_conditions(op: &LogicalOperator) -> bool {
 fn place(op: LogicalOperator, row: Row<'_>, waiting: &mut HashSet<String>) -> LogicalOperator {
     if let LogicalOperator::Apply(mut apply) = op {
         apply.input = Box::new(place(*apply.input, row, waiting));
-        let imported = if apply.shared_variables.iter().any(|name| name == "*") {
+        let imported = if apply
+            .shared_variables
+            .iter()
+            .any(|name| name == grafeo_common::types::STAR)
+        {
             apply.input.bound_variables(row.names)
         } else {
             Some(apply.shared_variables.iter().cloned().collect())

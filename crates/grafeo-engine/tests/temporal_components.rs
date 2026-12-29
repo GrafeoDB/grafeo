@@ -720,6 +720,208 @@ fn status(session: &Session, query: &str) -> String {
         .to_string()
 }
 
+/// A sum or a difference that its type does not hold fails the query: a datetime past the last one
+/// was another instant, a date stayed at its last day, and two datetimes more than 292 years apart
+/// had a duration below zero.
+#[test]
+fn a_temporal_sum_or_difference_out_of_range_fails() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    let (y2000, y2400) = ("2000-01-01T00:00", "2400-01-01T00:00");
+    for (expression, code) in [
+        (
+            "localdatetime('2024-01-01T00:00') + duration({days: 200000000})".to_string(),
+            "22008",
+        ),
+        (
+            "duration({years: 300000}) + localdatetime('2024-01-01T00:00')".to_string(),
+            "22008",
+        ),
+        (
+            "localdatetime('2024-01-01T00:00') - duration({years: 300000})".to_string(),
+            "22008",
+        ),
+        (
+            "datetime('2024-01-01T00:00Z') + duration({days: 200000000})".to_string(),
+            "22008",
+        ),
+        (
+            "datetime('2024-01-01T00:00+02:00') - duration({years: 300000})".to_string(),
+            "22008",
+        ),
+        (
+            "date('2024-01-01') + duration({years: 9000000})".to_string(),
+            "22008",
+        ),
+        (
+            "date('2024-01-01') - duration({days: 3000000000})".to_string(),
+            "22008",
+        ),
+        (
+            format!("localdatetime('{y2400}') - localdatetime('{y2000}')"),
+            "22003",
+        ),
+        (
+            format!("localdatetime('{y2000}') - localdatetime('{y2400}')"),
+            "22003",
+        ),
+        (
+            format!("datetime('{y2400}Z') - datetime('{y2000}+02:00')"),
+            "22003",
+        ),
+        (
+            "duration({hours: 2000000}) + duration({hours: 2000000})".to_string(),
+            "22003",
+        ),
+        (
+            "duration({hours: -2000000}) - duration({hours: 2000000})".to_string(),
+            "22003",
+        ),
+    ] {
+        let query = format!("RETURN {expression} AS v");
+        assert_eq!(status(&session, &query), code, "GQL: {query}");
+        let error = session
+            .execute_cypher(&query)
+            .map(|_| ())
+            .expect_err(&query);
+        let found = grafeo_common::utils::GqlStatus::from(&error);
+        assert_eq!(found.as_str(), code, "Cypher: {query}");
+    }
+    let literals = "RETURN DURATION 'PT2000000H' + DURATION 'PT2000000H' AS v";
+    assert_eq!(status(&session, literals), "22003");
+    // The least part of a duration has no negative. A date and a time ask only for the parts they read.
+    for least in ["P-9223372036854775808D", "P-9223372036854775808M"] {
+        let query = format!("RETURN date('2024-01-01') - duration('{least}') AS v");
+        assert_eq!(status(&session, &query), "22008", "{query}");
+    }
+    for least in ["PT-9223372036.854775808S", "P-9223372036854775808D"] {
+        for (expression, code) in [
+            ("-d", "22003"),
+            ("duration('PT0S') - d", "22003"),
+            ("localdatetime('2024-01-01T00:00') - d", "22008"),
+            ("datetime('2024-01-01T00:00+02:00') - d", "22008"),
+        ] {
+            let query = format!("LET d = DURATION '{least}' RETURN {expression} AS v");
+            assert_eq!(status(&session, &query), code, "GQL: {query}");
+            let query = format!("WITH duration('{least}') AS d RETURN {expression} AS v");
+            let error = session
+                .execute_cypher(&query)
+                .map(|_| ())
+                .expect_err(&query);
+            let found = grafeo_common::utils::GqlStatus::from(&error);
+            assert_eq!(found.as_str(), code, "Cypher: {query}");
+        }
+    }
+    // A time goes round the clock, however long the duration.
+    for (expression, right) in [
+        (
+            "localtime('23:59') + duration({hours: 2562047})",
+            "localtime('22:59')",
+        ),
+        (
+            "duration({hours: 2562047}) + localtime('23:59')",
+            "localtime('22:59')",
+        ),
+        (
+            "localtime('23:59') - duration({hours: -2562047})",
+            "localtime('22:59')",
+        ),
+        (
+            "localtime('00:01') - duration({hours: 2562047})",
+            "localtime('01:01')",
+        ),
+        (
+            "time('23:59+02:00') + duration({hours: 2562047})",
+            "time('22:59+02:00')",
+        ),
+        (
+            "localtime('00:01') - duration('PT-9223372036.854775808S')",
+            "localtime('23:48:16.854775808')",
+        ),
+        (
+            "localtime('12:00') - duration('P-9223372036854775808D')",
+            "localtime('12:00')",
+        ),
+        (
+            "localtime('12:00') - duration('P-9223372036854775808M')",
+            "localtime('12:00')",
+        ),
+        (
+            "date('2024-01-01') - duration('PT-9223372036.854775808S')",
+            "date('2024-01-01')",
+        ),
+    ] {
+        let query = format!("RETURN {expression} = {right} AS v");
+        let wanted = [vec![Value::Bool(true)]];
+        assert_eq!(
+            session.execute(&query).expect(&query).rows(),
+            wanted,
+            "GQL: {query}"
+        );
+        assert_eq!(cypher(&session, &query), wanted, "Cypher: {query}");
+    }
+    cypher(&session, "CREATE (:Shift {at: localtime('23:59')})");
+    let late =
+        "MATCH (s:Shift) WHERE s.at + duration({hours: 2562047}) > localtime('23:00') DELETE s";
+    session.execute(late).unwrap();
+    session.execute_cypher(late).unwrap();
+    assert_eq!(
+        cypher(&session, "MATCH (s:Shift) RETURN count(s)"),
+        [vec![int(1)]]
+    );
+    // A condition with one fails before anything is deleted.
+    cypher(
+        &session,
+        "CREATE (:Demo {at: localdatetime('2000-01-01T00:00')})",
+    );
+    let delete = "MATCH (d:Demo) WHERE localdatetime('2400-01-01T00:00') - d.at < duration({hours: 1}) DELETE d";
+    assert_eq!(status(&session, delete), "22003");
+    assert_eq!(
+        cypher(&session, "MATCH (d:Demo) RETURN count(d)"),
+        [vec![int(1)]]
+    );
+    // The nearest that fit, and the ways to a longer time.
+    for (expression, text) in [
+        (
+            "localdatetime('2200-01-01T00:00') - localdatetime('2000-01-01T00:00')",
+            "PT1753176H",
+        ),
+        (
+            "localdatetime('2292-01-01T00:00') - localdatetime('2000-01-01T00:00')",
+            "PT2559624H",
+        ),
+        (
+            "datetime('2000-01-01T00:00Z') - datetime('2292-01-01T00:00Z')",
+            "PT-2559624H",
+        ),
+        (
+            "duration({hours: 2000000}) + duration({hours: 562047})",
+            "PT2562047H",
+        ),
+        (
+            "duration({hours: -2000000}) - duration({hours: 562047})",
+            "PT-2562047H",
+        ),
+        ("date('2400-01-01') - date('2000-01-01')", "P146097D"),
+        (
+            "duration.between(localdatetime('2000-01-01T00:00'), localdatetime('2400-01-01T00:00'))",
+            "P400Y",
+        ),
+        ("date('2024-01-31') + duration({months: 1})", "2024-02-29"),
+        (
+            "localdatetime('2024-01-01T00:00') + duration({years: 290000})",
+            "292024-01-01T00:00",
+        ),
+    ] {
+        let query = format!("RETURN toString({expression}) AS v");
+        assert_eq!(
+            cypher(&session, &query),
+            [vec![Value::from(text)]],
+            "{query}"
+        );
+    }
+}
+
 /// CAST of text to each temporal type: a value, or 22007 for text that gives
 /// none (22G0H for a duration), a field out of range included, which SQL/PGQ
 /// tells apart (22008). Null stays null.
@@ -827,6 +1029,287 @@ fn a_cast_of_text_that_is_no_temporal_fails() {
             }
         }
     }
+}
+
+/// `CAST([item] AS LIST<type>)` gives the item `CAST(item AS type)` gives, or fails with its code:
+/// a text that is no number gave no list, and a float past the integers the last one.
+#[test]
+fn a_cast_to_a_typed_list_converts_each_item_as_a_cast_of_it() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    let outcome = |query: &str| match session.execute(query) {
+        Ok(result) => Ok(result.rows()[0][0].clone()),
+        Err(error) => Err(grafeo_common::utils::GqlStatus::from(&error)
+            .as_str()
+            .to_string()),
+    };
+    let scalars = [
+        "null",
+        "1",
+        "0",
+        "9223372036854775807",
+        "2.9e0",
+        "-2.9e0",
+        "1e300",
+        "-1e300",
+        "9.3e18",
+        "CAST('Infinity' AS FLOAT)",
+        "CAST('NaN' AS FLOAT)",
+        "CAST('2.5' AS DECIMAL)",
+        "CAST('99999999999999999999' AS DECIMAL)",
+        "true",
+        "false",
+    ];
+    let texts = [
+        "''",
+        "'Alix'",
+        "'42'",
+        "' 4.7 '",
+        "'1e300'",
+        "'99999999999999999999'",
+        "'true'",
+        "' TRUE '",
+        "'2024-03-15'",
+        "' 2024-03-15 '",
+        "'2024-13-01'",
+        "'12:34:56'",
+        "'12:34:56+01:00'",
+        "'25:00'",
+        "'2024-03-15T12:34:56'",
+        "'2024-03-15T12:34:56+01:00'",
+        "'P1Y2M'",
+    ];
+    let mut failed = 0;
+    for target in [
+        "INT",
+        "INTEGER",
+        "INT64",
+        "BIGINT",
+        "FLOAT",
+        "FLOAT64",
+        "DOUBLE",
+        "REAL",
+        "DECIMAL",
+        "DEC",
+        "BOOLEAN",
+        "BOOL",
+        "STRING",
+        "DATE",
+        "TIME",
+        "LOCALTIME",
+        "DATETIME",
+        "TIMESTAMP",
+        "LOCALDATETIME",
+        "DURATION",
+    ] {
+        for item in scalars.iter().chain(&texts) {
+            let one = outcome(&format!("RETURN CAST({item} AS {target}) AS v"));
+            failed += usize::from(one.is_err());
+            let list =
+                |items: &str| outcome(&format!("RETURN CAST([{items}] AS LIST<{target}>) AS v"));
+            // A null item is kept, and one with no such value gives no list.
+            let expected = one.map(|value| match value {
+                Value::Null if *item != "null" => Value::Null,
+                value => Value::List(vec![value].into()),
+            });
+            // By their text: NaN is not equal to itself.
+            assert_eq!(
+                format!("{:?}", list(item)),
+                format!("{expected:?}"),
+                "{item} AS {target}"
+            );
+            let beside_null = expected.map(|value| match value {
+                Value::List(items) => Value::List(vec![Value::Null, items[0].clone()].into()),
+                other => other,
+            });
+            assert_eq!(
+                format!("{:?}", list(&format!("null, {item}"))),
+                format!("{beside_null:?}"),
+                "null and {item} AS {target}"
+            );
+        }
+    }
+    assert!(failed > 100, "{failed} casts of one value fail");
+    // The codes themselves, and a type that takes every value as it is.
+    for (items, target, code) in [
+        ("1, 'Alix'", "INT64", "22018"),
+        ("1, 'Alix'", "FLOAT", "22018"),
+        ("1e300", "INT64", "22003"),
+        ("'2024-13-01'", "DATE", "22007"),
+        ("'1 day'", "DURATION", "22G0H"),
+    ] {
+        let query = format!("RETURN CAST([{items}] AS LIST<{target}>) AS v");
+        assert_eq!(status(&session, &query), code, "{query}");
+    }
+    assert_eq!(
+        gql(&session, "RETURN CAST([' a ', 1, null] AS LIST<ANY>) AS v"),
+        [vec![Value::List(
+            vec![Value::from(" a "), int(1), Value::Null].into()
+        )]]
+    );
+}
+
+/// A time zone that is no offset fails with 22009, a named zone by saying so: it gave null, and a
+/// `SET` with it removed the property. A null zone stays null.
+#[test]
+fn a_time_zone_that_cannot_be_read_fails() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    session.execute("INSERT (:Visit {at: 1})").unwrap();
+    let code = |error: &grafeo_common::utils::error::Error| {
+        grafeo_common::utils::GqlStatus::from(error)
+            .as_str()
+            .to_string()
+    };
+    for zone in [
+        "Europe/Amsterdam",
+        "GMT",
+        " UTC",
+        "",
+        "+19:00",
+        "+1",
+        "+02:60",
+        "Z ",
+    ] {
+        for call in [
+            format!("datetime({{year: 2024, month: 3, day: 15, timezone: '{zone}'}})"),
+            format!("time({{hour: 12, timezone: '{zone}'}})"),
+            format!("datetime({{epochMillis: 0, timezone: '{zone}'}})"),
+        ] {
+            let query = format!("RETURN {call} AS v");
+            let error = session.execute(&query).expect_err(&query);
+            assert_eq!(code(&error), "22009", "{query}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("a named time zone is not supported yet"),
+                "{error}"
+            );
+            let error = session.execute_cypher(&query).expect_err(&query);
+            assert_eq!(code(&error), "22009", "Cypher: {query}");
+        }
+        for call in [
+            format!("datetime.truncate('day', date('2024-03-15'), {{timezone: '{zone}'}})"),
+            format!("datetime.statement('{zone}')"),
+            format!("date.transaction('{zone}')"),
+        ] {
+            let query = format!("RETURN {call} AS v");
+            let error = session.execute_cypher(&query).expect_err(&query);
+            assert_eq!(code(&error), "22009", "{query}");
+        }
+    }
+    // Every constructor of a zoned type, in a write: the property keeps its value
+    let day = "year: 2024, month: 3, day: 15, hour: 12, timezone: 'GMT'";
+    let hour = "hour: 12, timezone: 'nonsense'";
+    for (cypher, call) in [
+        (false, format!("datetime({{{day}}})")),
+        (false, format!("zoned_datetime({{{day}}})")),
+        (false, format!("time({{{hour}}})")),
+        (false, format!("zoned_time({{{hour}}})")),
+        (true, format!("datetime({{{day}}})")),
+        (true, format!("time({{{hour}}})")),
+    ] {
+        let set = format!("MATCH (v:Visit) SET v.at = {call}");
+        let result = if cypher {
+            session.execute_cypher(&set)
+        } else {
+            session.execute(&set)
+        };
+        assert_eq!(code(&result.expect_err(&set)), "22009", "{set}");
+        assert_eq!(
+            gql(&session, "MATCH (v:Visit) RETURN v.at"),
+            [vec![int(1)]],
+            "{set}"
+        );
+    }
+    // A local type has no zone and does not read the key
+    let local = |text: &str| [vec![Value::from(text)]];
+    let read = |name: &str| format!("RETURN toString({name}({{{day}}})) AS v");
+    assert_eq!(
+        gql(&session, &read("local_datetime")),
+        local("2024-03-15T12:00:00")
+    );
+    assert_eq!(
+        cypher(&session, &read("localdatetime")),
+        local("2024-03-15T12:00")
+    );
+    for call in [
+        "datetime({year: 2024, timezone: null})",
+        "datetime.truncate('day', date('2024-03-15'), {timezone: null})",
+        "datetime.statement(null)",
+        "time('12:00+19:00')",
+    ] {
+        let query = format!("RETURN {call} AS v");
+        assert_eq!(cypher(&session, &query), [vec![Value::Null]], "{query}");
+    }
+}
+
+/// `UTC` is an offset of zero in a map, a truncation and a clock, as in `SESSION SET TIME ZONE`.
+#[test]
+fn utc_is_a_time_zone_in_any_case() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    session.execute("INSERT (:Visit {at: 1})").unwrap();
+    let day = "year: 2024, month: 3, day: 15, hour: 12, timezone: 'ZONE'";
+    for run in [gql, cypher] {
+        for zone in ["UTC", "utc"] {
+            for call in [
+                format!("datetime({{{day}}})"),
+                "time({hour: 12, timezone: 'ZONE'})".to_string(),
+                "datetime({epochMillis: 0, timezone: 'ZONE'})".to_string(),
+            ] {
+                let set = format!("MATCH (v:Visit) SET v.at = {call}");
+                run(&session, &set.replace("ZONE", zone));
+                let stored = run(&session, "MATCH (v:Visit) RETURN v.at");
+                let expected = run(&session, &format!("RETURN {call}").replace("ZONE", "Z"));
+                assert_ne!(expected, [vec![Value::Null]], "{call}");
+                assert_eq!(stored, expected, "{call} in {zone}");
+            }
+        }
+    }
+    let read = |name: &str| format!("RETURN toString({name}({{{day}}}))").replace("ZONE", "UTC");
+    for (rows, expected) in [
+        (gql(&session, &read("datetime")), "2024-03-15T12:00:00"),
+        (
+            gql(&session, &read("zoned_datetime")),
+            "2024-03-15T12:00:00Z",
+        ),
+        (cypher(&session, &read("datetime")), "2024-03-15T12:00Z"),
+        (
+            cypher(
+                &session,
+                "RETURN toString(datetime.truncate('day', date('2024-03-15'), {timezone: 'UTC'}))",
+            ),
+            "2024-03-15T00:00Z",
+        ),
+    ] {
+        assert_eq!(rows, [vec![Value::from(expected)]]);
+    }
+    assert_eq!(
+        cypher(
+            &session,
+            "RETURN datetime.statement('utc') = datetime.statement('Z')"
+        ),
+        [vec![Value::Bool(true)]]
+    );
+}
+
+/// A part of a duration that is no finite number does not fit, as one too large does not (22003):
+/// it gave null.
+#[test]
+fn a_duration_of_an_infinite_part_fails() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    for number in ["Infinity", "-Infinity", "NaN", "1e300"] {
+        for part in ["days", "months", "nanoseconds"] {
+            let query = format!("RETURN duration({{{part}: CAST('{number}' AS FLOAT)}}) AS v");
+            assert_eq!(status(&session, &query), "22003", "{query}");
+        }
+    }
+    assert_eq!(
+        gql(&session, "RETURN duration({days: null}) IS NULL AS v"),
+        [vec![Value::Bool(true)]]
+    );
 }
 
 /// openCypher has seconds in an offset and GQL has not: GQL writes such a

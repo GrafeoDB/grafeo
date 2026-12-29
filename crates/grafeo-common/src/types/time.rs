@@ -230,10 +230,9 @@ impl Time {
     pub fn add_duration(self, dur: &super::Duration) -> Self {
         // reason: nanos < NANOS_PER_DAY (86.4e12), well within i64 range
         #[allow(clippy::cast_possible_wrap)]
-        let total = self.nanos as i64 + dur.nanos();
-        // reason: NANOS_PER_DAY (86.4e12) is well within i64::MAX
-        #[allow(clippy::cast_possible_wrap)]
-        let wrapped = total.rem_euclid(NANOS_PER_DAY as i64) as u64;
+        let (nanos, day) = (self.nanos as i64, NANOS_PER_DAY as i64);
+        // The whole days go first: with them the sum may not fit
+        let wrapped = (nanos + dur.nanos() % day).rem_euclid(day) as u64;
         Self {
             nanos: wrapped,
             offset: self.offset,
@@ -775,6 +774,22 @@ mod tests {
         let result = t.add_duration(&dur);
         assert_eq!(result.hour(), 1);
         assert_eq!(result.minute(), 0);
+    }
+
+    #[test]
+    fn a_time_goes_round_the_clock_by_any_duration() {
+        use crate::types::Duration;
+        for (minute, nanos, wanted) in [
+            (1439, i64::MAX, (23, 46, 16, 854_775_807)),
+            (1, i64::MIN, (0, 13, 43, 145_224_192)),
+        ] {
+            let time = Time::from_nanos(minute * NANOS_PER_MINUTE).unwrap();
+            let (hour, minute, second, nano) = wanted;
+            assert_eq!(
+                Some(time.add_duration(&Duration::from_nanos(nanos))),
+                Time::from_hms_nano(hour, minute, second, nano)
+            );
+        }
     }
 
     #[test]

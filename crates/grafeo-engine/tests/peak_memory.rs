@@ -557,6 +557,44 @@ fn checkpoint_and_open_memory_does_not_grow_with_the_lpg_store() {
     );
 }
 
+/// A full backup gathers a row group a batch of rows at a time: of four times
+/// the people, all in one row group at the default caps, it holds less than half
+/// of the biographies that come with them. What grows is the ids, the adjacency
+/// and the open chunk of the edges, whose values are small. It held the values
+/// of the whole row group.
+#[test]
+fn a_full_backup_holds_a_batch_of_a_row_group() {
+    let _turn = measuring();
+    let held = |people: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peak.grafeo");
+        let config = || Config::persistent(&path).with_wal_durability(DurabilityMode::NoSync);
+        let db = GrafeoDB::with_config(config()).unwrap();
+        add_people(&db, people, 1_024);
+        db.close().unwrap();
+        drop(db);
+        let db = GrafeoDB::with_config(config()).unwrap();
+        // The first one reads the database from its file.
+        db.backup_full(&dir.path().join("first")).unwrap();
+        let (backup, held) = measure(|| db.backup_full(&dir.path().join("second")));
+        backup.unwrap();
+        db.close().unwrap();
+        held.above_before()
+    };
+    let (small, large) = (held(10_000), held(40_000));
+    eprintln!(
+        "a full backup of 10,000 people held {}, of 40,000 {}",
+        mib(small),
+        mib(large)
+    );
+    assert!(
+        large.saturating_sub(small) < 30_000 * 1_024 / 2,
+        "a full backup of 40,000 people held {}, of 10,000 {}",
+        mib(large),
+        mib(small)
+    );
+}
+
 /// The same with the default chunk caps: 131,072 people against 1,310,720,
 /// with biographies of 200 bytes (a row group of 65,536 people is then about
 /// 13 MiB of biographies, 13 chunks of the byte cap). The larger database

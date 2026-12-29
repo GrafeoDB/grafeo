@@ -28,6 +28,29 @@ tests:
       rows:
         - [1, 1, 1]
 
+  - name: a_value_reads_a_node_the_merge_makes_before_it
+    # The value was null, so the second MERGE made another path.
+    setup:
+      - "MERGE (a:Person {name: 'Alix'})-[:LIVES_IN]->(c:City {name: 'Paris', mayor: a.name})"
+      - "MERGE (a:Person {name: 'Alix'})-[:LIVES_IN]->(c:City {name: 'Paris', mayor: a.name})"
+    variants:
+      gql: "MATCH (a:Person)-[:LIVES_IN]->(c:City) RETURN a.name AS person, c.mayor AS mayor"
+      cypher: "MATCH (a:Person)-[:LIVES_IN]->(c:City) RETURN a.name AS person, c.mayor AS mayor"
+    expect:
+      rows:
+        - [Alix, Alix]
+
+  - name: a_value_reads_a_node_the_merge_makes_before_it_in_one_statement
+    # The same with the MERGE under test in the statement itself.
+    setup:
+      - "MERGE (a:Person {name: 'Alix'})-[:LIVES_IN]->(c:City {name: 'Paris', mayor: a.name})"
+    variants:
+      gql: "MERGE (a:Person {name: 'Alix'})-[:LIVES_IN]->(c:City {name: 'Paris', mayor: a.name}) WITH 1 AS one MATCH (a:Person)-[:LIVES_IN]->(c:City) RETURN a.name AS person, c.mayor AS mayor"
+      cypher: "MERGE (a:Person {name: 'Alix'})-[:LIVES_IN]->(c:City {name: 'Paris', mayor: a.name}) WITH 1 AS one MATCH (a:Person)-[:LIVES_IN]->(c:City) RETURN a.name AS person, c.mayor AS mayor"
+    expect:
+      rows:
+        - [Alix, Alix]
+
   - name: a_part_that_exists_alone_is_created_again_with_the_rest
     # Alix KNOWS Gus exists, but Gus LIVES_IN Paris does not: the whole
     # pattern does not match, so all of it is created, a second KNOWS too.

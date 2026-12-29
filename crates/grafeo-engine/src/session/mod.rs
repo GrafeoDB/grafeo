@@ -1207,6 +1207,205 @@ impl SessionInner {
         }
     }
 
+    /// Adds to `change` the element types that `inline_types`, the body of the graph type
+    /// `graph_type`, declare, and gives the names of the node types and of the edge types in it.
+    /// One that `replaced`, the graph type before, alone lists may change.
+    ///
+    /// # Errors
+    ///
+    /// Types that contradict each other or one that exists, a reference to none, or a property
+    /// type the catalog refuses.
+    #[cfg(feature = "gql")]
+    fn declare_inline_types(
+        &self,
+        inline_types: &[grafeo_adapters::query::gql::ast::InlineElementType],
+        graph_type: &str,
+        replaced: Option<&crate::catalog::GraphTypeDefinition>,
+        change: &mut crate::transaction::StandaloneChange,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        use crate::catalog::{EdgeTypeDefinition, NodeTypeDefinition};
+        use crate::database::catalog_records::{edge_type_record, node_type_record};
+        use grafeo_adapters::query::gql::ast::InlineElementType;
+        use grafeo_common::change::StandaloneOp;
+        use grafeo_common::storage::catalog_record::CatalogRecord;
+        use grafeo_common::utils::error::{Error, QueryError};
+
+        let (mut node_types, mut edge_types) = (Vec::new(), Vec::new());
+        // The properties of every inline element type, with their
+        // default values, first, so a property type the catalog
+        // refuses declares none of them.
+        let mut inline_properties = inline_types
+            .iter()
+            .map(|inline| {
+                let (InlineElementType::Node { properties, .. }
+                | InlineElementType::Edge { properties, .. }) = inline;
+                typed_properties(properties).map(Some)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // A node type declared more than once (`(:City)-[:R]->(:City
+        // {name STRING})`) is one type with the properties and key
+        // labels of every occurrence, put at its first one. So is an
+        // edge type, whose patterns must agree on its properties and
+        // whose endpoints are those of every pattern.
+        let mut key_labels: Vec<Vec<String>> = Vec::new();
+        let mut first_occurrence: grafeo_common::utils::hash::FxHashMap<String, usize> =
+            grafeo_common::utils::hash::FxHashMap::default();
+        let mut edge_occurrences: grafeo_common::utils::hash::FxHashMap<
+            String,
+            (usize, Vec<String>, Vec<String>),
+        > = grafeo_common::utils::hash::FxHashMap::default();
+        for (index, inline) in inline_types.iter().enumerate() {
+            let labels = match inline {
+                InlineElementType::Node {
+                    name,
+                    key_labels: labels,
+                    is_reference: false,
+                    ..
+                } => {
+                    let name = self.effective_type_key(name);
+                    if let Some(&first) = first_occurrence.get(&name) {
+                        let more = inline_properties[index].take().unwrap_or_default();
+                        let into = inline_properties[first].get_or_insert_default();
+                        merge_occurrence(into, more, &name)?;
+                        for label in labels {
+                            if !key_labels[first].contains(label) {
+                                key_labels[first].push(label.clone());
+                            }
+                        }
+                    } else {
+                        first_occurrence.insert(name, index);
+                    }
+                    labels.clone()
+                }
+                InlineElementType::Edge {
+                    name,
+                    key_labels: labels,
+                    source_node_types,
+                    target_node_types,
+                    is_reference: false,
+                    ..
+                } => {
+                    let name = self.effective_type_key(name);
+                    if let Some((first, sources, targets)) = edge_occurrences.get_mut(&name) {
+                        let more = inline_properties[index].take().unwrap_or_default();
+                        let known = inline_properties[*first].as_deref().unwrap_or(&[]);
+                        if declared_properties(known) != declared_properties(&more)
+                            || !same_names(&key_labels[*first], labels)
+                        {
+                            return Err(unsupported_edge_patterns(&name, "different properties"));
+                        }
+                        merge_endpoints(
+                            &name,
+                            sources,
+                            targets,
+                            source_node_types,
+                            target_node_types,
+                        )?;
+                    } else {
+                        edge_occurrences.insert(
+                            name,
+                            (index, source_node_types.clone(), target_node_types.clone()),
+                        );
+                    }
+                    labels.clone()
+                }
+                InlineElementType::Node { key_labels, .. }
+                | InlineElementType::Edge { key_labels, .. } => key_labels.clone(),
+            };
+            key_labels.push(labels);
+        }
+
+        // GG03: Process inline element type entries. Per ISO/IEC 39075,
+        // a bare `NODE TYPE Name` or `EDGE TYPE Name` inside a graph
+        // type body is a reference; anything with a property block or
+        // a KEY clause is an inline declaration, which registers or
+        // replaces the type. See issue #316.
+        for ((inline, typed_properties), key_labels) in
+            inline_types.iter().zip(inline_properties).zip(&key_labels)
+        {
+            match inline {
+                InlineElementType::Node {
+                    name, is_reference, ..
+                } => {
+                    let inline_effective = self.effective_type_key(name);
+                    if *is_reference {
+                        // Reference: validate existence; declare nothing.
+                        if self
+                            .effective_catalog()
+                            .get_node_type(&inline_effective)
+                            .is_none()
+                        {
+                            return Err(Error::from(QueryError::invalid_reference(format!(
+                                "Referenced node type '{inline_effective}' does not exist"
+                            ))));
+                        }
+                    } else if let Some(typed_properties) = typed_properties {
+                        // The key labels are also the type's parent
+                        // types, as before they were stored.
+                        let def = NodeTypeDefinition {
+                            name: inline_effective.clone(),
+                            properties: typed_properties,
+                            constraints: self.effective_catalog().rules_on(&inline_effective),
+                            parent_types: key_labels.clone(),
+                            key_labels: key_labels.clone(),
+                            standalone: self.stands_alone(&inline_effective, false),
+                        };
+                        let own = replaced
+                            .is_some_and(|old| old.allowed_node_types.contains(&inline_effective));
+                        if self.declares_node_type(&def, graph_type, own)? {
+                            change.push(StandaloneOp::PutCatalog(CatalogRecord::NodeType(
+                                node_type_record(&def),
+                            )));
+                        }
+                    }
+                    if !node_types.contains(&inline_effective) {
+                        node_types.push(inline_effective);
+                    }
+                }
+                InlineElementType::Edge {
+                    name, is_reference, ..
+                } => {
+                    let inline_effective = self.effective_type_key(name);
+                    if *is_reference {
+                        if self
+                            .effective_catalog()
+                            .get_edge_type_def(&inline_effective)
+                            .is_none()
+                        {
+                            return Err(Error::from(QueryError::invalid_reference(format!(
+                                "Referenced edge type '{inline_effective}' does not exist"
+                            ))));
+                        }
+                    } else if let Some(typed_properties) = typed_properties {
+                        let (_, source_node_types, target_node_types) = edge_occurrences
+                            .remove(&inline_effective)
+                            .unwrap_or_default();
+                        let def = EdgeTypeDefinition {
+                            name: inline_effective.clone(),
+                            properties: typed_properties,
+                            constraints: Vec::new(),
+                            source_node_types,
+                            target_node_types,
+                            key_labels: key_labels.clone(),
+                            standalone: self.stands_alone(&inline_effective, true),
+                        };
+                        let own = replaced
+                            .is_some_and(|old| old.allowed_edge_types.contains(&inline_effective));
+                        if let Some(def) = self.declares_edge_type(def, graph_type, own)? {
+                            change.push(StandaloneOp::PutCatalog(CatalogRecord::EdgeType(
+                                edge_type_record(&def)?,
+                            )));
+                        }
+                    }
+                    if !edge_types.contains(&inline_effective) {
+                        edge_types.push(inline_effective);
+                    }
+                }
+            }
+        }
+        Ok((node_types, edge_types))
+    }
+
     /// Adds to `change` the mark of each of `nodes` and `edges`, the types a graph type is about
     /// to list, that stands on its own unmarked (see [`stands_alone`](Self::stands_alone)) and
     /// that `change` does not put already: marked, it keeps applying by its label (#764).
@@ -2221,14 +2420,14 @@ impl SessionInner {
                 .filter(|column| column.primary_key)
                 .map(|column| column.name.clone())
                 .collect();
+            let mut constraints = self.effective_catalog().rules_on(&key);
+            if !primary_key.is_empty() {
+                constraints.push(TypeConstraint::PrimaryKey(primary_key));
+            }
             let def = NodeTypeDefinition {
                 name: key.clone(),
                 properties: properties(&table.columns)?,
-                constraints: if primary_key.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![TypeConstraint::PrimaryKey(primary_key)]
-                },
+                constraints,
                 parent_types: Vec::new(),
                 key_labels: Vec::new(),
                 standalone: false,
@@ -2506,7 +2705,7 @@ impl SessionInner {
     /// type already and it states nothing of its own, as `(:City)` in a pattern over a
     /// declared `City` only names it. A name is one type until each graph type has its own
     /// (0.7.0, #676), so a different declaration fails; an identical one stays that one
-    /// type, and a replace may change one that only it lists (`own`).
+    /// type as it is, and a replace may change one that only it lists (`own`).
     ///
     /// # Errors
     ///
@@ -2522,18 +2721,18 @@ impl SessionInner {
         let Some(existing) = catalog.get_node_type(&def.name) else {
             return Ok(true);
         };
-        if def.properties.is_empty() && def.key_labels.is_empty() {
+        if (def.properties.is_empty() && def.key_labels.is_empty())
+            || (declared_properties(&existing.properties) == declared_properties(&def.properties)
+                && same_names(&existing.parent_types, &def.parent_types)
+                && same_names(&existing.key_labels, &def.key_labels))
+        {
             return Ok(false);
         }
         let listed_elsewhere = catalog
             .all_graph_type_defs()
             .iter()
             .any(|other| other.name != graph_type && other.allowed_node_types.contains(&def.name));
-        if (own && !listed_elsewhere && !existing.standalone)
-            || (declared_properties(&existing.properties) == declared_properties(&def.properties)
-                && same_names(&existing.parent_types, &def.parent_types)
-                && same_names(&existing.key_labels, &def.key_labels))
-        {
+        if own && !listed_elsewhere && !existing.standalone {
             return Ok(true);
         }
         Err(other_declaration("node type", &def.name))
@@ -2794,7 +2993,7 @@ impl SessionInner {
                 let def = NodeTypeDefinition {
                     name: effective_name.clone(),
                     properties: typed_properties(&stmt.properties)?,
-                    constraints: Vec::new(),
+                    constraints: self.effective_catalog().rules_on(&effective_name),
                     parent_types: stmt.parent_types.clone(),
                     key_labels: Vec::new(),
                     standalone: self
@@ -3159,7 +3358,6 @@ impl SessionInner {
             }
             SchemaStatement::CreateGraphType(stmt) => {
                 use crate::catalog::GraphTypeDefinition;
-                use grafeo_adapters::query::gql::ast::InlineElementType;
 
                 let effective_name = self.effective_type_key(&stmt.name);
                 let exists = self
@@ -3235,187 +3433,16 @@ impl SessionInner {
                         (nt, et, stmt.open)
                     };
 
-                // The properties of every inline element type, with their
-                // default values, first, so a property type the catalog
-                // refuses declares none of them.
-                let mut inline_properties = stmt
-                    .inline_types
-                    .iter()
-                    .map(|inline| {
-                        let (InlineElementType::Node { properties, .. }
-                        | InlineElementType::Edge { properties, .. }) = inline;
-                        typed_properties(properties).map(Some)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                // A node type declared more than once (`(:City)-[:R]->(:City
-                // {name STRING})`) is one type with the properties and key
-                // labels of every occurrence, put at its first one. So is an
-                // edge type, whose patterns must agree on its properties and
-                // whose endpoints are those of every pattern.
-                let mut key_labels: Vec<Vec<String>> = Vec::new();
-                let mut first_occurrence: grafeo_common::utils::hash::FxHashMap<String, usize> =
-                    grafeo_common::utils::hash::FxHashMap::default();
-                let mut edge_occurrences: grafeo_common::utils::hash::FxHashMap<
-                    String,
-                    (usize, Vec<String>, Vec<String>),
-                > = grafeo_common::utils::hash::FxHashMap::default();
-                for (index, inline) in stmt.inline_types.iter().enumerate() {
-                    let labels = match inline {
-                        InlineElementType::Node {
-                            name,
-                            key_labels: labels,
-                            is_reference: false,
-                            ..
-                        } => {
-                            let name = self.effective_type_key(name);
-                            if let Some(&first) = first_occurrence.get(&name) {
-                                let more = inline_properties[index].take().unwrap_or_default();
-                                let into = inline_properties[first].get_or_insert_default();
-                                merge_occurrence(into, more, &name)?;
-                                for label in labels {
-                                    if !key_labels[first].contains(label) {
-                                        key_labels[first].push(label.clone());
-                                    }
-                                }
-                            } else {
-                                first_occurrence.insert(name, index);
-                            }
-                            labels.clone()
-                        }
-                        InlineElementType::Edge {
-                            name,
-                            key_labels: labels,
-                            source_node_types,
-                            target_node_types,
-                            is_reference: false,
-                            ..
-                        } => {
-                            let name = self.effective_type_key(name);
-                            if let Some((first, sources, targets)) = edge_occurrences.get_mut(&name)
-                            {
-                                let more = inline_properties[index].take().unwrap_or_default();
-                                let known = inline_properties[*first].as_deref().unwrap_or(&[]);
-                                if declared_properties(known) != declared_properties(&more)
-                                    || !same_names(&key_labels[*first], labels)
-                                {
-                                    return Err(unsupported_edge_patterns(
-                                        &name,
-                                        "different properties",
-                                    ));
-                                }
-                                merge_endpoints(
-                                    &name,
-                                    sources,
-                                    targets,
-                                    source_node_types,
-                                    target_node_types,
-                                )?;
-                            } else {
-                                edge_occurrences.insert(
-                                    name,
-                                    (index, source_node_types.clone(), target_node_types.clone()),
-                                );
-                            }
-                            labels.clone()
-                        }
-                        InlineElementType::Node { key_labels, .. }
-                        | InlineElementType::Edge { key_labels, .. } => key_labels.clone(),
-                    };
-                    key_labels.push(labels);
-                }
-
-                // GG03: Process inline element type entries. Per ISO/IEC 39075,
-                // a bare `NODE TYPE Name` or `EDGE TYPE Name` inside a graph
-                // type body is a reference; anything with a property block or
-                // a KEY clause is an inline declaration, which registers or
-                // replaces the type. See issue #316.
-                for ((inline, typed_properties), key_labels) in stmt
-                    .inline_types
-                    .iter()
-                    .zip(inline_properties)
-                    .zip(&key_labels)
-                {
-                    match inline {
-                        InlineElementType::Node {
-                            name, is_reference, ..
-                        } => {
-                            let inline_effective = self.effective_type_key(name);
-                            if *is_reference {
-                                // Reference: validate existence; declare nothing.
-                                if self
-                                    .effective_catalog()
-                                    .get_node_type(&inline_effective)
-                                    .is_none()
-                                {
-                                    return Err(invalid_reference(format!(
-                                        "Referenced node type '{inline_effective}' does not exist"
-                                    )));
-                                }
-                            } else if let Some(typed_properties) = typed_properties {
-                                // The key labels are also the type's parent
-                                // types, as before they were stored.
-                                let def = NodeTypeDefinition {
-                                    name: inline_effective.clone(),
-                                    properties: typed_properties,
-                                    constraints: Vec::new(),
-                                    parent_types: key_labels.clone(),
-                                    key_labels: key_labels.clone(),
-                                    standalone: self.stands_alone(&inline_effective, false),
-                                };
-                                let own = replaced.as_ref().is_some_and(|old| {
-                                    old.allowed_node_types.contains(&inline_effective)
-                                });
-                                if self.declares_node_type(&def, &effective_name, own)? {
-                                    change.push(StandaloneOp::PutCatalog(CatalogRecord::NodeType(
-                                        node_type_record(&def),
-                                    )));
-                                }
-                            }
-                            if !node_types.contains(&inline_effective) {
-                                node_types.push(inline_effective);
-                            }
-                        }
-                        InlineElementType::Edge {
-                            name, is_reference, ..
-                        } => {
-                            let inline_effective = self.effective_type_key(name);
-                            if *is_reference {
-                                if self
-                                    .effective_catalog()
-                                    .get_edge_type_def(&inline_effective)
-                                    .is_none()
-                                {
-                                    return Err(invalid_reference(format!(
-                                        "Referenced edge type '{inline_effective}' does not exist"
-                                    )));
-                                }
-                            } else if let Some(typed_properties) = typed_properties {
-                                let (_, source_node_types, target_node_types) = edge_occurrences
-                                    .remove(&inline_effective)
-                                    .unwrap_or_default();
-                                let def = EdgeTypeDefinition {
-                                    name: inline_effective.clone(),
-                                    properties: typed_properties,
-                                    constraints: Vec::new(),
-                                    source_node_types,
-                                    target_node_types,
-                                    key_labels: key_labels.clone(),
-                                    standalone: self.stands_alone(&inline_effective, true),
-                                };
-                                let own = replaced.as_ref().is_some_and(|old| {
-                                    old.allowed_edge_types.contains(&inline_effective)
-                                });
-                                if let Some(def) =
-                                    self.declares_edge_type(def, &effective_name, own)?
-                                {
-                                    change.push(StandaloneOp::PutCatalog(CatalogRecord::EdgeType(
-                                        edge_type_record(&def)?,
-                                    )));
-                                }
-                            }
-                            if !edge_types.contains(&inline_effective) {
-                                edge_types.push(inline_effective);
-                            }
+                let (nodes, edges) = self.declare_inline_types(
+                    &stmt.inline_types,
+                    &effective_name,
+                    replaced.as_ref(),
+                    change,
+                )?;
+                for (names, declared) in [(&mut node_types, nodes), (&mut edge_types, edges)] {
+                    for name in declared {
+                        if !names.contains(&name) {
+                            names.push(name);
                         }
                     }
                 }
@@ -3673,6 +3700,8 @@ impl SessionInner {
                     def.allowed_node_types.clone(),
                     def.allowed_edge_types.clone(),
                 );
+                // Adding replaces nothing: another declaration of a type that exists fails.
+                self.declare_inline_types(&stmt.inline_types, &effective_name, None, change)?;
                 // A type is named as the graph type lists it: by its key in the current
                 // schema, as CREATE GRAPH TYPE lists its types.
                 for alt in &stmt.alterations {

@@ -634,8 +634,8 @@
     },
     "loaded hop_var_sql": {
       "adjacency_reads": 2001,
-      "allocated_bytes": 4557409,
-      "allocations": 9914,
+      "allocated_bytes": 4558679,
+      "allocations": 9940,
       "budget_checks": 8,
       "chunks_built": 1,
       "column_reads": 4001,

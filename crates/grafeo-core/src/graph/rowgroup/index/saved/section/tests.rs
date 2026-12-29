@@ -5,6 +5,7 @@
 //! checkpoints and a definition made again. Each image reads back.
 
 use crate::graph::rowgroup::checkpoint::tests::published;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arcstr::ArcStr;
@@ -148,14 +149,25 @@ fn image_id(iteration: u64) -> ImageId {
 #[derive(Debug, Clone, Copy)]
 enum Build {
     Plain,
-    /// Scalar quantization, fitted at the `threshold`th vector.
+    /// Scalar quantization, which fits nothing.
     Scalar {
+        threshold: usize,
+    },
+    /// Product quantization, fitted at the `threshold`th vector.
+    Product {
         threshold: usize,
     },
 }
 
-/// Every form the reuse tests cover: plain, and scalar fitted.
-const BUILDS: [Build; 2] = [Build::Plain, Build::Scalar { threshold: 10 }];
+/// Every form the reuse tests cover: plain, scalar, and product fitted.
+const BUILDS: [Build; 3] = [
+    Build::Plain,
+    Build::Scalar { threshold: 10 },
+    Build::Product { threshold: 10 },
+];
+
+/// The quantization of [`Build::Product`].
+const PRODUCT: QuantizationType = QuantizationType::Product { num_subvectors: 2 };
 
 /// An empty index of `build`, with `m` links.
 fn empty(build: Build, m: usize) -> VectorIndexKind {
@@ -165,6 +177,9 @@ fn empty(build: Build, m: usize) -> VectorIndexKind {
         Build::Scalar { threshold } => VectorIndexKind::Quantized(
             QuantizedHnswIndex::new(config, QuantizationType::Scalar)
                 .with_training_threshold(threshold),
+        ),
+        Build::Product { threshold } => VectorIndexKind::Quantized(
+            QuantizedHnswIndex::new(config, PRODUCT).with_training_threshold(threshold),
         ),
     }
 }
@@ -182,6 +197,7 @@ fn record() -> VectorIndexRecord {
             ef_construction: u32::try_from(config.ef_construction).expect("a small list"),
             quantization: match index.quantization_type() {
                 Some(QuantizationType::Scalar) => QuantizationRecord::Scalar,
+                Some(PRODUCT) => QuantizationRecord::Product { num_subvectors: 2 },
                 _ => QuantizationRecord::None,
             },
         })
@@ -241,6 +257,13 @@ fn set(store: &RowGroupStore, id: u64, seed: u64) {
             value: vector(seed),
         },
     );
+}
+
+/// How many streams `chunks` are of: a stream longer than a chunk has several.
+fn streams(chunks: &[ChunkMeta]) -> usize {
+    let streams = chunks.iter().filter(|meta| meta.kind == ChunkKind::Stream);
+    let columns: BTreeSet<_> = streams.map(|meta| meta.column_id).collect();
+    columns.len()
 }
 
 /// The first doc of row group 1.
@@ -337,7 +360,7 @@ fn a_checkpoint_saves_every_vector_index_and_it_reads_back() {
 }
 
 /// A checkpoint after which nothing indexed changed reuses every piece and,
-/// for a fitted quantizer, its stream: it writes the list stream and the
+/// for a quantized index, its quantizer stream: it writes the list stream and the
 /// metadata alone.
 #[test]
 fn an_unchanged_index_reuses_every_piece_and_its_quantizer() {
@@ -353,24 +376,19 @@ fn an_unchanged_index_reuses_every_piece_and_its_quantizer() {
             Vec::<ChunkMeta>::new(),
             "{build:?}"
         );
-        let streams = second
-            .written
-            .iter()
-            .filter(|meta| meta.kind == ChunkKind::Stream)
-            .count();
-        assert_eq!(streams, 1, "{build:?}: the list stream alone is written");
-        let reused_streams = second
-            .reused
-            .iter()
-            .filter(|meta| meta.kind == ChunkKind::Stream)
-            .count();
         assert_eq!(
-            reused_streams,
-            usize::from(matches!(build, Build::Scalar { .. })),
-            "{build:?}: the quantizer stream is reused"
+            streams(&second.written),
+            1,
+            "{build:?}: the list stream alone is written"
         );
         assert_eq!(
-            second.reused.len() - reused_streams,
+            streams(&second.reused),
+            usize::from(!matches!(build, Build::Plain)),
+            "{build:?}: the quantizer stream is reused"
+        );
+        let pieces = second.reused.iter();
+        assert_eq!(
+            pieces.filter(|meta| meta.kind == ChunkKind::Column).count(),
             stored(&first.image, ChunkKind::Column),
             "{build:?}: every piece is reused"
         );
@@ -1331,7 +1349,7 @@ fn a_write_while_the_section_is_written_is_listed() {
 /// and the image reads back with codes.
 #[test]
 fn a_fit_after_the_epoch_writes_every_piece_and_the_quantizer() {
-    let build = Build::Scalar { threshold: 100 };
+    let build = Build::Product { threshold: 100 };
     let (root, index) = docs(build);
     let fitted = || index.as_quantized().and_then(|q| q.code_length()).is_some();
     let first = checkpoint(&root, None, 1);
@@ -1347,12 +1365,11 @@ fn a_fit_after_the_epoch_writes_every_piece_and_the_quantizer() {
     let third = checkpoint(&root, Some((image_id(2), &second.image)), 3);
     assert!(third.reused.is_empty(), "{:?}", third.reused);
     assert_eq!(third.written_groups(), vec![0, 1]);
-    let streams = third
-        .written
-        .iter()
-        .filter(|meta| meta.kind == ChunkKind::Stream)
-        .count();
-    assert_eq!(streams, 2, "the list stream and the quantizer stream");
+    assert_eq!(
+        streams(&third.written),
+        2,
+        "the list stream and the quantizer stream"
+    );
     let (_, restored, _) = restored(&third.image, build);
     assert!(
         restored
@@ -1360,6 +1377,26 @@ fn a_fit_after_the_epoch_writes_every_piece_and_the_quantizer() {
             .and_then(|q| q.code_length())
             .is_some()
     );
+}
+
+/// Scalar quantization fits nothing at the vector where product does: the next checkpoint writes
+/// the pieces it writes of a plain index, and the image reads back without codes.
+#[test]
+fn a_scalar_index_past_its_threshold_reuses_what_did_not_change() {
+    // The 81st doc, after the first checkpoint, reaches the threshold.
+    for build in [Build::Plain, Build::Scalar { threshold: 81 }] {
+        let (root, index) = docs(build);
+        let first = checkpoint(&root, None, 1);
+        insert(&root, SECOND_GROUP + 40, 200);
+        assert_eq!(index.len(), 81);
+        let second = checkpoint(&root, Some((image_id(1), &first.image)), 2);
+        assert_eq!(second.written_groups(), vec![1], "{build:?}");
+        assert_eq!(streams(&second.written), 1, "{build:?}: the list stream");
+        let (_, restored, _) = restored(&second.image, build);
+        assert_eq!(content(&restored), content(&index), "{build:?}");
+        let quantized = restored.as_quantized();
+        assert_eq!(quantized.and_then(|q| q.code_length()), None, "{build:?}");
+    }
 }
 
 /// A copy (a backup, a save) writes every piece, whatever image it is

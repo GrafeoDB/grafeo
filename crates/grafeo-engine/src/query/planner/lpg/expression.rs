@@ -378,7 +378,7 @@ impl super::Planner {
                         crate::query::plan::MapProjectionEntry::AllProperties => {
                             // AllProperties is handled at runtime as a special marker
                             Ok((
-                                "*".to_string(),
+                                grafeo_common::types::STAR.to_string(),
                                 FilterExpression::FunctionCall {
                                     function: BuiltinFunction::Properties,
                                     args: vec![FilterExpression::Variable(base.clone())],

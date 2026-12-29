@@ -532,44 +532,56 @@ fn a_waiting_write_gets_its_turn_while_a_search_builds() {
 }
 
 /// A quantizer fitted in the middle of a build of many holds: the index equals the one a statement
-/// makes of the same rows, its quantizer, graph and codes.
+/// makes of the same rows, its quantizer, graph and codes. So does a scalar one, which has only
+/// the graph.
 #[test]
 fn a_quantized_index_built_in_holds_equals_one_built_at_once() {
-    let store = RowGroupStore::new();
-    let mut tx = Tx::begin(&store, 10);
-    // More than the 1,000 vectors the quantizer is fitted to.
-    for n in 0..1_100 {
-        let embedding = value(Kind::Vector, n);
-        tx.create_node(&["Repository"], &[("embedding", embedding)])
-            .unwrap();
-    }
-    tx.commit().unwrap();
-    let empty =
-        || VectorIndexKind::from(QuantizedHnswIndex::new(config(), QuantizationType::Scalar));
-    store.declare_vector_index("Repository", "embedding", empty());
-    let held = || {
-        let index = store.get_vector_index("Repository", "embedding").unwrap();
-        let quantized = index.as_quantized().unwrap();
-        assert!(quantized.code_length().is_some(), "the quantizer is fitted");
-        let members: Vec<_> = index
-            .hnsw()
-            .member_ids()
-            .into_iter()
-            .map(|id| (id, quantized.saved_member(id).unwrap()))
-            .collect();
-        (
-            quantized.saved_quantizer(),
-            index.hnsw().entry_and_top(),
-            members,
-        )
-    };
-    let first_use = held();
-    assert_eq!(builds(&store), [1, 0]);
-    assert_eq!(first_use.2.len(), 1_100);
+    for quantization in [
+        QuantizationType::Scalar,
+        QuantizationType::Product { num_subvectors: 1 },
+    ] {
+        let store = RowGroupStore::new();
+        let mut tx = Tx::begin(&store, 10);
+        // More than the 1,000 vectors the quantizer is fitted to.
+        for n in 0..1_100 {
+            let embedding = value(Kind::Vector, n);
+            tx.create_node(&["Repository"], &[("embedding", embedding)])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let empty = || VectorIndexKind::from(QuantizedHnswIndex::new(config(), quantization));
+        store.declare_vector_index("Repository", "embedding", empty());
+        let held = || {
+            let index = store.get_vector_index("Repository", "embedding").unwrap();
+            let quantized = index.as_quantized().unwrap();
+            assert_eq!(
+                quantized.code_length().is_some(),
+                quantization != QuantizationType::Scalar,
+                "product is fitted"
+            );
+            let members: Vec<_> = index
+                .hnsw()
+                .member_ids()
+                .into_iter()
+                .map(|id| (id, quantized.saved_member(id).unwrap()))
+                .collect();
+            (
+                quantized.saved_quantizer(),
+                index.hnsw().entry_and_top(),
+                members,
+            )
+        };
+        let first_use = held();
+        assert_eq!(builds(&store), [1, 0]);
+        assert_eq!(first_use.2.len(), 1_100);
 
-    put_built_at_once(&store, empty());
-    assert!(first_use == held(), "the two indexes differ");
-    assert_eq!(builds(&store), [1, 0]);
+        put_built_at_once(&store, empty());
+        assert!(
+            first_use == held(),
+            "{quantization:?}: the two indexes differ"
+        );
+        assert_eq!(builds(&store), [1, 0]);
+    }
 }
 
 /// Writes of other threads go on beside a build, and the threads that search wait for the one

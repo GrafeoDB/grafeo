@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 
 use grafeo_common::collections::GrafeoMap;
-use grafeo_common::types::Value;
+use grafeo_common::types::{STAR, Value};
 use grafeo_common::utils::error::{Error, QueryError, Result};
 
 use super::limits::{Node, expression_children, operator_expressions};
@@ -312,7 +312,7 @@ pub(crate) fn list_in(plan: &LogicalOperator, variable: &str) -> Option<EntityKi
                 variable,
             ) {
                 Some(column) => list_in(&ret.input, variable_of(column)?),
-                None if returns_all(ret) => list_in(&ret.input, variable),
+                None if ret.is_star() => list_in(&ret.input, variable),
                 None => None,
             }
         }
@@ -367,13 +367,6 @@ fn variable_of(expression: &LogicalExpression) -> Option<&str> {
         LogicalExpression::Variable(name) => Some(name),
         _ => None,
     }
-}
-
-/// Whether `ret` returns every column (`RETURN *`).
-fn returns_all(ret: &ReturnOp) -> bool {
-    ret.items
-        .iter()
-        .any(|item| variable_of(&item.expression) == Some("*"))
 }
 
 /// What a name holds, as far as a repeated pattern asks.
@@ -604,7 +597,7 @@ fn names_of_apply(apply: &ApplyOp, outer: &Scope<'_>) -> Result<Names> {
 /// The names of `columns`, all for `*`, as they are in `scope`.
 fn imported(columns: &[String], scope: &Scope<'_>) -> Row {
     let mut row = Row::default();
-    if columns.iter().any(|column| column == "*") {
+    if columns.iter().any(|column| column == STAR) {
         let mut around = Some(scope);
         while let Some(scope) = around {
             for (name, held) in scope.rows.into_iter().flatten().flatten() {
@@ -666,13 +659,13 @@ fn names_of_project(project: &ProjectOp, input: Names, outer: &Scope<'_>) -> Res
 
 /// The names of the rows `ret` returns of rows with those of `input`.
 fn names_of_return(ret: &ReturnOp, input: Names) -> Names {
-    let mut row = if returns_all(ret) {
+    let mut row = if ret.is_star() {
         input.row.clone()
     } else {
         Row::default()
     };
     for item in &ret.items {
-        let source = variable_of(&item.expression).filter(|name| *name != "*");
+        let source = variable_of(&item.expression).filter(|name| *name != STAR);
         if let Some(name) = item.alias.as_deref().or(source) {
             let held = source.map_or(Held::Other, |source| held_in(&input.row, source));
             row.insert(name.to_string(), held);

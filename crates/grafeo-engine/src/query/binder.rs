@@ -10,11 +10,11 @@
 use crate::query::plan::{AggregateFunction, BuiltinFunction, Callee, JOINED_PATH, NamedGraph};
 use crate::query::plan::{
     BinaryOp, CreateElement, ExpandOp, FilterOp, HIDDEN_COLUMN, LogicalExpression, LogicalOperator,
-    LogicalPlan, NodeScanOp, Projection, ReturnItem, ReturnOp, TripleScanOp, UnaryOp,
+    LogicalPlan, NodeScanOp, Projection, ReturnItem, ReturnOp, SortKey, TripleScanOp, UnaryOp,
 };
 use crate::query::plan::{PatternElements, has_subquery, subqueries};
 use crate::query::planner::lpg::subquery::{names_given, unbound_reads};
-use grafeo_common::types::LogicalType;
+use grafeo_common::types::{LogicalType, STAR};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use grafeo_common::utils::strings::{find_similar, format_suggestion};
 use indexmap::IndexMap;
@@ -183,9 +183,11 @@ fn undefined_variable_error(variable: &str, context: &BindingContext, suffix: &s
     })
 }
 
-/// Whether `name` is a plain word, as no name the translators make is.
+/// Whether `name` is a plain word or a `*` in backquotes, as no name the translators make is.
 pub(crate) fn is_a_word(name: &str) -> bool {
-    name.starts_with(char::is_alphabetic) && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+    name == "*"
+        || name.starts_with(char::is_alphabetic)
+            && name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 /// The parts of a subquery body joined by `UNION` (under the `DISTINCT` of
@@ -547,7 +549,7 @@ impl Binder {
             LogicalOperator::NodeScan(scan) => self.bind_node_scan(scan),
             LogicalOperator::Expand(expand) => self.bind_expand(expand),
             LogicalOperator::Filter(filter) => self.bind_filter(filter),
-            LogicalOperator::Return(ret) => self.bind_return(ret),
+            LogicalOperator::Return(ret) => self.bind_return(ret, &[]),
             LogicalOperator::Project(project) => {
                 self.bind_operator(&project.input)?;
                 if !project.pass_through_input {
@@ -636,6 +638,9 @@ impl Binder {
             LogicalOperator::Skip(skip) => self.bind_operator(&skip.input),
             LogicalOperator::Eager(eager) => self.bind_operator(&eager.input),
             LogicalOperator::Sort(sort) => {
+                if let LogicalOperator::Return(ret) = sort.input.as_ref() {
+                    return self.bind_return(ret, &sort.keys);
+                }
                 self.bind_operator(&sort.input)?;
                 for key in &sort.keys {
                     self.validate_expression(&key.expression)?;
@@ -1176,7 +1181,7 @@ impl Binder {
                 if let Some(missing) = apply
                     .shared_variables
                     .iter()
-                    .find(|name| *name != "*" && !outer_names.contains(*name))
+                    .find(|name| *name != STAR && !outer_names.contains(*name))
                 {
                     return Err(undefined_variable_error(
                         missing,
@@ -1193,7 +1198,7 @@ impl Binder {
                 // outer row. It binds in a context of its own, so neither its
                 // internal variables nor a `WITH` in it that drops outer ones
                 // change the outer scope.
-                let imports_all = apply.shared_variables.iter().any(|name| name == "*");
+                let imports_all = apply.shared_variables.iter().any(|name| name == STAR);
                 let bound: Vec<BindingContext> = match union_parts(&apply.subplan) {
                     // Each part of a UNION imports its own outer variables (the
                     // Apply imports all of them): the ones its scan starts from.
@@ -1274,7 +1279,7 @@ impl Binder {
                 // where a scan brings an import back after a `WITH` that left
                 // it out.
                 for col in &param_scan.columns {
-                    if self.context.contains(col) {
+                    if self.context.contains(col) || col == STAR {
                         continue;
                     }
                     let info = self.imports.get(col).cloned().unwrap_or(VariableInfo {
@@ -1685,24 +1690,42 @@ impl Binder {
         Ok(())
     }
 
-    /// Binds a return operator.
-    fn bind_return(&mut self, ret: &ReturnOp) -> Result<()> {
+    /// Binds a return operator and the `keys` of an ORDER BY over it.
+    fn bind_return(&mut self, ret: &ReturnOp, keys: &[SortKey]) -> Result<()> {
         // First bind the input
         self.bind_operator(&ret.input)?;
 
         let subqueries = self.read_by_subqueries.len();
+        // First the columns whose names are new, or of an element, then the hiding ones
         let mut given = Vec::with_capacity(ret.items.len());
+        let mut new = 0;
         for item in &ret.items {
             self.note_projected(&item.expression);
             self.validate_return_item(item)?;
             // A node or edge returned under an alias stays one, for a
             // subquery's caller (see the `Apply` arm of `bind_operator`).
             if let Some(alias) = &item.alias {
-                given.push(self.given(alias, &item.expression));
+                let column = self.given(alias, &item.expression);
+                let is_element = column.info.is_node || column.info.is_edge;
+                let hides = !is_element && self.context.contains(alias);
+                if hides {
+                    given.push(column);
+                } else {
+                    given.insert(new, column);
+                    new += 1;
+                }
             }
         }
-        self.check_subqueries_read_no_alias(&ret.input, &given, subqueries)?;
+        self.check_subqueries_read_no_alias(&ret.input, &given[..new], subqueries)?;
         // The aliases are visible to the ORDER BY above, beside the input
+        let mut given = given.into_iter();
+        for variable in given.by_ref().take(new) {
+            self.give(variable);
+        }
+        // A pattern in a key reads a column known as a node or an edge, else the variable
+        for key in keys {
+            self.validate_expression(&key.expression)?;
+        }
         for variable in given {
             self.give(variable);
         }
@@ -1719,9 +1742,9 @@ impl Binder {
     fn validate_expression(&mut self, expr: &LogicalExpression) -> Result<()> {
         match expr {
             LogicalExpression::Variable(name) => {
-                // "*" is a wildcard marker for RETURN *, expanded by the planner, which
+                // STAR is a wildcard marker for RETURN *, expanded by the planner, which
                 // also finds the column of a call without YIELD
-                if name == "*" || name.starts_with(HIDDEN_COLUMN) {
+                if name == STAR || name.starts_with(HIDDEN_COLUMN) {
                     return Ok(());
                 }
                 if !self.context.contains(name) && !self.context.columns.contains(name) {

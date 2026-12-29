@@ -196,7 +196,7 @@ INSERT DATA {
             <http://www.w3.org/ns/shacl#targetClass> <http://ex.org/Person> ;
             <http://www.w3.org/ns/shacl#sparql> [
                 <http://www.w3.org/ns/shacl#select> """
-                    SELECT $this WHERE {
+                    SELECT ?age WHERE {
                         $this <http://ex.org/age> ?age .
                         FILTER(?age < 0)
                     }
@@ -207,7 +207,7 @@ INSERT DATA {
 }
 ```
 
-The `$this` variable is bound to each focus node during validation. Prefix declarations can be attached via `sh:prefixes` and `sh:declare`.
+The `$this` variable is bound to each focus node during validation. The query has to return another variable, such as `?age` here: `SELECT $this` is a syntax error in this version. Prefix declarations can be attached via `sh:prefixes` and `sh:declare`.
 
 ## Cycle Detection
 

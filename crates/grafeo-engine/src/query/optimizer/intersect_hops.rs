@@ -26,9 +26,7 @@ impl Optimizer {
                     .map_children(|child| self.intersect_closing_hops(child, free))
             }
             LogicalOperator::Return(mut ret) => {
-                let star = ret.items.iter().any(
-                    |item| matches!(&item.expression, LogicalExpression::Variable(name) if name == "*"),
-                );
+                let star = ret.is_star();
                 ret.input = Box::new(self.intersect_closing_hops(*ret.input, !star));
                 LogicalOperator::Return(ret)
             }

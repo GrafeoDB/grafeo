@@ -1344,3 +1344,71 @@ fn a_call_checks_a_name_that_nothing_around_it_matched() {
         assert_error(language, query);
     }
 }
+
+/// A pattern in the ORDER BY of a RETURN reads the node or edge of the MATCH, also where a computed
+/// column has its name: the columns' kinds were known, so it was refused. After a WITH the name is
+/// the column. `k` 1 has no edge out, 2 has one and 3 has two.
+#[test]
+fn a_pattern_in_an_order_by_reads_the_node_that_a_column_hides() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (a:N {k: 1}), (b:N {k: 2})-[:R {k: 5}]->(a), (c:N {k: 3})-[:R {k: 6}]->(a), (c)-[:R {k: 7}]->(b)")
+        .unwrap();
+    let order = |language: &str, query: &str| -> Vec<i64> {
+        db.execute_language(query, language, None)
+            .unwrap_or_else(|error| panic!("{language} `{query}`: {error}"))
+            .rows()
+            .iter()
+            .map(|row| row[0].as_int64().unwrap())
+            .collect()
+    };
+    for language in ["gql", "cypher"] {
+        for hiding in ["1", "'a'", "[1]", "null", "{z: 1}", "p.k", "p.k + 1"] {
+            for distinct in ["", "DISTINCT "] {
+                let nodes =
+                    format!("MATCH (p:N) RETURN {distinct}p.k AS k, {hiding} AS p ORDER BY");
+                for (key, found) in [
+                    ("COUNT { MATCH (p)-[:R]->() } DESC", &[3, 2, 1][..]),
+                    ("COUNT { MATCH (p)-[:R]->() } DESC LIMIT 1", &[3]),
+                    ("EXISTS { MATCH (p)-[:R]->() }, k DESC", &[1, 3, 2]),
+                    ("EXISTS { MATCH (p)-[:R]->() }, k DESC LIMIT 2", &[1, 3]),
+                    ("COUNT { MATCH (:N)-[:R]->(p) } DESC, k", &[1, 2, 3]),
+                ] {
+                    assert_eq!(
+                        order(language, &format!("{nodes} {key}")),
+                        found,
+                        "{language} `{nodes} {key}`"
+                    );
+                }
+                let edges = format!(
+                    "MATCH ()-[p:R]->() RETURN {distinct}p.k AS k, {hiding} AS p \
+                     ORDER BY EXISTS {{ MATCH (:N {{k: 2}})-[p]->() }} DESC, k DESC"
+                );
+                assert_eq!(order(language, &edges), [5, 7, 6], "{language} `{edges}`");
+            }
+        }
+    }
+    // A column that is a node is read itself.
+    for language in ["gql", "cypher"] {
+        let nodes = "MATCH (p:N), (q:N) WHERE q.k = 4 - p.k RETURN p.k AS k, q AS p \
+                     ORDER BY COUNT { MATCH (p)-[:R]->() }";
+        assert_eq!(order(language, nodes), [3, 2, 1], "{language} `{nodes}`");
+    }
+    for hiding in ["1", "'a'", "[1]", "{z: 1}", "p.k"] {
+        assert_error(
+            "cypher",
+            &format!(
+                "MATCH (p:N) WITH p.k AS k, {hiding} AS p ORDER BY COUNT {{ MATCH (p)-[:R]->() }} RETURN k"
+            ),
+        );
+    }
+    // The variable is no node either, and the column does not change that.
+    assert_error(
+        "cypher",
+        "UNWIND [1] AS p MATCH (q:N) RETURN q.k AS k, 2 AS p ORDER BY COUNT { MATCH (p)-[:R]->() }",
+    );
+    // The statement after a NEXT reads the column.
+    assert_error(
+        "gql",
+        "MATCH (p:N) RETURN p.k AS k, 1 AS p NEXT RETURN k ORDER BY COUNT { MATCH (p)-[:R]->() }",
+    );
+}

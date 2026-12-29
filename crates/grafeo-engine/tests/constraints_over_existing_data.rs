@@ -88,6 +88,173 @@ fn types_changed_in_one_transaction_keep_each_rule_once() {
     }
 }
 
+/// Declarations of `Stop` again, over `CREATE NODE TYPE Stop (name STRING)`.
+const AGAIN: [(Language, &str); 9] = [
+    (Gql, "CREATE GRAPH TYPE t { (:Stop {name STRING}) }"),
+    (
+        Gql,
+        "CREATE OR REPLACE GRAPH TYPE t { (:Stop {name STRING})-[:NEAR]->(:Halt) }",
+    ),
+    (
+        Cypher,
+        "ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING}) }",
+    ),
+    (
+        Cypher,
+        "ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING})-[:NEAR]->(:Halt) }",
+    ),
+    (Cypher, "ALTER CURRENT GRAPH TYPE SET { (:Halt) }"),
+    (
+        Cypher,
+        "ALTER CURRENT GRAPH TYPE ADD { (:Stop {name STRING}) }",
+    ),
+    (Gql, "CREATE OR REPLACE NODE TYPE Stop (name STRING)"),
+    (
+        Gql,
+        "CREATE OR REPLACE NODE TYPE Stop (name STRING, zone INT64)",
+    ),
+    // Without the property of the rule, which holds all the same.
+    (Gql, "CREATE OR REPLACE NODE TYPE Stop (zone INT64)"),
+];
+
+/// The rules that `SHOW NODE TYPES` gives for `Stop`.
+fn rules_of_stop(session: &Session) -> grafeo_common::types::Value {
+    let types = session.execute("SHOW NODE TYPES").unwrap();
+    let stop = |row: &&Vec<_>| row[0] == grafeo_common::types::Value::from("Stop");
+    types.rows().iter().find(stop).unwrap()[2].clone()
+}
+
+/// Asserts that the rule `r` of `kind` on `Stop.name` refuses a write in `graph`, each time, and
+/// that `DROP CONSTRAINT` takes the whole rule away.
+fn assert_rule_holds(db: &GrafeoDB, kind: &str, graph: &str, after: &str) {
+    let insert = |id: i64, name: &str| {
+        let name = if name.is_empty() {
+            String::new()
+        } else {
+            format!(", name: '{name}'")
+        };
+        db.execute(&format!("{graph} INSERT (:Stop {{id: {id}{name}}})"))
+    };
+    insert(1, "Centraal").unwrap_or_else(|error| panic!("{kind} after `{after}`: {error}"));
+    let broken = if kind == "NOT NULL" { "" } else { "Centraal" };
+    let error = insert(2, broken).expect_err(&format!("{kind} is lost after `{after}`"));
+    assert_eq!(status(&error), "G2000", "{kind} after `{after}`");
+    assert_eq!(constraints(&db.session()).len(), 1);
+    db.execute("DROP CONSTRAINT r").unwrap();
+    insert(2, broken).unwrap_or_else(|error| {
+        panic!("{kind} after `{after}` and DROP CONSTRAINT: {error}");
+    });
+}
+
+/// What `SHOW CONSTRAINTS` lists holds until `DROP CONSTRAINT`, however often the type is declared
+/// again: the new definition was stored without the rules of the one before.
+#[test]
+fn a_type_declared_again_keeps_its_rules() {
+    let own = "CREATE GRAPH TYPE t { (:Stop {name STRING, id INT64}) }";
+    // The first statements, one alone, then all in turn. `ADD` needs a `SET` before it.
+    let mut cases: Vec<(&str, Vec<(Language, &str)>, &str)> = (0..AGAIN.len())
+        .map(|at| at - usize::from(AGAIN[at].1.contains(" ADD "))..=at)
+        .chain(std::iter::once(0..=AGAIN.len() - 1))
+        .map(|some| {
+            (
+                "CREATE NODE TYPE Stop (name STRING)",
+                AGAIN[some].to_vec(),
+                "",
+            )
+        })
+        .collect();
+    // A type that only a graph type lists holds in the graphs of that type.
+    for again in [
+        "CREATE OR REPLACE GRAPH TYPE t { (:Stop {name STRING, id INT64}) }",
+        "CREATE OR REPLACE GRAPH TYPE t { (:Stop {name STRING, id INT64, zone INT64}) }",
+        "CREATE GRAPH TYPE other { (:Stop {name STRING, id INT64})-[:NEAR]->(:Halt) }",
+        "CREATE OR REPLACE NODE TYPE Stop (name STRING, id INT64)",
+    ] {
+        let bound = vec![(Gql, again), (Gql, "CREATE GRAPH g TYPED t")];
+        cases.push((own, bound, "USE g"));
+    }
+    // Each alone, and in one transaction with the constraint.
+    for (kind, together) in ["UNIQUE", "NODE KEY", "NOT NULL"]
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)])
+    {
+        for (declared, again, graph) in &cases {
+            let db = GrafeoDB::new_in_memory();
+            let mut session = db.session();
+            run(&session, Gql, declared).unwrap();
+            if together {
+                session.begin_transaction().unwrap();
+            }
+            let rule = format!("CREATE CONSTRAINT r FOR (s:Stop) ON (s.name) {kind}");
+            run(&session, Gql, &rule).unwrap();
+            let once = rules_of_stop(&session);
+            for (language, statement) in again {
+                run(&session, *language, statement)
+                    .unwrap_or_else(|error| panic!("`{statement}`: {error}"));
+            }
+            if together {
+                session.commit().unwrap();
+            }
+            let after = format!("{again:?}, in one transaction: {together}");
+            assert_eq!(rules_of_stop(&session), once, "{kind} after {after}");
+            assert_rule_holds(&db, kind, graph, &after);
+        }
+    }
+}
+
+/// A replaced property graph keeps the rules on its tables beside their new primary keys.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn a_table_declared_again_keeps_its_rules() {
+    let tables = "PROPERTY GRAPH g NODE TABLES (Stop (id BIGINT PRIMARY KEY, name VARCHAR))";
+    for kind in ["UNIQUE", "NODE KEY", "NOT NULL"] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute_sql(&format!("CREATE {tables}")).unwrap();
+        db.execute(&format!(
+            "CREATE CONSTRAINT r FOR (s:Stop) ON (s.name) {kind}"
+        ))
+        .unwrap();
+        let again = format!("CREATE OR REPLACE {tables}");
+        db.execute_sql(&again).unwrap();
+        assert_rule_holds(&db, kind, "USE g", &again);
+        let twice = db.execute("USE g INSERT (:Stop {id: 1, name: 'Zuid'})");
+        assert!(twice.is_err(), "{kind}: the primary key is lost");
+    }
+}
+
+/// The rules hold after a close and an open, and after a crash whose log is replayed.
+#[cfg(all(feature = "wal", feature = "grafeo-file"))]
+#[test]
+fn a_type_declared_again_keeps_its_rules_after_a_reopen_and_a_replay() {
+    let declare = |db: &GrafeoDB| {
+        let session = db.session();
+        run(&session, Gql, "CREATE NODE TYPE Stop (name STRING)").unwrap();
+        let rule = "CREATE CONSTRAINT r FOR (s:Stop) ON (s.name) UNIQUE";
+        run(&session, Gql, rule).unwrap();
+        for (language, statement) in AGAIN {
+            run(&session, language, statement).unwrap();
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stops.grafeo");
+    let open = |path: &std::path::Path| {
+        GrafeoDB::with_config(grafeo_engine::Config::persistent(path)).unwrap()
+    };
+    let db = open(&path);
+    declare(&db);
+    db.close().unwrap();
+    drop(db);
+    assert_rule_holds(&open(&path), "UNIQUE", "", "a reopen");
+    let (_dir, db) = crate::common::replay::reopened_after_crash(
+        &grafeo_common::test_path!(
+            "a_type_declared_again_keeps_its_rules_after_a_reopen_and_a_replay"
+        ),
+        open,
+        declare,
+    );
+    assert_rule_holds(&db, "UNIQUE", "", "a replay");
+}
+
 /// `(name, language, the rule, data that breaks it, a later write it must not refuse)`.
 const BROKEN: [(&str, Language, &str, &str, &str); 10] = [
     (

@@ -891,9 +891,7 @@ fn a_name_in_backquotes_is_no_name_of_the_engine() {
                 language == "gql" || plain.0.is_ok(),
                 "{statement}: {plain:?}"
             );
-            // A variable `*` beside a column `*` reads the column, as every column did before
-            let both = statement.starts_with("MATCH ({m}");
-            for name in NAMES.into_iter().filter(|name| !(both && *name == "*")) {
+            for name in NAMES {
                 let named = with(name);
                 if named != plain {
                     wrong.push(format!(
@@ -906,21 +904,92 @@ fn a_name_in_backquotes_is_no_name_of_the_engine() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// A `WITH` that names a column `*` of a procedure passes it on: `*` is in no list of unknown names.
+/// A clause reads a column `*` by the name `YIELD` gives it; without `YIELD` it is an error, as for
+/// any other column.
 #[test]
-fn a_with_that_names_a_column_called_star_reads_it() {
+fn a_clause_reads_a_column_called_star_after_yield() {
     for rest in [
-        "WITH x, `*` WHERE (x)-[:F]->(`*`)",
-        "WITH DISTINCT x, `*` WHERE (x)-[:F]->(`*`)",
-        "WITH x, `*` MATCH (x) WHERE (x)-[:F]->(`*`)",
+        "RETURN {n} AS s",
+        "RETURN DISTINCT {n} AS s",
+        "RETURN count({n}) AS s",
+        "WITH {n} RETURN {n} AS s",
+        "WITH {n} RETURN {n}.k AS s",
+        "WITH {n} AS s RETURN s.k AS k",
+        "UNWIND [{n}] AS s RETURN s",
+        "MATCH (x:P) RETURN x.k AS k, {n} AS s",
+        "MATCH (x:P) WITH x, {n} RETURN x.k AS k, {n} AS s",
+        "MATCH (x:P) WHERE x = {n} RETURN x.k AS k",
+        "MATCH (x:P) WITH x, {n} WHERE EXISTS { MATCH (x)-[:F]->({n}) } RETURN x.k AS k",
     ] {
-        let db = database();
-        db.execute("CREATE PROCEDURE two() RETURNS (n NODE, `*` NODE) AS { MATCH (n:P {k: 3}), (m:P {k: 2}) RETURN n, m AS `*` }")
-            .unwrap();
-        let query = format!("CALL two() MATCH (x:P) {rest} RETURN x.k AS k");
-        let rows = outcome_in(&db, &query, "cypher").0;
-        assert_eq!(rows, Ok(vec![vec![Value::Int64(1)]]), "{query}");
+        for language in ["cypher", "gql"] {
+            let rows = |call: &str, name: &str| {
+                let db = database();
+                db.execute("CREATE PROCEDURE star() RETURNS (`*` NODE) AS { MATCH (m:P {k: 2}) RETURN m AS `*` }")
+                    .unwrap();
+                let query = format!("{call} {}", rest.replace("{n}", name));
+                outcome_in(&db, &query, language)
+            };
+            let expected = rows("CALL star() YIELD `*` AS mm", "mm");
+            assert!(expected.0.is_ok(), "{language}: {rest}: {expected:?}");
+            let kept = rows("CALL star() YIELD `*`", "`*`");
+            assert_eq!(kept, expected, "{language}: {rest}");
+            let bare = rows("CALL star()", "`*`");
+            assert_eq!(
+                bare,
+                (Err("42002".to_string()), expected.1),
+                "{language}: {rest}"
+            );
+        }
     }
+}
+
+/// A name `*` that nothing gives is unknown in every clause, never a null.
+#[test]
+fn a_star_that_nothing_gives_is_refused() {
+    let mut let_through = Vec::new();
+    for before in ["", "CALL nod() ", "CALL nod() YIELD n "] {
+        for (rest, languages) in [
+            ("WHERE `*` IS NULL DETACH DELETE x", &["cypher", "gql"][..]),
+            (
+                "WHERE coalesce(`*`, 0) < x.k DETACH DELETE x",
+                &["cypher", "gql"],
+            ),
+            (
+                "WHERE EXISTS { MATCH (y:P) WHERE `*` IS NULL } DETACH DELETE x",
+                &["cypher", "gql"],
+            ),
+            ("RETURN `*` AS s", &["cypher", "gql"]),
+            ("RETURN `*` IS NULL AS s", &["cypher", "gql"]),
+            ("RETURN count(`*`) AS s", &["cypher", "gql"]),
+            ("WITH x, `*` AS s RETURN s", &["cypher", "gql"]),
+            (
+                "WITH x WHERE `*` IS NULL DETACH DELETE x",
+                &["cypher", "gql"],
+            ),
+            ("RETURN x.k AS k ORDER BY `*`", &["cypher", "gql"]),
+            (
+                "RETURN x.k AS k ORDER BY coalesce(`*`, 0)",
+                &["cypher", "gql"],
+            ),
+            ("SET x.k = `*`", &["cypher", "gql"]),
+            ("SET x.k = coalesce(`*`, 0)", &["cypher", "gql"]),
+            ("SET x = {k: `*`}", &["cypher", "gql"]),
+            ("CREATE (:Z {k: `*`})", &["cypher"]),
+            ("MERGE (:Z {k: coalesce(`*`, 0)})", &["cypher"]),
+            ("INSERT (:Z {k: `*`})", &["gql"]),
+            ("UNWIND [`*`] AS s RETURN s", &["cypher", "gql"]),
+        ] {
+            for language in languages {
+                let db = database();
+                let query = format!("{before}MATCH (x:P) {rest}");
+                let (rows, graph) = outcome_in(&db, &query, language);
+                if rows.is_ok() || graph != outcome("RETURN 1 AS one", "gql").1 {
+                    let_through.push(format!("{language}: {query}: {rows:?}"));
+                }
+            }
+        }
+    }
+    assert!(let_through.is_empty(), "{}", let_through.join("\n"));
 }
 
 /// EXPLAIN, PROFILE and the names of a result hold no control character of the engine's own names.
@@ -932,6 +1001,11 @@ fn a_plan_and_a_result_show_no_control_character() {
         "MATCH (n:P) CALL nod() WITH * WHERE n.k = 1 RETURN *",
         "CALL nod() MATCH (x:P) CALL (*) { WITH x, 1 AS o WITH x MATCH (x) WHERE (x)-[:F]->(n) RETURN 1 AS i } RETURN *",
         "CALL nod() MATCH (x:P) CALL (*) { WITH x, 1 AS o WITH x, count(*) AS c WHERE (x)-[:F]->(n) RETURN * } RETURN *",
+        "MATCH (x:P) SET x = {k: 1}",
+        "MATCH (x:P) SET x += {c: 1}",
+        "MATCH (x:P) RETURN *",
+        "MATCH (x:P) CALL (*) { WITH * RETURN x.k AS i } RETURN i",
+        "MATCH (x:P) RETURN x {.*} AS m",
     ] {
         for before in ["", "EXPLAIN ", "PROFILE "] {
             let query = format!("{before}{statement}");

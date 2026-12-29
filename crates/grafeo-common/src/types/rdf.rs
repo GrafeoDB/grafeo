@@ -497,7 +497,12 @@ fn read_literal_value(s: &str) -> Result<(String, usize), String> {
 
 /// Reads the `digits` hexadecimal digits of the escape at byte `offset` and
 /// returns the character they spell.
-fn read_unicode_escape(
+///
+/// # Errors
+///
+/// Returns the reason when a digit is missing, or when they spell no Unicode
+/// scalar value (a surrogate, or a number above U+10FFFF).
+pub fn read_unicode_escape(
     chars: &mut impl Iterator<Item = (usize, char)>,
     digits: usize,
     offset: usize,

@@ -565,7 +565,7 @@ impl super::Planner {
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // The `RETURN *` of a CALL body whose names the translation does not know.
         let star = matches!(project.projections.as_slice(),
-            [item] if matches!(&item.expression, LogicalExpression::Variable(name) if name == "*"))
+            [item] if item.expression.is_star())
         .then(|| {
             star_columns(&input_columns, &self.written_names.borrow())
                 .map(|(expression, alias)| crate::query::plan::Projection { expression, alias })
@@ -2261,7 +2261,7 @@ fn expand_return_star(
     let [item] = items else {
         return None;
     };
-    if !matches!(&item.expression, LogicalExpression::Variable(name) if name == "*") {
+    if !item.expression.is_star() {
         return None;
     }
     Some(

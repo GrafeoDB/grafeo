@@ -111,15 +111,27 @@ impl ZonedDatetime {
 
     /// The zoned datetime a duration later, at the same offset. Months and days
     /// move the local date and time (`2024-01-31T10:00+01:00` plus `P1M` is
-    /// `2024-02-29T10:00+01:00`), as for a local datetime.
+    /// `2024-02-29T10:00+01:00`), as for a local datetime. `None` past the first
+    /// or the last one.
     #[must_use]
-    pub fn add_duration(&self, duration: &super::Duration) -> Self {
-        let offset_micros = i64::from(self.offset_seconds) * 1_000_000;
-        let local = Timestamp::from_micros(self.utc_micros + offset_micros);
-        Self {
-            utc_micros: local.add_duration(duration).as_micros() - offset_micros,
-            offset_seconds: self.offset_seconds,
-        }
+    pub fn checked_add_duration(&self, duration: &super::Duration) -> Option<Self> {
+        let offset = i64::from(self.offset_seconds) * 1_000_000;
+        let local = Timestamp::from_micros(self.utc_micros.checked_add(offset)?);
+        let sum = local.checked_add_duration(duration)?.as_micros();
+        let utc = Timestamp::from_micros(sum.checked_sub(offset)?);
+        Some(Self::from_timestamp_offset(utc, self.offset_seconds))
+    }
+
+    /// [`checked_add_duration`](Self::checked_add_duration), but past the range the first or the
+    /// last one whose instant and local time both fit.
+    #[deprecated(since = "0.6.5", note = "use `checked_add_duration`")]
+    #[must_use]
+    pub fn add_duration(&self, dur: &super::Duration) -> Self {
+        let offset = i64::from(self.offset_seconds) * 1_000_000;
+        let local = self.as_timestamp().add_micros(offset);
+        let end = if dur.goes_back() { i64::MIN } else { i64::MAX };
+        let sum = (local.checked_add_duration(dur)).unwrap_or(Timestamp::from_micros(end));
+        Self::from_timestamp_offset(sum.sub_micros(offset), self.offset_seconds)
     }
 
     /// Parses an ISO 8601 datetime string with a mandatory UTC offset.
@@ -207,18 +219,18 @@ mod tests {
         let zdt = ZonedDatetime::parse("2024-03-15T10:00:00+01:00").unwrap();
         let hour = super::super::Duration::parse("PT1H").unwrap();
         assert_eq!(
-            zdt.add_duration(&hour).to_string(),
+            zdt.checked_add_duration(&hour).unwrap().to_string(),
             "2024-03-15T11:00:00+01:00"
         );
         assert_eq!(
-            zdt.add_duration(&hour.neg()).to_string(),
+            zdt.checked_add_duration(&hour.neg()).unwrap().to_string(),
             "2024-03-15T09:00:00+01:00"
         );
         // A month moves the local date: the last day of January plus a month
         let end = ZonedDatetime::parse("2024-01-31T23:30:00+01:00").unwrap();
         let month = super::super::Duration::parse("P1M").unwrap();
         assert_eq!(
-            end.add_duration(&month).to_string(),
+            end.checked_add_duration(&month).unwrap().to_string(),
             "2024-02-29T23:30:00+01:00"
         );
     }

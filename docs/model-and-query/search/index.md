@@ -26,7 +26,7 @@ Vector search finds nodes based on the semantic similarity of their embeddings r
 | ------- | ----------- |
 | **HNSW Index** | O(log n) approximate nearest neighbor search |
 | **Distance Metrics** | Cosine, Euclidean, Dot Product, Manhattan |
-| **Quantization** | Scalar (4x), Binary (32x), Product (8-192x) compression |
+| **Quantization** | Codes of a vector: Scalar (4x smaller), Binary (32x), Product (8-192x) |
 | **Filtered Search** | Property filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$nin`, `$contains` |
 | **MMR Search** | Maximal Marginal Relevance for diverse RAG retrieval |
 | **Incremental Indexing** | Indexes auto-sync on `set_node_property()` and batch operations; explicit rebuild is rarely needed |
@@ -184,7 +184,7 @@ Three presets are available: MiniLM-L6-v2 (22M params), MiniLM-L12-v2 (33M) and 
 
 - [**Getting Started**](basics.md) - Store and query vector embeddings
 - [**HNSW Index**](hnsw-index.md) - Configure the approximate nearest neighbor index
-- [**Quantization**](quantization.md) - Compress vectors for memory efficiency
+- [**Quantization**](quantization.md) - Compress vectors into codes
 - [**Python API**](../../languages/python/vector-search.md) - Python bindings for vector operations
 
 ## Performance

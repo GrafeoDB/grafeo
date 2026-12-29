@@ -102,7 +102,7 @@ RETURN duration({hours: 12, minutes: 30})
 RETURN duration({years: 1, months: 2, days: 3, hours: 4, minutes: 5, seconds: 6})
 ```
 
-Omitted components default to zero (or 1 for month/day in dates). Components that exclude each other, such as `week` and `month`, raise `22G05`. A `timezone` beside a value that has an offset moves the whole value to that zone: `zoned_datetime({year: 2024, month: 3, day: 15, time: zoned_time('23:00:00+01:00'), timezone: '+05:00'})` is `2024-03-16T03:00:00+05:00`.
+Omitted components default to zero (or 1 for month/day in dates). Components that exclude each other, such as `week` and `month`, raise `22G05`. A `timezone` beside a value that has an offset moves the whole value to that zone: `zoned_datetime({year: 2024, month: 3, day: 15, time: zoned_time('23:00:00+01:00'), timezone: '+05:00'})` is `2024-03-16T03:00:00+05:00`. A `timezone` is an offset, `Z` or `UTC`; any other fails with `22009`, and named zones such as `Europe/Amsterdam` are not supported yet.
 
 ## Typed Temporal Literals
 

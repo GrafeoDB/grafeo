@@ -21,6 +21,7 @@ mod delim;
 mod intersect_hops;
 mod join_search;
 mod kinds_guards;
+pub(crate) use kinds_guards::guard_of;
 mod pinned_far_end;
 pub(crate) use pinned_far_end::far_end_variable;
 mod identity_return;
@@ -946,9 +947,7 @@ impl Optimizer {
                 }
             }
             LogicalOperator::Return(mut ret) => {
-                let star = ret.items.iter().any(
-                    |item| matches!(&item.expression, LogicalExpression::Variable(name) if name == "*"),
-                );
+                let star = ret.is_star();
                 let place = JoinPlace {
                     free: !star,
                     ..place
@@ -1602,7 +1601,7 @@ impl Optimizer {
             // Can push through Project if predicate doesn't depend on computed columns
             LogicalOperator::Project(mut proj) => {
                 let predicate_vars = self.extract_variables(&predicate);
-                let computed_vars = self.extract_projection_aliases(&proj.projections);
+                let computed_vars = Self::extract_projection_aliases(&proj.projections);
                 // Over triples a name the projection drops is another variable below it, as
                 // in a sub-SELECT.
                 let passed_on = |name: &String| {
@@ -2098,9 +2097,7 @@ impl Optimizer {
     fn start_below_a_naming_operator(&self, op: LogicalOperator, free: bool) -> LogicalOperator {
         match op {
             LogicalOperator::Return(mut ret) => {
-                let star = ret.items.iter().any(
-                    |item| matches!(&item.expression, LogicalExpression::Variable(name) if name == "*"),
-                );
+                let star = ret.is_star();
                 ret.input = Box::new(self.start_at_the_sought_end(*ret.input, !star));
                 LogicalOperator::Return(ret)
             }
@@ -2558,7 +2555,6 @@ impl Optimizer {
 
     /// Extracts aliases from projection expressions.
     fn extract_projection_aliases(
-        &self,
         projections: &[crate::query::plan::Projection],
     ) -> HashSet<String> {
         projections.iter().filter_map(|p| p.alias.clone()).collect()
@@ -2772,10 +2768,24 @@ fn is_search_call(expr: &LogicalExpression) -> bool {
     )
 }
 
+/// `expr`, but as a conjunct it stays where it is written (see [`stays_in_place`]): `expr OR [] IS
+/// NULL`, whose right side never holds.
+pub(crate) fn held_in_place(expr: LogicalExpression) -> LogicalExpression {
+    LogicalExpression::Binary {
+        left: Box::new(expr),
+        op: BinaryOp::Or,
+        right: Box::new(LogicalExpression::Unary {
+            op: UnaryOp::IsNull,
+            operand: Box::new(LogicalExpression::List(Vec::new())),
+        }),
+    }
+}
+
 /// Whether a conjunct must stay where it is written: it holds a subquery,
 /// whose outer references [`Optimizer::collect_variables`] does not see, a
-/// volatile function, which would run a different number of times lower down, or
-/// the check of a clause's names, which the rows before the clause are for.
+/// volatile function, which would run a different number of times lower down,
+/// the check of a clause's names, which the rows before the clause are for, or
+/// the mark of [`held_in_place`].
 pub(crate) fn stays_in_place(expr: &LogicalExpression) -> bool {
     let any = |items: &[LogicalExpression]| items.iter().any(stays_in_place);
     let maybe = |expr: &Option<Box<LogicalExpression>>| expr.as_deref().is_some_and(stays_in_place);
@@ -2796,7 +2806,10 @@ pub(crate) fn stays_in_place(expr: &LogicalExpression) -> bool {
             stays_in_place(left) || stays_in_place(right)
         }
         LogicalExpression::Unary { op, operand } => {
-            *op == UnaryOp::HoldsElements || stays_in_place(operand)
+            let is_empty = matches!(&**operand, LogicalExpression::List(items) if items.is_empty());
+            *op == UnaryOp::HoldsElements
+                || *op == UnaryOp::IsNull && is_empty
+                || stays_in_place(operand)
         }
         LogicalExpression::List(items) => any(items),
         LogicalExpression::Map(pairs) => pairs.iter().any(|(_, value)| stays_in_place(value)),
@@ -5179,7 +5192,9 @@ mod tests {
             let star = |input: LogicalOperator| {
                 LogicalOperator::Return(ReturnOp {
                     items: vec![ReturnItem {
-                        expression: LogicalExpression::Variable("*".to_string()),
+                        expression: LogicalExpression::Variable(
+                            grafeo_common::types::STAR.to_string(),
+                        ),
                         alias: None,
                     }],
                     distinct: false,

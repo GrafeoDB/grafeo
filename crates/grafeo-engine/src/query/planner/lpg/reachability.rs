@@ -452,7 +452,7 @@ fn row_reads_all<'a>(
 fn row_reads(expr: &LogicalExpression, reads: &mut HashSet<String>) -> bool {
     match expr {
         LogicalExpression::Literal(_) | LogicalExpression::Parameter(_) => true,
-        LogicalExpression::Variable(name) if name == "*" => false,
+        _ if expr.is_star() => false,
         LogicalExpression::Variable(name)
         | LogicalExpression::Property { variable: name, .. }
         | LogicalExpression::Labels(name)

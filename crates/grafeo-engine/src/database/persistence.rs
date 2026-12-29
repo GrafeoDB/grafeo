@@ -2297,6 +2297,47 @@ mod tests {
         assert_eq!(result.rows[1][0], Value::String("Gus".into()));
     }
 
+    /// A copy of a row group read in several batches, right after a commit that
+    /// deleted rows in each of them: the copy holds the others, with their
+    /// values and edges. Without the container format and without history the
+    /// copy pins no read (see `copy_held`).
+    #[test]
+    fn a_copy_right_after_a_delete_holds_the_rows_that_are_left() {
+        let db = GrafeoDB::new_in_memory();
+        let people: Vec<_> = (0..5_000_i64)
+            .map(|index| {
+                let id = db.create_node(&["Person"]).unwrap();
+                db.set_node_property(id, "index", Value::Int64(index))
+                    .unwrap();
+                id
+            })
+            .collect();
+        for pair in people.windows(2) {
+            db.create_edge(pair[0], pair[1], "KNOWS").unwrap();
+        }
+        let query = "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q:Person) \
+                     RETURN p.index, q.index ORDER BY p.index";
+        db.execute("MATCH (p:Person) WHERE p.index % 1000 = 7 DETACH DELETE p")
+            .unwrap();
+        let copy = db.to_memory().unwrap();
+
+        let expected: Vec<Vec<Value>> = (0..5_000_i64)
+            .filter(|index| index % 1_000 != 7)
+            .map(|index| {
+                let knows = index + 1 < 5_000 && (index + 1) % 1_000 != 7;
+                let known = if knows {
+                    Value::Int64(index + 1)
+                } else {
+                    Value::Null
+                };
+                vec![Value::Int64(index), known]
+            })
+            .collect();
+        for (name, held) in [("the database", &db), ("the copy", &copy)] {
+            assert_eq!(held.execute(query).unwrap().rows(), expected, "{name}");
+        }
+    }
+
     #[test]
     fn test_to_memory_copies_edges_and_properties() {
         let db = GrafeoDB::new_in_memory();

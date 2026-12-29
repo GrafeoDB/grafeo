@@ -45,8 +45,8 @@ use crate::graph::rowgroup::RowGroupStore;
 use crate::graph::{Direction, GraphStore};
 
 /// The property name of a map assignment: `SET n = {...}` or `SET n += {...}`
-/// arrive as one `("*", map)` pair.
-pub const MAP_ASSIGNMENT: &str = "*";
+/// arrive as one `(MAP_ASSIGNMENT, map)` pair.
+pub const MAP_ASSIGNMENT: &str = grafeo_common::types::STAR;
 
 /// A node or an edge, for the writes both have.
 #[derive(Clone, Copy)]
@@ -261,8 +261,8 @@ impl GraphWriter {
         }
     }
 
-    /// Claims the MERGE pattern `key` for the writer's transaction before a
-    /// MERGE creates it (see [`ConstraintValidator::claim_pattern`]); nothing
+    /// Claims the MERGE pattern `key` for the writer's transaction, which
+    /// creates it (see [`ConstraintValidator::claim_pattern`]); nothing
     /// without a validator.
     ///
     /// # Errors
@@ -512,7 +512,7 @@ impl GraphWriter {
 
     /// Sets properties of a node, checked against its labels' constraints.
     ///
-    /// `assignments` are `(key, value)` pairs, where a `("*", map)` pair
+    /// `assignments` are `(key, value)` pairs, where a `(MAP_ASSIGNMENT, map)` pair
     /// assigns every entry of the map and a null map entry removes the
     /// property. With `replace`, a map assignment also removes the
     /// properties the map leaves out (`SET n = {...}`). A null map changes
@@ -1963,7 +1963,7 @@ mod tests {
         ));
         assert!(
             writer
-                .set_node_properties(alix, &pairs("*", &map), false)
+                .set_node_properties(alix, &pairs(super::MAP_ASSIGNMENT, &map), false)
                 .is_err(),
             "SET n += {{trips: ...}}"
         );

@@ -1929,7 +1929,7 @@ impl PyGrafeoDB {
     ///     m: HNSW links per node (default: 16). Higher = better recall, more memory.
     ///     ef_construction: Construction beam width (default: 128). Higher = better quality, slower build.
     ///     quantization: Quantization mode - None (default), "scalar", "binary", or "product".
-    ///         Quantized indexes use less memory at the cost of slightly lower recall.
+    ///         An index reads its vectors from the nodes, so none of them makes it smaller.
     ///
     /// Example:
     ///     db.create_node(['Doc'], {'embedding': [1.0, 0.0, 0.0]})

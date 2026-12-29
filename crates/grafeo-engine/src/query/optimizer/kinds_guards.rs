@@ -25,11 +25,9 @@ use crate::query::plan::{BinaryOp, LogicalExpression};
 #[cfg(feature = "sql-pgq")]
 use crate::query::plan::{FilterOp, LogicalOperator};
 
-use super::reads_a_value;
 #[cfg(feature = "sql-pgq")]
-use super::{
-    EqualAcrossKinds, Optimizer, cannot_raise, conjuncts, is_written_check, literals_of_one_kind,
-};
+use super::{EqualAcrossKinds, Optimizer, cannot_raise, conjuncts, is_written_check};
+use super::{literals_of_one_kind, reads_a_value};
 #[cfg(feature = "sql-pgq")]
 use crate::query::planner::lpg::seek::split_conjuncts;
 
@@ -292,7 +290,6 @@ fn note_written_below(op: &LogicalOperator, earlier: &mut Option<Earlier>) {
     }
 }
 
-#[cfg(feature = "sql-pgq")]
 fn of_two_kinds(left: &LogicalExpression, right: &LogicalExpression) -> LogicalExpression {
     LogicalExpression::Binary {
         left: Box::new(left.clone()),
@@ -303,8 +300,7 @@ fn of_two_kinds(left: &LogicalExpression, right: &LogicalExpression) -> LogicalE
 
 /// The guard of `conjunct`, when it is a comparison of two values that may raise, keeping the
 /// rows `raising` (the checks written before it) may raise on as well.
-#[cfg(feature = "sql-pgq")]
-fn guard_of(
+pub(crate) fn guard_of(
     conjunct: &LogicalExpression,
     raising: &[LogicalExpression],
 ) -> Option<LogicalExpression> {

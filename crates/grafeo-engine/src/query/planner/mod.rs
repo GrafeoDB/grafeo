@@ -23,7 +23,7 @@ pub use lpg::Planner;
 use crate::query::plan::{
     AggregateFunction as LogicalAggregateFunction, BinaryOp, LogicalExpression, UnaryOp,
 };
-use grafeo_common::types::LogicalType;
+use grafeo_common::types::{LogicalType, STAR};
 use grafeo_common::utils::error::{Error, Result};
 use grafeo_core::execution::operators::{
     AggregateFunction as PhysicalAggregateFunction, BinaryFilterOp, FilterExpression, Operator,
@@ -351,7 +351,7 @@ pub fn convert_filter_expression(expr: &LogicalExpression) -> Result<FilterExpre
                         Ok((key.clone(), convert_filter_expression(expr)?))
                     }
                     crate::query::plan::MapProjectionEntry::AllProperties => Ok((
-                        "*".to_string(),
+                        STAR.to_string(),
                         FilterExpression::SparqlCall {
                             name: "properties".to_string(),
                             args: vec![FilterExpression::Variable(base.clone())],

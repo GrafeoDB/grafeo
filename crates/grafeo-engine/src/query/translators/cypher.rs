@@ -29,7 +29,7 @@ use crate::query::plan::{
 use crate::query::planner::lpg::after_write::Touched;
 use crate::query::planner::lpg::subquery::{expression_names, subplan_variables};
 use grafeo_adapters::query::cypher::{self, ast};
-use grafeo_common::types::Value;
+use grafeo_common::types::{STAR, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -548,8 +548,8 @@ impl CypherTranslator {
             }
             parts.push(plan);
         }
-        if shared_variables.iter().any(|name| name == "*") {
-            shared_variables = vec!["*".to_string()];
+        if shared_variables.iter().any(|name| name == STAR) {
+            shared_variables = vec![STAR.to_string()];
         }
         let sides = || std::iter::once(inner).chain(unions);
         let returning = sides().position(returns_rows);
@@ -622,7 +622,7 @@ impl CypherTranslator {
             // row, `(*)` imports nothing, and named variables are reported as
             // undefined by the binder.
             Some(names) => {
-                if outer.is_some() || names.iter().any(|name| name != "*") {
+                if outer.is_some() || names.iter().any(|name| name != STAR) {
                     shared_variables = names.to_vec();
                 }
             }
@@ -649,7 +649,7 @@ impl CypherTranslator {
         // row's variables through `WITH *`, and keep the imports in scope
         // after a `WITH` that leaves them out
         let mut imports = call_imports(&shared_variables, outer_names);
-        let whole_row = shared_variables.first().is_some_and(|name| name == "*");
+        let whole_row = shared_variables.first().is_some_and(|name| name == STAR);
         if whole_row && self.after_call.borrow().is_some() {
             // The columns of a CALL without YIELD, which the planner finds
             imports.push(format!("{HIDDEN_COLUMN}\u{2}"));
@@ -711,7 +711,7 @@ impl CypherTranslator {
         let mut names_variables = with_clause.is_wildcard;
         let mut only_names = true;
         if with_clause.is_wildcard {
-            imported.push("*".to_string());
+            imported.push(STAR.to_string());
         }
         for item in &with_clause.items {
             match &item.expression {
@@ -801,7 +801,7 @@ impl CypherTranslator {
             LogicalOperator::Empty
         } else {
             LogicalOperator::ParameterScan(ParameterScanOp {
-                columns: vec!["*".to_string()],
+                columns: vec![STAR.to_string()],
             })
         };
         let unwind = LogicalOperator::Unwind(UnwindOp {
@@ -832,7 +832,7 @@ impl CypherTranslator {
             shared_variables: if first {
                 Vec::new()
             } else {
-                vec!["*".to_string()]
+                vec![STAR.to_string()]
             },
             optional: false,
             unit: true,
@@ -2202,7 +2202,7 @@ impl CypherTranslator {
             },
             None => ast::Pattern::Path(path),
         };
-        // What the create branch claims before it creates (see
+        // What the create branch claims (see
         // `claim_merge_pattern`): the nodes in path order, and each
         // relationship with whether it matches either way.
         let claim_nodes: Vec<String> = std::iter::once(&path.start)
@@ -2286,7 +2286,7 @@ impl CypherTranslator {
         // The branches see the whole row: the pattern's properties and the
         // SET items may read any variable bound before.
         let has_input = input.is_some();
-        let imports = ["*".to_string()];
+        let imports = [STAR.to_string()];
         let (matched, _) = self.translate_call_subquery_part(
             &matched,
             Some(&imports),
@@ -2549,7 +2549,7 @@ impl CypherTranslator {
             let items = match items {
                 None => {
                     vec![ReturnItem {
-                        expression: LogicalExpression::Variable("*".into()),
+                        expression: LogicalExpression::Variable(STAR.into()),
                         alias: None,
                     }]
                 }
@@ -3628,7 +3628,7 @@ impl CypherTranslator {
                     let value_expr = self.translate_expression(properties)?;
                     plan = LogicalOperator::SetProperty(SetPropertyOp {
                         variable: variable.clone(),
-                        properties: vec![("*".to_string(), value_expr)],
+                        properties: vec![(STAR.to_string(), value_expr)],
                         replace: true,
                         input: Box::new(plan),
                     });
@@ -3641,7 +3641,7 @@ impl CypherTranslator {
                     let value_expr = self.translate_expression(properties)?;
                     plan = LogicalOperator::SetProperty(SetPropertyOp {
                         variable: variable.clone(),
-                        properties: vec![("*".to_string(), value_expr)],
+                        properties: vec![(STAR.to_string(), value_expr)],
                         replace: false,
                         input: Box::new(plan),
                     });
@@ -3979,9 +3979,8 @@ impl CypherTranslator {
     fn reading_its_names(&self, pattern: LogicalOperator) -> LogicalOperator {
         let names = pattern.bound_variables(None).unwrap_or_default();
         let row = self.after_call.borrow();
-        // A column `*` has no hidden name (see `take_names_beside_calls`)
         let unknown = row.iter().flat_map(|row| &names - row);
-        let unknown = unknown.filter(|name| name != "*" && !name.starts_with("_anon_"));
+        let unknown = unknown.filter(|name| !name.starts_with("_anon_"));
         unknown.fold(pattern, |pattern, name| {
             let column = LogicalExpression::Variable(format!("{HIDDEN_COLUMN}{name}"));
             let always = LogicalExpression::Unary {
@@ -4183,7 +4182,7 @@ impl CypherTranslator {
         outer: Option<&HashSet<String>>,
     ) -> Vec<String> {
         let Some(outer) = outer else {
-            return vec!["*".to_string()];
+            return vec![STAR.to_string()];
         };
         // Also those a subquery of the pattern or the item reads; every one
         // where a name may be out of sight.
@@ -5829,7 +5828,7 @@ mod tests {
         if let LogicalOperator::Return(ret) = &plan.root {
             assert_eq!(ret.items.len(), 1);
             if let LogicalExpression::Variable(v) = &ret.items[0].expression {
-                assert_eq!(v, "*");
+                assert_eq!(v, STAR);
             }
         } else {
             panic!("Expected Return");
@@ -6852,7 +6851,7 @@ mod tests {
         };
         assert!(apply.unit, "FOREACH passes each row on once");
         assert!(!apply.optional);
-        assert_eq!(apply.shared_variables, ["*"]);
+        assert_eq!(apply.shared_variables, [STAR]);
         assert!(matches!(&*apply.input, LogicalOperator::NodeScan(_)));
         let LogicalOperator::SetProperty(set) = &*apply.subplan else {
             panic!("expected the SET in the subplan, got {:?}", apply.subplan);
@@ -6863,7 +6862,7 @@ mod tests {
         assert_eq!(unwind.variable, "x");
         assert!(matches!(
             &*unwind.input,
-            LogicalOperator::ParameterScan(scan) if scan.columns == ["*"]
+            LogicalOperator::ParameterScan(scan) if scan.columns == [STAR]
         ));
     }
 

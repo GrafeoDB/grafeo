@@ -136,6 +136,39 @@ impl<T> UndoNode<T> {
     }
 }
 
+/// The rows a node holds on average from which [`Updates::by_row`] lists nothing.
+const LISTED_ROWS: usize = 64;
+
+/// The undo nodes of one vector (see [`Updates::by_row`]).
+pub(super) struct KeptByRow<'a, T> {
+    nodes: &'a [UndoNode<T>],
+    /// Each row a wanted node holds, with the node's place: by row, oldest
+    /// first. `None` when the nodes hold many rows each: every row is in most
+    /// of them then, and a walk takes less than the list.
+    places: Option<Vec<(u16, u32)>>,
+}
+
+impl<T> KeptByRow<'_, T> {
+    /// As [`Updates::kept_stamped`], for a row of the vector; of a node that is
+    /// not wanted, maybe.
+    pub(super) fn of(&self, row: usize) -> impl Iterator<Item = (u64, &T)> + '_ {
+        let at = offset(row);
+        let (listed, walked) = match &self.places {
+            Some(places) => (
+                &places[places.partition_point(|(row, _)| *row < at)..],
+                &[][..],
+            ),
+            None => (&[][..], self.nodes),
+        };
+        listed
+            .iter()
+            .take_while(move |(row, _)| *row == at)
+            .map(|(_, node)| &self.nodes[*node as usize])
+            .chain(walked)
+            .filter_map(move |node| Some((node.stamp, node.get(at)?)))
+    }
+}
+
 /// The undo nodes of one vector, oldest first.
 #[derive(Debug)]
 struct Chain<T> {
@@ -599,6 +632,24 @@ impl<T> Updates<T> {
             .filter_map(move |node| Some((node.stamp, node.get(at)?)))
     }
 
+    /// What the nodes of the vector of `row` with a stamp that is `wanted` hold,
+    /// listed by row for a reader of many rows, which would walk every node for
+    /// each of them.
+    pub(super) fn by_row(&self, row: usize, wanted: impl Fn(u64) -> bool) -> KeptByRow<'_, T> {
+        let nodes = self.chain(row).map_or(&[][..], |chain| &chain.nodes);
+        let entries: usize = nodes.iter().map(|node| node.rows.len()).sum();
+        let places = (entries < LISTED_ROWS * nodes.len()).then(|| {
+            let mut places: Vec<_> = (0..)
+                .zip(nodes)
+                .filter(|(_, node)| wanted(node.stamp))
+                .flat_map(|(at, node)| node.rows.iter().map(move |(row, _)| (*row, at)))
+                .collect();
+            places.sort_unstable();
+            places
+        });
+        KeptByRow { nodes, places }
+    }
+
     /// Every kept entry: its row, the stamp of the write over it, and what the row held before.
     pub(super) fn stamped(&self) -> impl Iterator<Item = (usize, u64, &T)> + '_ {
         self.each().flat_map(|(vector, chain)| {
@@ -761,6 +812,55 @@ mod tests {
         column.updates.collect(4);
         assert!(column.updates.is_empty());
         assert_eq!(column.updates.heap_bytes(|_| 0), 0, "nothing is left");
+    }
+
+    /// The entries by row are those a walk of the nodes finds for each row, in
+    /// the same order: of commits of one row and of many, and of a row written by
+    /// most of them beside rows written by few. The list leaves out those of a
+    /// transaction still open and before the window. Commits of many rows each
+    /// are walked, not listed.
+    #[test]
+    fn entries_by_row_are_those_of_a_walk_for_each_row() {
+        for (rows, writes, listed) in [(40, 4, true), (400, 900, false)] {
+            let mut rng = Rng::new(0x0065);
+            let mut column = Column::new(3 * VECTOR_ROWS);
+            let ends = [VECTOR_ROWS - 1, 2 * VECTOR_ROWS, 3 * VECTOR_ROWS - 1];
+            for commit in 1..300 {
+                let writer = PENDING | commit;
+                for _ in 0..=rng.below(writes) {
+                    // The middle vector has no chain; both ends of the last do.
+                    let row = match rng.below(9) {
+                        end @ 0..=2 => ends[end],
+                        3..=5 => 7,
+                        _ => rng.below(rows),
+                    };
+                    column.write(row, commit, writer, commit);
+                }
+                if commit % 71 != 0 {
+                    for row in (0..rows).chain(ends) {
+                        column.updates.stamp(row, writer, commit + 1);
+                    }
+                }
+            }
+            let wanted = |stamp: u64| stamp & PENDING == 0 && stamp > 100;
+            assert_eq!(column.updates.by_row(0, wanted).places.is_some(), listed);
+            let mut entries = 0;
+            for vector in 0..3 {
+                let rows = vector * VECTOR_ROWS..(vector + 1) * VECTOR_ROWS;
+                let kept = column.updates.by_row(rows.start, wanted);
+                for row in rows {
+                    let walked = column.updates.kept_stamped(row);
+                    let walked: Vec<_> = walked.filter(|(stamp, _)| wanted(*stamp)).collect();
+                    let mut found: Vec<_> = kept.of(row).collect();
+                    if kept.places.is_none() {
+                        found.retain(|(stamp, _)| wanted(*stamp));
+                    }
+                    assert_eq!(found, walked, "row {row}");
+                    entries += walked.len();
+                }
+            }
+            assert!(entries > 200, "{entries} entries");
+        }
     }
 
     /// Chains made in vectors out of their order, and taken out by an

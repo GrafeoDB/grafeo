@@ -10,7 +10,7 @@
 //! `localtime` a [`Time`] without an offset, `datetime` a [`ZonedDatetime`]
 //! and `time` a [`Time`] with one; a zoned type without a zone is at +00:00,
 //! the default zone. A function answers what it cannot compute (a unit or a
-//! key it does not know, a named time zone) with no value.
+//! key it does not know) with no value, and a zone that is no offset fails.
 
 use grafeo_common::types::{
     Date, Decimal, DecimalError, Duration, PropertyKey, Time, Timestamp, Value, ZonedDatetime,
@@ -212,6 +212,23 @@ fn offset_of_text(text: &str) -> Option<i32> {
     i32::try_from(sign * offset).ok()
 }
 
+/// The offset `zone` names, in seconds, `UTC` included as in `SESSION SET TIME ZONE`, or the
+/// error that it names none.
+fn zone_offset(zone: &str) -> Result<i32, OperatorError> {
+    if zone.eq_ignore_ascii_case("UTC") {
+        return Ok(0);
+    }
+    offset_of_text(zone).ok_or_else(|| {
+        OperatorError::query_data(
+            QueryErrorKind::InvalidTimeZoneDisplacement,
+            format!(
+                "'{zone}' is not an offset such as '+01:00', 'Z' or 'UTC' (at most 18 hours); \
+                 a named time zone is not supported yet"
+            ),
+        )
+    })
+}
+
 /// The fields of a map that the constructors read, found in one walk over its
 /// entries: there are many more fields than a map has entries.
 #[derive(Default)]
@@ -306,7 +323,10 @@ struct NoNumber;
 fn of_map(kind: Kind, map: &BTreeMap<PropertyKey, Value>) -> Option<Result<Value, OperatorError>> {
     let map = &MapFields::of(map);
     let zone = match map.timezone {
-        Some(Value::String(zone)) if kind.is_zoned() => Some(offset_of_text(zone)?),
+        Some(Value::String(zone)) if kind.is_zoned() => match zone_offset(zone) {
+            Ok(offset) => Some(offset),
+            Err(error) => return Some(Err(error)),
+        },
         Some(_) if kind.is_zoned() => return None,
         _ => None,
     };
@@ -638,8 +658,7 @@ pub(super) fn duration_of(value: &Value) -> Option<Result<Value, OperatorError>>
             Some(Value::Decimal(number)) => *number,
             Some(Value::Float64(number)) => match Decimal::from_f64(*number) {
                 Ok(number) => number,
-                Err(DecimalError::Overflow) => return Some(Err(too_long())),
-                Err(_) => return None,
+                Err(_) => return Some(Err(too_long())),
             },
             Some(_) => return None,
         };
@@ -716,7 +735,7 @@ impl Unit {
 /// one; `timezone` sets the offset and keeps the local fields. A date type
 /// truncates to a day at the finest, a time type to a day at the coarsest
 /// (midnight). `None` for what it cannot compute, and an error for a field
-/// outside its range or a result no datetime holds.
+/// outside its range, a zone that is no offset or a result no datetime holds.
 pub(super) fn truncate(
     kind: Kind,
     unit: &str,
@@ -859,7 +878,10 @@ pub(super) fn truncate(
     }
     match overrides.get("timezone") {
         None => {}
-        Some(Value::String(zone)) if kind.is_zoned() => offset = offset_of_text(zone)?,
+        Some(Value::String(zone)) if kind.is_zoned() => match zone_offset(zone) {
+            Ok(given) => offset = given,
+            Err(error) => return Some(Err(error)),
+        },
         Some(_) => return None,
     }
     Some(value_of(kind, date, nanos, offset).ok_or_else(|| datetime_not_held(date)))
@@ -1084,21 +1106,27 @@ pub(super) fn between(measure: Measure, from: &Value, to: &Value) -> Option<Valu
 
 /// The value of `kind` a clock that reads `instant` gives, in `zone`
 /// (`'+01:00'`), or at +00:00, the default zone, without one.
-pub(super) fn clock(kind: Kind, instant: Timestamp, zone: Option<&Value>) -> Option<Value> {
+pub(super) fn clock(
+    kind: Kind,
+    instant: Timestamp,
+    zone: Option<&Value>,
+) -> Option<Result<Value, OperatorError>> {
     let offset = match zone {
         None => 0,
-        Some(Value::Null) => return Some(Value::Null),
-        Some(Value::String(zone)) => offset_of_text(zone)?,
+        Some(Value::Null) => return Some(Ok(Value::Null)),
+        Some(Value::String(zone)) => match zone_offset(zone) {
+            Ok(offset) => offset,
+            Err(error) => return Some(Err(error)),
+        },
         Some(_) => return None,
     };
     if kind == Kind::Datetime {
-        return Some(Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(
-            instant, offset,
-        )));
+        let zoned = ZonedDatetime::from_timestamp_offset(instant, offset);
+        return Some(Ok(Value::ZonedDatetime(zoned)));
     }
     let local = instant.add_micros(i64::from(offset) * 1_000_000);
     let nanos = i64::try_from(local.to_time().as_nanos()).ok()?;
-    value_of(kind, local.to_date(), nanos, offset)
+    value_of(kind, local.to_date(), nanos, offset).map(Ok)
 }
 
 /// `datetime.fromepoch(seconds, nanoseconds)`: the instant that long after
@@ -1860,14 +1888,13 @@ mod tests {
             ("days", Value::Float64(1e19)),
             ("days", Value::Float64(1e40)),
             ("nanoseconds", Value::Float64(-1e300)),
+            ("days", Value::Float64(f64::NAN)),
+            ("days", Value::Float64(f64::INFINITY)),
+            ("seconds", Value::Float64(f64::NEG_INFINITY)),
         ] {
             let value = Value::Map(std::sync::Arc::new(map(&[(key, number)])));
             let result = duration_of(&value);
             assert!(matches!(result, Some(Err(_))), "{key}: {result:?}");
-        }
-        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let value = Value::Map(std::sync::Arc::new(map(&[("days", number.into())])));
-            assert!(duration_of(&value).is_none(), "{number}");
         }
     }
 
@@ -2021,20 +2048,14 @@ mod tests {
             ),
             Some(zoned("1984-10-11", "12:00+01:00"))
         );
-        // A local value is at +00:00, and a named zone is not known yet.
+        // A local value is at +00:00, and a named zone is refused.
         assert_eq!(
             truncate(Kind::Datetime, "day", &date("1984-10-11"), &BTreeMap::new()),
             Some(zoned("1984-10-11", "00:00Z"))
         );
-        assert_eq!(
-            truncate(
-                Kind::Datetime,
-                "day",
-                &date("1984-10-11"),
-                &map(&[("timezone", Value::from("Europe/Stockholm"))])
-            ),
-            None
-        );
+        let named = map(&[("timezone", Value::from("Europe/Stockholm"))]);
+        let refused = super::truncate(Kind::Datetime, "day", &date("1984-10-11"), &named);
+        assert!(matches!(refused, Some(Err(_))), "{refused:?}");
         assert_eq!(
             truncate(Kind::LocalTime, "hour", &at_minus_one, &BTreeMap::new()),
             Some(local_time("12:00"))
@@ -2269,23 +2290,19 @@ mod tests {
             Date::parse("2024-03-15").unwrap(),
             Time::parse("23:30").unwrap(),
         );
-        assert_eq!(clock(Kind::Date, instant, None), Some(date("2024-03-15")));
+        let clock = |kind, zone: Option<&Value>| super::clock(kind, instant, zone).unwrap();
+        assert_eq!(clock(Kind::Date, None).unwrap(), date("2024-03-15"));
+        let at_plus_one = Value::from("+01:00");
         assert_eq!(
-            clock(Kind::Date, instant, Some(&Value::from("+01:00"))),
-            Some(date("2024-03-16"))
+            clock(Kind::Date, Some(&at_plus_one)).unwrap(),
+            date("2024-03-16")
         );
         assert_eq!(
-            clock(Kind::Datetime, instant, Some(&Value::from("+01:00"))),
-            Some(zoned("2024-03-16", "00:30+01:00"))
+            clock(Kind::Datetime, Some(&at_plus_one)).unwrap(),
+            zoned("2024-03-16", "00:30+01:00")
         );
-        assert_eq!(
-            clock(Kind::Date, instant, Some(&Value::Null)),
-            Some(Value::Null)
-        );
-        assert_eq!(
-            clock(Kind::Date, instant, Some(&Value::from("Europe/Paris"))),
-            None
-        );
+        assert_eq!(clock(Kind::Date, Some(&Value::Null)).unwrap(), Value::Null);
+        assert!(clock(Kind::Date, Some(&Value::from("Europe/Paris"))).is_err());
     }
 
     #[test]

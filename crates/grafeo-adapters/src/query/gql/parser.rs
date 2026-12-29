@@ -8,7 +8,7 @@ use crate::query::keywords::unescape_string;
 use crate::query::limits::{
     Chain, DEFAULT_MAX_IDENTIFIER_LENGTH, NameLimit, Nesting, nesting_error_message,
 };
-use crate::query::schema::IndexOptionValue;
+use crate::query::schema::{IndexOptionValue, element_type_names};
 use grafeo_common::types::{Decimal, DecimalError, DecimalType, MAX_DECIMAL_DIGITS};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result, SourceSpan};
 
@@ -41,23 +41,6 @@ fn string_literal_value(text: &str) -> String {
 /// A graph type body: the names of its node types and of its edge types, the
 /// element types it declares, and whether it is open.
 type GraphTypeBody = (Vec<String>, Vec<String>, Vec<InlineElementType>, bool);
-
-/// The names of the node types and of the edge types among `elements`, in
-/// order of their first occurrence, each once.
-fn element_type_names(elements: &[InlineElementType]) -> (Vec<String>, Vec<String>) {
-    let mut node_types: Vec<String> = Vec::new();
-    let mut edge_types: Vec<String> = Vec::new();
-    for element in elements {
-        let (names, name) = match element {
-            InlineElementType::Node { name, .. } => (&mut node_types, name),
-            InlineElementType::Edge { name, .. } => (&mut edge_types, name),
-        };
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
-    (node_types, edge_types)
-}
 
 /// GQL Parser.
 pub struct Parser<'a> {
@@ -6875,6 +6858,7 @@ impl<'a> Parser<'a> {
         Ok(Statement::Schema(SchemaStatement::AlterGraphType(
             AlterGraphTypeStatement {
                 name,
+                inline_types: Vec::new(),
                 alterations,
                 span,
             },

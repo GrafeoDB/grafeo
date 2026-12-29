@@ -274,6 +274,12 @@ impl InvertedIndex {
         &self.options
     }
 
+    /// Whether it would hold a document with `text`: one without a term is left out. A term never
+    /// goes over a space, so the first piece that has one is enough.
+    pub(crate) fn takes(&self, text: &str) -> bool {
+        (text.split_whitespace()).any(|piece| !self.tokenizer.tokenize(piece).is_empty())
+    }
+
     /// Indexes a document (node text) into the inverted index.
     ///
     /// If the node was already indexed, it is first removed and re-indexed.

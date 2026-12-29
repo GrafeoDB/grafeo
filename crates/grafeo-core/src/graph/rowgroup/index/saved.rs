@@ -25,7 +25,9 @@
 //!   u32][centroids u32][subvector dimensions u32]` and the centroid values
 //!   (`f32`); for a quantizer not fitted yet `[samples u64]` and the raw ids
 //!   of its training samples in insert order (`u64`). Binary quantization
-//!   has nothing to fit and is always fitted.
+//!   has nothing to fit and is always fitted. Scalar quantization fits
+//!   nothing either and is written as not fitted, without samples or codes;
+//!   0.6.4 wrote a fitted one, whose codes a restore checks and drops.
 //! - **The metadata chunk** ([`ChunkMeta::meta`]), last, vouching for every
 //!   chunk before it: the bincode (standard configuration) of [`SavedMeta`].
 //!
@@ -45,7 +47,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use grafeo_common::memory::buffer::BufferManager;
-use grafeo_common::storage::catalog_record::IndexKindRecord;
+use grafeo_common::storage::catalog_record::{IndexKindRecord, QuantizationRecord};
 use grafeo_common::storage::section::{ChunkKind, ChunkMeta, SectionSink, SectionSource};
 use grafeo_common::storage::{ChunkCaps, read_stream};
 use grafeo_common::types::NodeId;
@@ -1141,6 +1143,31 @@ pub fn read_listed(
     decode_list(&bytes)
 }
 
+/// Whether `source` holds the index `meta` describes with a fitted scalar
+/// quantizer and its codes, as only 0.6.4 wrote it.
+///
+/// # Errors
+///
+/// The fetch's error.
+pub(super) fn holds_scalar_codes(
+    source: &dyn SectionSource,
+    meta: &SavedIndexMeta,
+) -> Result<bool> {
+    let SavedDefinition::Index(definition) = &meta.definition;
+    let scalar = matches!(
+        definition,
+        IndexKindRecord::Vector {
+            quantization: QuantizationRecord::Scalar,
+            ..
+        }
+    );
+    let Some(stream) = meta.quantizer_column.filter(|_| scalar) else {
+        return Ok(false);
+    };
+    let bytes = read_stream(source, meta.graph_id, stream)?;
+    Ok(bytes.get(1) == Some(&1))
+}
+
 /// Restores the index `meta` describes from `source` into `index`, a fresh
 /// index of its definition, and returns its listed nodes (ascending), which
 /// the caller derives again from the rows. Each piece and stream it fetches
@@ -1189,13 +1216,13 @@ pub fn read_vector_index_listing(
     let quantized = index.as_quantized();
     let top = meta.entry.map_or(0, |(_, top)| top as usize);
     hnsw.begin_restore(meta.entry.map(|(id, _)| NodeId::new(id)), top, 0);
-    match (quantized, quantizer_kind(index), meta.quantizer_column) {
+    let code_length = match (quantized, quantizer_kind(index), meta.quantizer_column) {
         (Some(quantized), Some(kind), Some(stream)) => {
             let bytes = counted(read_stream(source, meta.graph_id, stream)?);
             grafeo_common::testing::residency::run_while_restore_decodes(bytes.len());
-            quantized.restore_quantizer(decode_quantizer(&bytes, kind)?)?;
+            quantized.restore_quantizer(decode_quantizer(&bytes, kind)?)?
         }
-        (_, None, None) => {}
+        (_, None, None) => None,
         (_, kind, column) => {
             return Err(corrupt(format!(
                 "column {} has quantizer stream {column:?} for an index of quantizer kind \
@@ -1203,8 +1230,9 @@ pub fn read_vector_index_listing(
                 meta.column
             )));
         }
-    }
-    let code_length = quantized.and_then(crate::index::vector::QuantizedHnswIndex::code_length);
+    };
+    // A scalar index of 0.6.4 has codes in its pieces and keeps none here.
+    let coded = quantized.filter(|quantized| quantized.code_length().is_some());
     // The members decoded, by row group in the order the pieces come.
     let mut decoded: Vec<(u64, u64)> = Vec::new();
     let mut end: Option<u64> = None;
@@ -1245,7 +1273,7 @@ pub fn read_vector_index_listing(
         for (id, node, code) in decode_piece(&bytes, chunk.row_start, chunk.row_count, code_length)?
         {
             hnsw.restore_saved(id, node);
-            if let (Some(quantized), Some(code)) = (quantized, code) {
+            if let (Some(quantized), Some(code)) = (coded, code) {
                 quantized.restore_code(id, &code)?;
             }
             members += 1;

@@ -266,4 +266,4 @@ db.execute(f"MATCH (d:Document) WHERE cosine_similarity(d.embedding, {embedding}
 ## Next Steps
 
 - [**HNSW Index**](hnsw-index.md) - Speed up search with approximate nearest neighbors
-- [**Quantization**](quantization.md) - Reduce memory usage for large datasets
+- [**Quantization**](quantization.md) - Compress vectors into codes

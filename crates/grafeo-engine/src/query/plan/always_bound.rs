@@ -42,7 +42,7 @@ pub(crate) struct BoundSets(GrafeoMap<usize, Option<Arc<HashSet<String>>>>);
 #[cfg(feature = "triple-store")]
 impl BoundSets {
     /// The most operators of a plan that is answered without its sets.
-    const SMALL_PLAN: usize = 16;
+    const SMALL_PLAN: usize = 10;
 
     /// The sets of every operator of the plan below `root`, `root` included.
     pub(crate) fn of(root: &LogicalOperator) -> Self {

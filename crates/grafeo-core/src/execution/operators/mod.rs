@@ -439,6 +439,39 @@ pub(crate) fn edge_at(
         .ok_or_else(|| not_an_element("an edge", column.kept_value(row).as_ref()))
 }
 
+/// The edges of the list `column` holds at `row` where a pattern needs those of a longer edge, as
+/// [`node_at`] reads a node. A null in the list matches nothing either.
+pub(crate) fn edge_list_at(
+    column: &super::ValueVector,
+    row: usize,
+) -> Result<Option<Vec<EdgeId>>, OperatorError> {
+    if column.is_null(row) {
+        return Ok(None);
+    }
+    let found = column.kept_value(row);
+    let Some(Value::List(items)) = &found else {
+        return Err(not_an_element("a list of edges", found.as_ref()));
+    };
+    let mut edges = Some(Vec::with_capacity(items.len()));
+    for item in items.iter() {
+        match item {
+            Value::EdgeRef(id) => {
+                if let Some(edges) = &mut edges {
+                    edges.push(*id);
+                }
+            }
+            Value::Null => edges = None,
+            other => {
+                return Err(OperatorError::wrong_kind(format!(
+                    "a list of edges is needed here, not one with a value of type {}",
+                    other.type_name()
+                )));
+            }
+        }
+    }
+    Ok(edges)
+}
+
 /// The nodes of a path as the items of a list value.
 fn node_list(nodes: &[NodeId]) -> Arc<[Value]> {
     nodes.iter().map(|&id| Value::NodeRef(id)).collect()
@@ -709,6 +742,24 @@ impl OperatorError {
             grafeo_common::utils::error::QueryErrorKind::InvalidDatetimeFieldName,
             format!("{first} and {second} cannot be given together"),
         )
+    }
+
+    /// A null among `properties`, the resolved property map of an element of a MERGE pattern:
+    /// a MERGE that takes one would match, and change, every element without the property.
+    pub(crate) fn refuse_null_in_merge(
+        properties: &[(String, grafeo_common::types::Value)],
+    ) -> Result<(), Self> {
+        let Some((name, _)) = properties.iter().find(|(_, value)| value.is_null()) else {
+            return Ok(());
+        };
+        Err(Self::query_data(
+            grafeo_common::utils::error::QueryErrorKind::Semantic,
+            format!(
+                "MERGE cannot match on a null: property '{name}' of its pattern is null. Leave \
+                 such rows out before the MERGE (WHERE ... IS NOT NULL), or take the property out \
+                 of the pattern and SET it"
+            ),
+        ))
     }
 
     /// Two values a comparison cannot compare, such as a node and a number

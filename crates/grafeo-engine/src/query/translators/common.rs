@@ -133,9 +133,9 @@ fn final_return_mut(plan: &mut LogicalOperator) -> Option<&mut ReturnOp> {
 /// `input` with a column for each value in `maps`, the property maps of a MERGE of a path, that is
 /// another one each time it is worked out (`rand()`). The entry reads the column instead, so the
 /// match and the create of a row see one value. `row`, the names of the input, takes the columns'
-/// names. A value that reads anything but the row stays where it is. So does one that reads the
-/// row when the MERGE `sets` something, which the next row may read: that value is worked out
-/// for the match and again for the create.
+/// names. A value that reads anything but the row, or reads the row when the MERGE `sets`
+/// something, which the next row may read, stays where it is: only its random calls without an
+/// argument get a column. `parameter` writes the parameter that stands for a value in the pattern.
 ///
 /// # Errors
 ///
@@ -147,25 +147,33 @@ pub(super) fn hold_volatile_values<'a, E: 'a>(
     sets: bool,
     maps: impl Iterator<Item = &'a mut Vec<(String, E)>>,
     names: &GeneratedNames,
-    variable: impl Fn(String) -> E,
+    parameter: impl Fn(String) -> E,
     translate: impl Fn(&E) -> Result<LogicalExpression>,
 ) -> Result<LogicalOperator> {
     let mut projections = Vec::new();
     for (_, value) in maps.flatten() {
-        let expression = translate(value)?;
-        let mut read = HashSet::new();
-        crate::query::plan::collect_expression_variables(&expression, &mut read);
-        if crate::query::optimizer::stays_in_place(&expression)
-            && !crate::query::plan::has_subquery(&expression)
-            && read.is_subset(row)
-            && (read.is_empty() || !sets)
-        {
-            let name = names.next("_held_");
-            *value = variable(name.clone());
-            projections.push(Projection {
-                expression,
-                alias: Some(name),
-            });
+        let held = projections.len();
+        let mut hold = |part: &mut LogicalExpression| {
+            let mut read = HashSet::new();
+            crate::query::plan::collect_expression_variables(part, &mut read);
+            if crate::query::optimizer::stays_in_place(part)
+                && !crate::query::plan::has_subquery(part)
+                && read.is_subset(row)
+                && (read.is_empty() || !sets)
+            {
+                let name = names.next("_held_");
+                let expression = std::mem::replace(part, LogicalExpression::Variable(name.clone()));
+                projections.push(Projection {
+                    expression,
+                    alias: Some(name),
+                });
+            }
+        };
+        let mut expression = translate(value)?;
+        hold(&mut expression);
+        each_volatile_call(&mut expression, &mut hold);
+        if projections.len() > held {
+            *value = parameter(names.stand_in(expression));
         }
     }
     if projections.is_empty() {
@@ -178,6 +186,40 @@ pub(super) fn hold_volatile_values<'a, E: 'a>(
         pass_through_input: true,
         group_variables: Vec::new(),
     }))
+}
+
+/// Calls `take` with each call in `expression` of a function that gives another value each time,
+/// but not in the body of a list, which works it out for each item, or in a subquery. Nor with one
+/// that has an argument: it may raise, and stand in a branch that is not taken.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+fn each_volatile_call(
+    expression: &mut LogicalExpression,
+    take: &mut dyn FnMut(&mut LogicalExpression),
+) {
+    match expression {
+        LogicalExpression::FunctionCall {
+            callee: Callee::Builtin(function),
+            args,
+            ..
+        } if args.is_empty()
+            && function.volatility(0)
+                == grafeo_core::execution::operators::Volatility::Volatile =>
+        {
+            take(expression);
+        }
+        LogicalExpression::ListComprehension { list_expr, .. }
+        | LogicalExpression::ListPredicate { list_expr, .. } => each_volatile_call(list_expr, take),
+        LogicalExpression::Reduce { initial, list, .. } => {
+            each_volatile_call(initial, take);
+            each_volatile_call(list, take);
+        }
+        LogicalExpression::PatternComprehension { .. } => {}
+        _ => crate::query::limits::expression_children_mut(
+            expression,
+            &mut |child| each_volatile_call(child, take),
+            &mut |_| {},
+        ),
+    }
 }
 
 /// Gives the one CREATE of `branch`, the create branch of a MERGE of a path,
@@ -378,7 +420,11 @@ pub(crate) fn on_checked_rows(
                 if PatternElements::checked_by(&filter.predicate)
                     .is_some_and(|names| names.is_empty()) =>
             {
-                let unproven = clause.clone().unproven_in(&filter.input, row, matched);
+                let mut unproven = clause.clone().unproven_in(&filter.input, row, matched);
+                // One edge that a clause before it has matched matches nothing as a longer edge,
+                // as in a plain `MATCH`. One of the row is refused.
+                let own = PatternElements::matched_in(&filter.input, &unproven.edge_lists).edges;
+                unproven.edge_lists.retain(|name| !own.contains(name));
                 if unproven.is_empty() {
                     *filter.input
                 } else {
@@ -591,15 +637,16 @@ impl<'a> SubqueryKeys<'a> {
         if let Some(taken) = self.keys.iter().find(|taken| taken.identity == identity) {
             return LogicalExpression::Variable(taken.column.clone());
         }
-        self.column(key)
+        self.column(key, identity)
     }
 
     /// A new column computed from `expression`, also when another one is computed from the same
-    /// text: each `rand()` a clause writes is a number of its own.
-    fn column(&mut self, expression: LogicalExpression) -> LogicalExpression {
+    /// text: each `rand()` a clause writes is a number of its own. `identity` is empty where no
+    /// other expression looks for the column.
+    fn column(&mut self, expression: LogicalExpression, identity: String) -> LogicalExpression {
         let column = self.names.next("_key_");
         self.keys.push(SubqueryKey {
-            identity: self.names.identity(&expression),
+            identity,
             column: column.clone(),
             expression,
         });
@@ -764,7 +811,7 @@ pub(crate) fn grouped_subquery_reads(
         return HashSet::new();
     }
     let read = names_in_subqueries(expression, &|plan| {
-        let mut read = subplan_reads(plan)?;
+        let (mut read, _) = subplan_reads(plan)?;
         if read.iter().any(|name| kept(name)) {
             let unbound = unbound_reads(plan)?;
             read.retain(|name| kept(name) || unbound.contains(name));
@@ -998,14 +1045,47 @@ pub(crate) fn keep_columns(plan: LogicalOperator, kept: &[String]) -> (LogicalOp
 }
 
 /// What the projection of a WITH (`plan`, maybe under the filter of its WHERE)
-/// reads its rows from.
+/// reads its rows from, `None` where these may hold variables that no plan names.
 #[cfg(any(feature = "gql", feature = "cypher"))]
-pub(crate) fn with_input(plan: &LogicalOperator) -> Option<&LogicalOperator> {
+fn with_input(plan: &LogicalOperator) -> Option<&LogicalOperator> {
     match plan {
+        LogicalOperator::Project(project) if may_hold_other_names(&project.input) => None,
         LogicalOperator::Project(project) => Some(&project.input),
         LogicalOperator::Filter(filter) => with_input(&filter.input),
         _ => None,
     }
+}
+
+/// Checks a WHERE after the ORDER BY, SKIP or LIMIT of a WITH that does not pass on `left_out`.
+///
+/// # Errors
+///
+/// A subquery or pattern that names a variable in `left_out`: it would be a new variable there,
+/// which matches rows the statement does not mean.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn check_names_left_out(
+    predicate: &LogicalExpression,
+    left_out: &HashSet<String>,
+) -> Result<()> {
+    if left_out.is_empty() || !has_subquery(predicate) {
+        return Ok(());
+    }
+    let named = subquery_reads(predicate).unwrap_or_else(|| {
+        let mut names = HashSet::new();
+        expression_names(predicate, &mut names);
+        names
+    });
+    let shown = |name: &&String| !name.starts_with(HIDDEN_COLUMN);
+    let name = named.intersection(left_out).filter(shown).min();
+    name.map_or(Ok(()), |name| {
+        Err(Error::from(QueryError::new(
+            QueryErrorKind::Semantic,
+            format!(
+                "Undefined variable '{name}': the WITH before this WHERE does not pass it on. Add \
+                 it to the WITH, or put the WHERE before the ORDER BY, SKIP or LIMIT"
+            ),
+        )))
+    })
 }
 
 /// Lets the projection of a WITH (`plan`, as for [`with_input`]) pass on every
@@ -1064,10 +1144,7 @@ pub(crate) fn filter_keeping_input(
                 .collect()
         });
         if outside.as_ref().is_none_or(|outside| !outside.is_empty()) {
-            let bound = match &plan {
-                LogicalOperator::Project(project) => project.input.bound_variables(call_scope),
-                _ => None,
-            };
+            let bound = with_input(&plan).and_then(|input| input.bound_variables(call_scope));
             whole_input = bound.is_none();
             let bound = bound.unwrap_or_default();
             match outside {
@@ -1578,6 +1655,9 @@ pub(crate) struct GeneratedNames {
     returned: std::cell::RefCell<BTreeSet<String>>,
     /// What the statement quotes that can read like an expression (see [`quoted_names`]).
     quoted: HashSet<String>,
+    /// What was translated before the pattern it is written in, by the name of the parameter
+    /// that stands for it there (see [`Self::stand_in`]).
+    translated: std::cell::RefCell<std::collections::HashMap<String, LogicalExpression>>,
 }
 
 #[cfg(any(feature = "gql", feature = "cypher"))]
@@ -1590,7 +1670,22 @@ impl GeneratedNames {
             unnamed: std::cell::RefCell::default(),
             returned: std::cell::RefCell::default(),
             quoted: quoted_names(query),
+            translated: std::cell::RefCell::default(),
         }
+    }
+
+    /// The name of a parameter that stands for `translated` in a pattern. The statement does not
+    /// spell it.
+    pub(crate) fn stand_in(&self, translated: LogicalExpression) -> String {
+        let name = self.next("_translated_");
+        (self.translated.borrow_mut()).insert(name.clone(), translated);
+        name
+    }
+
+    /// The parameter `name`, or what it stands for (see [`Self::stand_in`]).
+    pub(crate) fn parameter(&self, name: &str) -> LogicalExpression {
+        let stands_for = self.translated.borrow().get(name).cloned();
+        stands_for.unwrap_or_else(|| LogicalExpression::Parameter(name.to_string()))
     }
 
     /// Whether the text of `expression` tells it from another one of the
@@ -1808,8 +1903,13 @@ impl GeneratedNames {
 #[cfg(any(feature = "gql", feature = "cypher"))]
 fn may_hold_other_names(plan: &LogicalOperator) -> bool {
     match plan {
-        LogicalOperator::CallProcedure(_) => true,
+        LogicalOperator::CallProcedure(call) => call.yield_items.is_none(),
+        LogicalOperator::Project(project) if !project.pass_through_input => false,
+        LogicalOperator::Aggregate(_) => false,
         LogicalOperator::ParameterScan(scan) => scan.columns.iter().any(|column| column == STAR),
+        LogicalOperator::Apply(apply) if apply.unit || !apply.added_columns().is_empty() => {
+            may_hold_other_names(&apply.input)
+        }
         _ => plan.children().into_iter().any(may_hold_other_names),
     }
 }
@@ -2733,11 +2833,12 @@ pub(crate) fn condition_reads(condition: &LogicalExpression, read: &mut HashSet<
 /// again is the optional part's own (LDBC IC5's `WITH forum, collect(friend)
 /// AS friends OPTIONAL MATCH (friend)<-...`), a subquery's import holds the
 /// variables it imports (`imports` for `WITH *`), and a shortest path holds
-/// its ends and its path. Where they are not known here, every variable bound
+/// its ends and its path. The columns of a procedure called without `YIELD`
+/// are not among them. Where they are not known here, every variable bound
 /// below `rows`.
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 fn row_variables(rows: &LogicalOperator, imports: Option<&HashSet<String>>) -> HashSet<String> {
-    rows.bound_variables(imports).unwrap_or_else(|| {
+    crate::query::optimizer::bound_names(rows, imports).unwrap_or_else(|| {
         let mut vars = HashSet::new();
         collect_operator_variables(rows, &mut vars);
         vars
@@ -3172,11 +3273,11 @@ fn values_before_the_clause(
         collect_expression_variables(value, &mut read);
         let whole = creates && apart(read);
         if whole && names_in_subqueries(value, &reads).is_some_and(apart) {
-            *value = columns.column(value.clone());
+            *value = columns.column(value.clone(), String::new());
         } else {
             let _ = visit_subqueries(value, &mut |subquery| {
                 if names_in_subqueries(subquery, &reads).is_some_and(apart) {
-                    *subquery = columns.column(subquery.clone());
+                    *subquery = columns.column(subquery.clone(), String::new());
                 }
                 Ok(())
             });
@@ -3278,6 +3379,17 @@ pub(crate) fn wrap_sort(input: LogicalOperator, keys: Vec<SortKey>) -> LogicalOp
         input: Box::new(input),
         passes_on: false,
     })
+}
+
+/// The column of a projected item and what an ORDER BY key that repeats the item's expression has
+/// (the aggregate's own name for an aggregate).
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) struct ProjectedColumn {
+    /// What tells its expression from another one.
+    pub(crate) identity: String,
+    pub(crate) name: String,
+    /// Whether the item has an alias, which names its column.
+    pub(crate) aliased: bool,
 }
 
 /// Wraps an operator with SKIP.

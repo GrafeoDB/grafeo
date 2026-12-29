@@ -7,13 +7,16 @@
 //!
 //! Better to catch these errors early than waste time executing a broken query.
 
-use crate::query::plan::{AggregateFunction, BuiltinFunction, Callee, JOINED_PATH, NamedGraph};
+use crate::query::optimizer::named_paths;
+use crate::query::plan::{AggregateFunction, BuiltinFunction, Callee, NamedGraph, joined_path};
 use crate::query::plan::{
     BinaryOp, CreateElement, ExpandOp, FilterOp, HIDDEN_COLUMN, LogicalExpression, LogicalOperator,
-    LogicalPlan, NodeScanOp, Projection, ReturnItem, ReturnOp, SortKey, TripleScanOp, UnaryOp,
+    LogicalPlan, NodeScanOp, Projection, ReturnItem, ReturnOp, ShortestPathCondition, SortKey,
+    TripleScanOp, UnaryOp,
 };
-use crate::query::plan::{PatternElements, has_subquery, subqueries};
-use crate::query::planner::lpg::subquery::{names_given, unbound_reads};
+use crate::query::plan::{PatternElements, has_subquery};
+use crate::query::planner::lpg::subquery::unbound_reads;
+use crate::query::sort_by_column::hiding_columns;
 use grafeo_common::types::{LogicalType, STAR};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use grafeo_common::utils::strings::{find_similar, format_suggestion};
@@ -35,6 +38,8 @@ fn binding_error_with_hint(message: impl Into<String>, hint: impl Into<String>) 
 enum Element {
     Node,
     Edge,
+    /// The edges of a longer edge (`-[e]->{1,3}`).
+    EdgeList,
     /// A path variable (`p = (a)-->(b)`).
     Path,
 }
@@ -183,13 +188,6 @@ fn undefined_variable_error(variable: &str, context: &BindingContext, suffix: &s
     })
 }
 
-/// Whether `name` is a plain word or a `*` in backquotes, as no name the translators make is.
-pub(crate) fn is_a_word(name: &str) -> bool {
-    name == "*"
-        || name.starts_with(char::is_alphabetic)
-            && name.chars().all(|c| c.is_alphanumeric() || c == '_')
-}
-
 /// The parts of a subquery body joined by `UNION` (under the `DISTINCT` of
 /// a plain `UNION`), or `None` for a body of one part.
 fn union_parts(plan: &LogicalOperator) -> Option<&[LogicalOperator]> {
@@ -264,16 +262,18 @@ pub struct BindingContext {
     /// The columns a `CALL { ... }` returns without an alias, by the text of
     /// their expression: a `*` stands for them, and no other clause names one.
     columns: HashSet<String>,
+    /// Whether a `CALL` without `YIELD` gave columns too: only the planner knows their names.
+    open: bool,
+    /// Whether an expression in the body of a list expression is checked while the row is `open`:
+    /// the planner finds a column of the `CALL` there, and refuses a name that is none.
+    open_body: bool,
 }
 
 impl BindingContext {
     /// Creates a new empty binding context.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            variables: IndexMap::new(),
-            columns: HashSet::new(),
-        }
+        Self::default()
     }
 
     /// Adds a variable to the context.
@@ -320,10 +320,10 @@ impl BindingContext {
     }
 }
 
-/// What a name is that a subquery reads and nothing in the statement binds.
+/// What a name is that a subquery reads and the row around it does not have.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnknownNames {
-    /// An error: a misspelled name.
+    /// An error: a misspelled name, or one given elsewhere.
     Refused,
     /// An unbound variable, as RDF languages have them.
     Unbound,
@@ -354,14 +354,14 @@ pub struct Binder {
     /// Whether a pattern's node or edge is one of those variables: a value
     /// that is neither is refused, so the bind depends on it.
     matches_a_parameter: bool,
-    /// What the `EXISTS`, `COUNT` and `VALUE` bodies bound so far read of the
-    /// row around them (see `check_subqueries_read_no_alias`).
-    read_by_subqueries: Vec<String>,
-    /// The names those bodies read that neither they nor the row had there, each with the error for
-    /// one that the statement has nowhere (see `check_unknown_names`).
-    unknown_in_subqueries: Vec<(String, Error)>,
-    /// What such a name is in the plan's language.
+    /// What a name out of a subquery's reach is in the plan's language.
     unknown_names: UnknownNames,
+    /// The columns of the RETURN whose sort keys are being checked: a pattern in a key may bind the
+    /// name of one that is no node or edge anew (`RETURN 1 AS b ORDER BY COUNT { (p)-->(b) }`).
+    sorted_columns: HashSet<String>,
+    /// Whether an expression is read for the patterns in it alone (see `check_elements_in`): its
+    /// other names may be unknown.
+    only_elements: bool,
 }
 
 impl Binder {
@@ -374,9 +374,9 @@ impl Binder {
             projects_a_parameter: false,
             typed_by_a_parameter: HashSet::new(),
             matches_a_parameter: false,
-            read_by_subqueries: Vec::new(),
-            unknown_in_subqueries: Vec::new(),
             unknown_names: UnknownNames::Refused,
+            sorted_columns: HashSet::new(),
+            only_elements: false,
         }
     }
 
@@ -425,30 +425,6 @@ impl Binder {
         }
     }
 
-    /// Refuses an alias of `given` that a subquery of the clause's items reads, whose names are the
-    /// ones after `start` in `read_by_subqueries`, unless the clause's `input` has that name, or
-    /// may have it: a `CALL` without `YIELD` does not tell its columns.
-    fn check_subqueries_read_no_alias(
-        &mut self,
-        input: &LogicalOperator,
-        given: &[GivenVariable],
-        start: usize,
-    ) -> Result<()> {
-        let read: HashSet<String> = self.read_by_subqueries.drain(start..).collect();
-        match given
-            .iter()
-            .map(|variable| &variable.info.name)
-            .find(|name| read.contains(*name) && !self.context.contains(name))
-        {
-            Some(name) if names_given(input, &mut HashSet::new()) => Err(undefined_variable_error(
-                name,
-                &self.context,
-                " in subquery",
-            )),
-            _ => Ok(()),
-        }
-    }
-
     /// Adds a variable an item gives to the scope (see [`given`](Self::given)).
     fn give(&mut self, given: GivenVariable) {
         if given.typed_by_a_parameter {
@@ -484,40 +460,28 @@ impl Binder {
     ///
     /// Returns an error if semantic validation fails.
     pub fn bind(&mut self, plan: &LogicalPlan) -> Result<BindingContext> {
-        self.unknown_in_subqueries.clear();
         self.bind_operator(&plan.root)?;
-        self.check_unknown_names(&plan.root)?;
         Ok(self.context.clone())
     }
 
-    /// Refuses the first name that the body of an `EXISTS`, `COUNT` or `VALUE` reads and no part of
-    /// the statement gives a variable: a misspelled one, which would be null. One given elsewhere,
-    /// out of the body's scope, is let through.
-    fn check_unknown_names(&mut self, plan: &LogicalOperator) -> Result<()> {
-        let unknown = std::mem::take(&mut self.unknown_in_subqueries);
-        let mut given = HashSet::new();
-        if unknown.is_empty() || !names_given(plan, &mut given) {
+    /// Refuses a name of `outside`, which a subquery reads of the row around it, that the row does
+    /// not have: it would be null. Beside a `CALL` without `YIELD` the planner refuses it.
+    fn check_names_outside(&self, outside: &HashSet<String>) -> Result<()> {
+        if self.context.open || self.unknown_names == UnknownNames::Unbound {
             return Ok(());
         }
-        match unknown.into_iter().find(|(name, _)| !given.contains(name)) {
-            Some((_, error)) => Err(error),
+        let known = |name: &str| {
+            self.context.contains(name)
+                || self.context.columns.contains(name)
+                || name.starts_with(HIDDEN_COLUMN)
+        };
+        match outside.iter().filter(|name| !known(name)).min() {
+            Some(name) => Err(undefined_variable_error(
+                name,
+                &self.context,
+                " in subquery",
+            )),
             None => Ok(()),
-        }
-    }
-
-    /// Notes the names of `outside`, which a body reads of the row around it, that nothing binds
-    /// there. Not those the translators make: they start with `_` or are no plain word.
-    fn note_unknown_names(&mut self, outside: &HashSet<String>) {
-        if self.unknown_names == UnknownNames::Unbound {
-            return;
-        }
-        let mut names: Vec<&String> = outside.iter().collect();
-        grafeo_common::utils::sorting::sort_rarely_by(&mut names, Ord::cmp);
-        for name in names {
-            if is_a_word(name) && !self.context.contains(name) {
-                let error = undefined_variable_error(name, &self.context, " in subquery");
-                self.unknown_in_subqueries.push((name.clone(), error));
-            }
         }
     }
 
@@ -552,7 +516,6 @@ impl Binder {
                 if !project.pass_through_input {
                     Self::check_unique_projection_names(&project.projections)?;
                 }
-                let subqueries = self.read_by_subqueries.len();
                 let mut given = Vec::with_capacity(project.projections.len());
                 let mut columns = HashSet::new();
                 for projection in &project.projections {
@@ -583,13 +546,15 @@ impl Binder {
                         });
                     }
                 }
-                self.check_subqueries_read_no_alias(&project.input, &given, subqueries)?;
                 // A projection that does not pass its input through (a WITH)
                 // ends the scope of what it leaves out: its rows hold only
                 // the projected columns.
                 if !project.pass_through_input {
+                    let open = self.context.open
+                        && (project.projections.iter()).any(|item| item.expression.is_star());
                     self.context = BindingContext {
                         columns,
+                        open,
                         ..BindingContext::new()
                     };
                 }
@@ -817,6 +782,7 @@ impl Binder {
             LogicalOperator::Union(union) => self.bind_branches(&union.inputs),
             LogicalOperator::LeftJoin(lj) => {
                 self.bind_join_inputs(&lj.left, &lj.right)?;
+                self.check_edge_lists(&PatternElements::of(&lj.right))?;
                 if let Some(ref cond) = lj.condition {
                     self.validate_expression(cond)?;
                 }
@@ -967,14 +933,8 @@ impl Binder {
                         " (target in shortestPath)",
                     ));
                 }
-                // The edge condition reads the candidate edge and the input row
-                if let Some(condition) = &sp.edge_condition {
-                    self.bind_element(&condition.variable, Element::Edge)?;
-                    self.validate_expression(&condition.predicate)?;
-                }
-                if let Some(edge_variable) = &sp.edge_variable {
-                    self.bind_element(edge_variable, Element::Edge)?;
-                }
+                let name = sp.edge_variable.as_ref();
+                self.bind_searched_edge(sp.edge_condition.as_ref(), name, sp.quantified)?;
                 // The edge patterns after the first, and the nodes between
                 for step in &sp.steps {
                     if let Some(condition) = &step.node_condition {
@@ -984,13 +944,8 @@ impl Binder {
                     if let Some(node_variable) = &step.node_variable {
                         self.bind_element(node_variable, Element::Node)?;
                     }
-                    if let Some(condition) = &step.edge_condition {
-                        self.bind_element(&condition.variable, Element::Edge)?;
-                        self.validate_expression(&condition.predicate)?;
-                    }
-                    if let Some(edge_variable) = &step.edge_variable {
-                        self.bind_element(edge_variable, Element::Edge)?;
-                    }
+                    let (condition, name) = (&step.edge_condition, &step.edge_variable);
+                    self.bind_searched_edge(condition.as_ref(), name.as_ref(), step.quantified)?;
                 }
                 // nodes(p) and edges(p) read these columns
                 for column in [
@@ -1237,6 +1192,7 @@ impl Binder {
                 };
                 let columns = apply.added_columns().into_iter().filter(nameless);
                 self.context.columns.extend(columns);
+                self.context.open |= bound.iter().any(|part| part.open);
 
                 // Register output columns so downstream operators can reference
                 // them. A column is a node or an edge when every part of the
@@ -1295,6 +1251,7 @@ impl Binder {
             }
             // Procedure calls: register yielded columns as variables for downstream operators
             LogicalOperator::CallProcedure(call) => {
+                self.context.open |= call.yield_items.is_none();
                 if let Some(yields) = &call.yield_items {
                     for item in yields {
                         let var_name = item.alias.as_deref().unwrap_or(&item.field_name);
@@ -1439,6 +1396,7 @@ impl Binder {
     /// kind (an UNWIND variable, a procedure result), is bound again.
     fn bind_element(&mut self, name: &str, element: Element) -> Result<()> {
         self.check_element(name, element)?;
+        self.sorted_columns.remove(name);
         self.context.add_variable(
             name.to_string(),
             VariableInfo {
@@ -1446,26 +1404,62 @@ impl Binder {
                 data_type: match element {
                     Element::Node => LogicalType::Node,
                     Element::Edge => LogicalType::Edge,
+                    Element::EdgeList => LogicalType::List(Box::new(LogicalType::Edge)),
                     Element::Path => LogicalType::Path,
                 },
                 is_node: element == Element::Node,
-                is_edge: element == Element::Edge,
+                is_edge: matches!(element, Element::Edge | Element::EdgeList),
             },
         );
         Ok(())
     }
 
+    /// Binds the `name` of an edge pattern of a path search, a list where it is `quantified`. The
+    /// `condition` reads one candidate edge, which may have that name, and the input row.
+    fn bind_searched_edge(
+        &mut self,
+        condition: Option<&ShortestPathCondition>,
+        name: Option<&String>,
+        quantified: bool,
+    ) -> Result<()> {
+        if let Some(condition) = condition {
+            self.in_a_scope(|binder| {
+                binder.bind_element(&condition.variable, Element::Edge)?;
+                binder.validate_expression(&condition.predicate)
+            })?;
+        }
+        let element = if quantified {
+            Element::EdgeList
+        } else {
+            Element::Edge
+        };
+        name.map_or(Ok(()), |name| self.bind_element(name, element))
+    }
+
     /// Checks that a bound `name` may hold `element` (see
     /// [`bind_element`](Self::bind_element)).
     fn check_element(&mut self, name: &str, element: Element) -> Result<()> {
-        if let Some(info) = self.context.get(name) {
+        if let Some(info) = self.context.get(name)
+            && (info.is_node || info.is_edge || !self.sorted_columns.contains(name))
+        {
             let conflict = match element {
+                // An empty list of edges, or one of nulls
+                Element::EdgeList
+                    if info.data_type == LogicalType::List(Box::new(LogicalType::Null)) =>
+                {
+                    None
+                }
                 Element::Node if info.is_edge => Some("is an edge, so it cannot also be a node"),
-                Element::Edge if info.is_node => Some("is a node, so it cannot also be an edge"),
+                Element::EdgeList if info.data_type == LogicalType::Edge => {
+                    Some("is an edge, so it cannot also be a list of edges")
+                }
+                Element::Edge | Element::EdgeList if info.is_node => {
+                    Some("is a node, so it cannot also be an edge")
+                }
                 Element::Node if holds_a_path(info) => {
                     Some("is a path, so it cannot also be a node")
                 }
-                Element::Edge if holds_a_path(info) => {
+                Element::Edge | Element::EdgeList if holds_a_path(info) => {
                     Some("is a path, so it cannot also be an edge")
                 }
                 Element::Path if info.is_node => Some("is a node, so it cannot also be a path"),
@@ -1473,7 +1467,7 @@ impl Binder {
                 Element::Node if holds_a_value(info) => {
                     Some("holds a value, so it cannot be a node")
                 }
-                Element::Edge if holds_a_value(info) => {
+                Element::Edge | Element::EdgeList if holds_a_value(info) => {
                     Some("holds a value, so it cannot be an edge")
                 }
                 Element::Path if holds_a_value(info) => {
@@ -1499,9 +1493,21 @@ impl Binder {
     /// hold one (see [`check_element`](Self::check_element)): of the row around it, and for the
     /// subqueries in `body`, of `body` too.
     fn check_elements_of(&mut self, body: &LogicalOperator) -> Result<()> {
-        let outside = self.context.clone();
-        let checked = self.bind_elements_of(body);
-        self.context = outside;
+        self.in_a_scope(|binder| binder.bind_elements_of(body))
+    }
+
+    /// Checks that the names an `OPTIONAL MATCH` or a `CALL` uses as longer edges may hold a
+    /// list of edges; in a plain `MATCH` one edge there matches nothing.
+    fn check_edge_lists(&mut self, elements: &PatternElements) -> Result<()> {
+        (elements.edge_lists.iter())
+            .try_for_each(|name| self.check_element(name, Element::EdgeList))
+    }
+
+    /// Runs `check`, and leaves the scope as it was.
+    fn in_a_scope(&mut self, check: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let outside = (self.context.clone(), self.sorted_columns.clone());
+        let checked = check(self);
+        (self.context, self.sorted_columns) = outside;
         checked
     }
 
@@ -1514,6 +1520,18 @@ impl Binder {
         for name in &elements.edges {
             self.bind_element(name, Element::Edge)?;
         }
+        for name in &elements.edge_lists {
+            self.bind_element(name, Element::EdgeList)?;
+        }
+        let mut paths = Vec::new();
+        named_paths(body, &mut paths);
+        for path in &paths {
+            // A path of the body hides a name that only the row has
+            if !elements.uses_name(path) {
+                self.context.remove_variable(path);
+            }
+            self.bind_element(path, Element::Path)?;
+        }
         self.check_subqueries_of(body)
     }
 
@@ -1521,16 +1539,24 @@ impl Binder {
     /// `op` and of what is below it; not of those in a `CALL`, which has a scope of its own.
     fn check_subqueries_of(&mut self, op: &LogicalOperator) -> Result<()> {
         for expression in op.expressions() {
-            if has_subquery(expression) {
-                for body in subqueries::bodies(expression) {
-                    self.check_elements_of(&body)?;
-                }
-            }
+            self.check_elements_in(expression)?;
+        }
+        if let LogicalOperator::Filter(filter) = op {
+            self.check_joined_path(&filter.predicate)?;
         }
         if let LogicalOperator::Apply(apply) = op {
             return self.check_subqueries_of(&apply.input);
         }
         (op.each_child()).try_for_each(|child| self.check_subqueries_of(child))
+    }
+
+    /// [`check_elements_of`](Self::check_elements_of) of the subqueries and the pattern
+    /// comprehensions in `expression`.
+    fn check_elements_in(&mut self, expression: &LogicalExpression) -> Result<()> {
+        let outer = std::mem::replace(&mut self.only_elements, true);
+        let checked = self.validate_expression(expression);
+        self.only_elements = outer;
+        checked
     }
 
     /// Binds the branches of a set operation, each in the scope the first one
@@ -1545,9 +1571,11 @@ impl Binder {
         let before = self.context.clone();
         let mut after: IndexMap<String, VariableInfo> = IndexMap::new();
         let mut columns = HashSet::new();
+        let mut open = false;
         for branch in branches {
             self.context = before.clone();
             self.bind_operator(branch)?;
+            open |= self.context.open;
             columns.extend(self.context.columns.iter().cloned());
             for (name, info) in &self.context.variables {
                 match after.get_mut(name) {
@@ -1566,6 +1594,8 @@ impl Binder {
         self.context = BindingContext {
             variables: after,
             columns,
+            open,
+            open_body: false,
         };
         Ok(())
     }
@@ -1598,13 +1628,12 @@ impl Binder {
         // be a list of relationships bound before (`WITH [r1, r2] AS rs MATCH
         // (a)-[rs*]->(b)`, TCK Match4 [8]).
         if let Some(ref edge_var) = expand.edge_variable {
-            let a_bound_list = !expand.binds_one_edge()
-                && self
-                    .context
-                    .get(edge_var)
-                    .is_some_and(|info| matches!(info.data_type, LogicalType::List(_)));
-            if !a_bound_list {
+            if expand.binds_one_edge() {
                 self.bind_element(edge_var, Element::Edge)?;
+            } else if !self.context.get(edge_var).is_some_and(|info| {
+                matches!(info.data_type, LogicalType::List(_) | LogicalType::Edge)
+            }) {
+                self.bind_element(edge_var, Element::EdgeList)?;
             }
         }
 
@@ -1653,23 +1682,22 @@ impl Binder {
         Ok(())
     }
 
+    /// Checks a bound name that a pattern gives its path, which `predicate` compares it with:
+    /// it must be able to hold one.
+    fn check_joined_path(&mut self, predicate: &LogicalExpression) -> Result<()> {
+        joined_path(predicate).map_or(Ok(()), |name| self.check_element(name, Element::Path))
+    }
+
     /// Binds a filter operator.
     fn bind_filter(&mut self, filter: &FilterOp) -> Result<()> {
         // First bind the input
         self.bind_operator(&filter.input)?;
 
-        // A path of a bound name: the name must be able to hold one
-        if let LogicalExpression::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } = &filter.predicate
-            && let (LogicalExpression::Variable(name), LogicalExpression::Variable(path)) =
-                (left.as_ref(), right.as_ref())
-            && path.starts_with(JOINED_PATH)
-        {
-            self.check_element(name, Element::Path)?;
+        // The check of a clause in a `CALL`: its pattern is above it, and binds the other names
+        if let Some(elements) = PatternElements::checked_by(&filter.predicate) {
+            return self.check_edge_lists(&elements);
         }
+        self.check_joined_path(&filter.predicate)?;
 
         // Validate the predicate expression
         self.validate_expression(&filter.predicate)?;
@@ -1690,40 +1718,30 @@ impl Binder {
         // First bind the input
         self.bind_operator(&ret.input)?;
 
-        let subqueries = self.read_by_subqueries.len();
-        // First the columns whose names are new, or of an element, then the hiding ones
         let mut given = Vec::with_capacity(ret.items.len());
-        let mut new = 0;
         for item in &ret.items {
             self.note_projected(&item.expression);
             self.validate_return_item(item)?;
             // A node or edge returned under an alias stays one, for a
             // subquery's caller (see the `Apply` arm of `bind_operator`).
             if let Some(alias) = &item.alias {
-                let column = self.given(alias, &item.expression);
-                let is_element = column.info.is_node || column.info.is_edge;
-                let hides = !is_element && self.context.contains(alias);
-                if hides {
-                    given.push(column);
-                } else {
-                    given.insert(new, column);
-                    new += 1;
-                }
+                given.push(self.given(alias, &item.expression));
             }
         }
-        self.check_subqueries_read_no_alias(&ret.input, &given[..new], subqueries)?;
-        // The aliases are visible to the ORDER BY above, beside the input
-        let mut given = given.into_iter();
-        for variable in given.by_ref().take(new) {
-            self.give(variable);
-        }
-        // A pattern in a key reads a column known as a node or an edge, else the variable
-        for key in keys {
-            self.validate_expression(&key.expression)?;
+        // The aliases are visible to the ORDER BY above, beside the input, and hide its names
+        if keys.iter().any(|key| has_subquery(&key.expression)) {
+            let mut names: Vec<String> = given.iter().map(|new| new.info.name.clone()).collect();
+            let hiding = hiding_columns(ret);
+            names.retain(|name| !self.context.contains(name) && !hiding.contains(&name.as_str()));
+            self.sorted_columns.extend(names);
         }
         for variable in given {
             self.give(variable);
         }
+        for key in keys {
+            self.validate_expression(&key.expression)?;
+        }
+        self.sorted_columns.clear();
 
         Ok(())
     }
@@ -1736,6 +1754,15 @@ impl Binder {
     /// Validates that an expression only references defined variables.
     fn validate_expression(&mut self, expr: &LogicalExpression) -> Result<()> {
         match expr {
+            LogicalExpression::Variable(_)
+            | LogicalExpression::Property { .. }
+            | LogicalExpression::Labels(_)
+            | LogicalExpression::Type(_)
+            | LogicalExpression::Id(_)
+                if self.only_elements =>
+            {
+                Ok(())
+            }
             LogicalExpression::Variable(name) => {
                 // STAR is a wildcard marker for RETURN *, expanded by the planner, which
                 // also finds the column of a call without YIELD
@@ -1743,17 +1770,13 @@ impl Binder {
                     return Ok(());
                 }
                 if !self.context.contains(name) && !self.context.columns.contains(name) {
-                    return Err(undefined_variable_error(name, &self.context, ""));
+                    return self.undefined(name, "");
                 }
                 Ok(())
             }
             LogicalExpression::Property { variable, property } => {
                 let Some(info) = self.context.get(variable) else {
-                    return Err(undefined_variable_error(
-                        variable,
-                        &self.context,
-                        " in property access",
-                    ));
+                    return self.undefined(variable, " in property access");
                 };
                 if holds_a_path(info) {
                     return Err(binding_error(format!(
@@ -1764,9 +1787,31 @@ impl Binder {
                 Ok(())
             }
             LogicalExpression::Literal(_) => Ok(()),
-            LogicalExpression::Binary { left, right, .. } => {
+            LogicalExpression::Binary { left, op, right } => {
                 self.validate_expression(left)?;
-                self.validate_expression(right)
+                self.validate_expression(right)?;
+                if *op == BinaryOp::SameElement
+                    && let (LogicalExpression::Variable(found), LogicalExpression::Variable(name)) =
+                        (left.as_ref(), right.as_ref())
+                    && let Some(found) = self.context.get(found)
+                {
+                    if !found.is_edge {
+                        self.check_element(name, Element::Node)?;
+                    } else if let Some(LogicalType::List(item)) =
+                        self.context.get(name).map(|info| &info.data_type)
+                    {
+                        // One that may be empty has no path
+                        if !matches!(**item, LogicalType::Null | LogicalType::Any) {
+                            return Err(binding_error(format!(
+                                "Variable '{name}' holds a list, so it cannot be the edge of a \
+                                 path search: a pattern without the search matches a list of edges"
+                            )));
+                        }
+                    } else {
+                        self.check_element(name, Element::Edge)?;
+                    }
+                }
+                Ok(())
             }
             // Its names are those of the clause above it, which are bound there.
             LogicalExpression::Unary {
@@ -1832,7 +1877,7 @@ impl Binder {
             | LogicalExpression::Type(var)
             | LogicalExpression::Id(var) => {
                 if !self.context.contains(var) {
-                    return Err(undefined_variable_error(var, &self.context, " in function"));
+                    return self.undefined(var, " in function");
                 }
                 Ok(())
             }
@@ -1861,31 +1906,30 @@ impl Binder {
             LogicalExpression::ExistsSubquery(subquery)
             | LogicalExpression::CountSubquery(subquery)
             | LogicalExpression::ValueSubquery(subquery) => {
-                // The body is not bound: only a name of it that is an alias of
-                // the clause around it, or unknown to the statement, is refused,
-                // and one its patterns use as what it is not
+                // The body is not bound: only a name it reads and cannot reach is refused, and
+                // one its patterns use as what it is not
                 self.check_elements_of(subquery)?;
-                let outside = unbound_reads(subquery).unwrap_or_default();
-                self.note_unknown_names(&outside);
-                self.read_by_subqueries.extend(outside);
-                Ok(())
+                if self.only_elements {
+                    return Ok(());
+                }
+                self.check_names_outside(&unbound_reads(subquery).unwrap_or_default())
             }
+            // The projection (`f.name`) reads the names of the pattern, `f` in `(p)-[:KNOWS]->(f)`
             LogicalExpression::PatternComprehension {
                 subplan,
                 projection,
-            } => {
-                // Bind the subplan to register pattern variables (e.g., `f` in `(p)-[:KNOWS]->(f)`)
-                self.bind_operator(subplan)?;
-                // Now validate the projection expression (e.g., `f.name`)
-                self.validate_expression(projection)
-            }
+            } => self.in_a_scope(|binder| {
+                if binder.only_elements {
+                    binder.bind_elements_of(subplan)?;
+                } else {
+                    binder.check_elements_of(subplan)?;
+                    binder.bind_operator(subplan)?;
+                }
+                binder.validate_expression(projection)
+            }),
             LogicalExpression::MapProjection { base, entries } => {
-                if !self.context.contains(base) {
-                    return Err(undefined_variable_error(
-                        base,
-                        &self.context,
-                        " in map projection",
-                    ));
+                if !self.only_elements && !self.context.contains(base) {
+                    return self.undefined(base, " in map projection");
                 }
                 for entry in entries {
                     if let crate::query::plan::MapProjectionEntry::LiteralEntry(_, expr) = entry {
@@ -1908,6 +1952,14 @@ impl Binder {
         }
     }
 
+    /// Refuses `name`, which the row does not have, unless the planner has to look for it.
+    fn undefined(&self, name: &str, place: &str) -> Result<()> {
+        if self.context.open_body {
+            return Ok(());
+        }
+        Err(undefined_variable_error(name, &self.context, place))
+    }
+
     /// Validates `expressions`, which read the variables `locals` of their list expression
     /// beside, and before, the ones in scope.
     fn validate_with_locals<'e, const N: usize>(
@@ -1927,14 +1979,11 @@ impl Binder {
                 },
             );
         }
-        let subqueries = self.read_by_subqueries.len();
+        let around = std::mem::replace(&mut self.context.open_body, self.context.open);
         for expression in expressions {
             self.validate_expression(expression)?;
         }
-        // A subquery in the body reads a local before an alias of that name
-        let read = self.read_by_subqueries.split_off(subqueries);
-        self.read_by_subqueries
-            .extend(read.into_iter().filter(|name| !locals.contains(&name)));
+        self.context.open_body = around;
         for (name, hidden) in locals.into_iter().zip(hidden) {
             match hidden {
                 Some(info) => self.context.add_variable(name.clone(), info),
@@ -2141,6 +2190,7 @@ impl Binder {
             self.context.add_variable(name, info);
         }
         self.context.columns.extend(since.columns);
+        self.context.open |= since.open;
     }
 
     /// Binds an aggregate operator.

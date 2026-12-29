@@ -484,7 +484,8 @@ impl<'d> GraphQLTranslator<'d> {
         // Root field name is the type/label to scan
         let field = selected.field;
         let label = capitalize_first(&field.name);
-        let var = self.var_gen.next();
+        // No alias of a field can be this name, and hide the node from the `orderBy`
+        let var = format!("{}.", self.var_gen.next());
 
         // Start with a node scan using the field name as the label
         let mut plan = LogicalOperator::NodeScan(NodeScanOp {

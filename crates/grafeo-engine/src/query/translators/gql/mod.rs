@@ -14,16 +14,16 @@ use std::collections::{HashMap, HashSet};
 use self::row_names::RowNames;
 use super::common::{
     CallImports, GeneratedNames, SubqueryKeys, add_write_clause, build_left_join_with_predicates,
-    call_imports, check_branch_columns, collect_expression_variables, combine_with_and,
-    comma_part_join_variables, comma_part_reads_earlier_rows, concatenation, condition_reads,
-    expand_subquery_return_star, grouped_subquery_reads, has_all_labels, is_aggregate_function,
-    is_binary_set_function, join_and_conjuncts, no_result, on_checked_rows, optional_join,
-    push_set_property, split_conjuncts, subquery_reads, with_imports, wrap_distinct, wrap_filter,
-    wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    call_imports, check_branch_columns, check_names_left_out, collect_expression_variables,
+    combine_with_and, comma_part_join_variables, comma_part_reads_earlier_rows, concatenation,
+    condition_reads, expand_subquery_return_star, grouped_subquery_reads, has_all_labels,
+    is_aggregate_function, is_binary_set_function, join_and_conjuncts, no_result, on_checked_rows,
+    optional_join, push_set_property, split_conjuncts, subquery_reads, with_imports, wrap_distinct,
+    wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::pattern_conditions::PatternConditions;
 use crate::query::group_variables;
-use crate::query::optimizer::{bound_names, cannot_raise, held_in_place, stays_in_place};
+use crate::query::optimizer::{bound_names, cannot_raise, held_in_place, same, stays_in_place};
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
     CallProcedureOp, Callee, CountExpr, CreateElement, CreateOp, DeleteOp, DistinctColumns,
@@ -37,6 +37,7 @@ use crate::query::plan::{
 #[cfg(test)]
 use crate::query::plan::{FilterOp, LimitOp, SkipOp};
 use crate::query::planner::lpg::subquery::expression_names;
+use crate::query::sort_by_column::{hiding_columns, read_new_columns, reads_a_hiding_column};
 use grafeo_adapters::query::gql::{self, ast};
 use grafeo_common::types::{STAR, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -137,9 +138,6 @@ struct GqlTranslator {
     call_imports: CallImports,
     /// The conditions in the patterns of the MATCH being translated.
     pattern_conditions: PatternConditions,
-    /// The conditions translated before their pattern is, each by the name of
-    /// the parameter that stands for it there (see [`Self::standing_for`]).
-    translated: std::cell::RefCell<HashMap<String, LogicalExpression>>,
     /// Whether the body being translated is that of a `CALL` without a scope
     /// clause, whose paths are its own (see `free_path_names`).
     in_bare_call: std::cell::Cell<bool>,
@@ -238,7 +236,11 @@ fn return_as_with(plan: LogicalOperator, names: &GeneratedNames) -> LogicalOpera
                     }
                 }
                 input => {
-                    sort.input = Box::new(return_as_with(input, names));
+                    let input = return_as_with(input, names);
+                    if asks {
+                        sort.keys = read_new_columns(&input, sort.keys, false);
+                    }
+                    sort.input = Box::new(input);
                     LogicalOperator::Sort(sort)
                 }
             }
@@ -526,7 +528,7 @@ fn keys_before_return(keys: &[SortKey], ret: &ReturnOp) -> Option<Vec<SortKey>> 
     if ret.distinct || plan::reads_a_record(keys, ret) {
         return None;
     }
-    let hiding = crate::query::sort_by_column::hiding_columns(ret);
+    let hiding = hiding_columns(ret);
     let aliases: Vec<(String, LogicalExpression)> = ret
         .items
         .iter()
@@ -551,7 +553,9 @@ fn keys_before_return(keys: &[SortKey], ret: &ReturnOp) -> Option<Vec<SortKey>> 
             let mut read = HashSet::new();
             collect_expression_variables(&key.expression, &mut read);
             let in_subqueries = subquery_reads(&key.expression)?;
+            // The second is the name of an item without an alias over an aggregate
             if hiding.iter().any(|name| read.contains(*name))
+                || reads_a_hiding_column(ret, key)
                 || volatile.iter().any(|name| read.contains(*name))
                 || in_subqueries.iter().any(is_alias)
             {
@@ -755,7 +759,6 @@ impl GqlTranslator {
             names: GeneratedNames::new(query),
             call_imports: CallImports::default(),
             pattern_conditions: PatternConditions::default(),
-            translated: std::cell::RefCell::default(),
             in_bare_call: std::cell::Cell::new(false),
             sort_scope: std::cell::RefCell::new(None),
             group_variables_as_paths: false,
@@ -1055,6 +1058,8 @@ impl GqlTranslator {
             // pattern a WHERE right after it belongs to
             let mut after_optional_match = false;
             let mut after_with = false;
+            // What the last WITH leaves out, while only its ORDER BY, page and WHERE follow
+            let mut left_out = HashSet::new();
             for clause in &query.ordered_clauses {
                 // A clause may walk the plan below it recursively (the
                 // variables it binds): stop before that is too deep.
@@ -1074,6 +1079,11 @@ impl GqlTranslator {
                 // a LET right after one hands it on.
                 let sort_scope = self.sort_scope.take();
                 let mut handed_on = None;
+                match clause {
+                    ast::QueryClause::OrderByAndPage(_) => {}
+                    ast::QueryClause::Filter(filter) if !filter.filter => {}
+                    _ => left_out.clear(),
+                }
                 match clause {
                     ast::QueryClause::Match(match_clause) if match_clause.optional => {
                         plan = self.translate_optional_match(match_clause, plan)?;
@@ -1122,7 +1132,7 @@ impl GqlTranslator {
                         })?;
                     }
                     ast::QueryClause::With(with_clause) => {
-                        (plan, with_columns) = self.apply_with(plan, with_clause)?;
+                        (plan, with_columns, left_out) = self.apply_with(plan, with_clause)?;
                     }
                     ast::QueryClause::InlineCall {
                         subquery,
@@ -1165,8 +1175,13 @@ impl GqlTranslator {
                     // A WHERE right after an OPTIONAL MATCH is part of it and
                     // keeps the rows without a match; a FILTER, and a WHERE
                     // anywhere else, filters the rows so far.
+                    ast::QueryClause::Filter(filter) if after_optional_match => {
+                        plan = self.apply_statement_where(plan, filter, true)?;
+                    }
                     ast::QueryClause::Filter(filter) => {
-                        plan = self.apply_statement_where(plan, filter, after_optional_match)?;
+                        let predicate = self.translate_expression(&filter.expression)?;
+                        check_names_left_out(&predicate, &left_out)?;
+                        plan = wrap_filter(plan, predicate);
                     }
                     ast::QueryClause::OrderByAndPage(page) => {
                         plan = self.apply_order_by_and_page(plan, page, sort_scope.as_ref())?;
@@ -1249,7 +1264,7 @@ impl GqlTranslator {
         {
             for with_clause in &query.with_clauses {
                 plan = with_its_columns(plan, with_columns);
-                (plan, with_columns) = self.apply_with(plan, with_clause)?;
+                (plan, with_columns, _) = self.apply_with(plan, with_clause)?;
             }
         }
 
@@ -1431,7 +1446,7 @@ impl GqlTranslator {
             if let Some(order_by) = &return_order_by {
                 let keys =
                     self.projected_sort_keys(order_by, &return_items, "RETURN", true, Some(&plan))?;
-                let keys = crate::query::sort_by_column::read_new_columns(&plan, keys, true);
+                let keys = read_new_columns(&plan, keys, true);
                 plan = wrap_sort(plan, keys);
             }
         } else {
@@ -1485,7 +1500,6 @@ impl GqlTranslator {
                         })
                         .collect::<Result<Vec<_>>>()?,
                 };
-                let keys = crate::query::sort_by_column::read_new_columns(&plan, keys, false);
                 plan = wrap_sort(plan, keys);
             }
         }
@@ -1811,20 +1825,30 @@ impl GqlTranslator {
         match_clause: &ast::MatchClause,
         initial_input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
-        let parts = match_clause.patterns.iter().map(|part| {
-            let mut elements = Self::pattern_variables(&part.pattern);
-            elements.extend(part.alias.clone());
+        let patterns = &match_clause.patterns;
+        let names: Vec<HashSet<String>> = patterns
+            .iter()
+            .map(|part| Self::pattern_variables(&part.pattern))
+            .collect();
+        // A path is an element that a condition may name, but none that joins parts.
+        let parts = pattern::hold_conditions(match_clause).then(|| {
+            let mut elements = names.clone();
+            for (elements, part) in elements.iter_mut().zip(patterns) {
+                elements.extend(part.alias.clone());
+            }
             elements
         });
         self.pattern_conditions.within(parts, || {
-            self.translate_match_patterns(match_clause, initial_input)
+            self.translate_match_patterns(match_clause, names, initial_input)
         })
     }
 
-    /// The patterns of [`Self::translate_match_with_input`].
+    /// The patterns of [`Self::translate_match_with_input`], with the variables
+    /// that each names.
     fn translate_match_patterns(
         &self,
         match_clause: &ast::MatchClause,
+        mut pattern_vars: Vec<HashSet<String>>,
         initial_input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         pattern::check_bounded_patterns(match_clause)?;
@@ -1864,6 +1888,9 @@ impl GqlTranslator {
         let match_clause =
             if different_edges || match_clause.patterns.iter().any(keeps_different_edges) {
                 named_edges = pattern::with_named_edges(match_clause, &self.names);
+                pattern_vars = (named_edges.patterns.iter())
+                    .map(|part| Self::pattern_variables(&part.pattern))
+                    .collect();
                 &named_edges
             } else {
                 match_clause
@@ -1900,13 +1927,6 @@ impl GqlTranslator {
                 }
             }
         };
-
-        // Collect variables for each pattern to detect shared variables
-        let pattern_vars: Vec<HashSet<String>> = match_clause
-            .patterns
-            .iter()
-            .map(|ap| Self::pattern_variables(&ap.pattern))
-            .collect();
 
         // The variables the input binds, those of the outer row for a
         // subquery's `WITH *` included (none when they are not known here)
@@ -2268,16 +2288,19 @@ impl GqlTranslator {
 
     /// Applies a WITH clause to `plan`: its projection (or aggregation), the
     /// LET bindings attached to it, its WHERE and DISTINCT. The clauses after
-    /// it read the rows it passes on.
+    /// it read the rows it passes on. With it come the WITH's columns, when its
+    /// rows still hold others for an ORDER BY, and the variables it leaves out,
+    /// for one that does not aggregate.
     fn apply_with(
         &self,
         mut plan: LogicalOperator,
         with_clause: &ast::WithClause,
-    ) -> Result<(LogicalOperator, Option<Vec<String>>)> {
+    ) -> Result<(LogicalOperator, Option<Vec<String>>, HashSet<String>)> {
         // Whether the WITH groups its rows by aggregates; its WHERE is then
         // split around the Aggregate
         let mut has_aggregates = false;
         let mut with_columns = None;
+        let mut left_out = HashSet::new();
         if !with_clause.is_wildcard {
             if with_clause.items.iter().any(|item| {
                 item.alias.is_none() && !matches!(item.expression, ast::Expression::Variable(_))
@@ -2432,6 +2455,7 @@ impl GqlTranslator {
                     plan = wrap_filter(plan, filter_pred);
                 }
             } else {
+                let bound = bound_names(&plan, self.call_scope.borrow().as_ref());
                 let missing = self.call_imports.left_out(&projected);
                 let projections: Vec<Projection> = items
                     .iter()
@@ -2453,6 +2477,10 @@ impl GqlTranslator {
                     missing,
                     false,
                 );
+                let columns = plan.bound_variables(self.call_scope.borrow().as_ref());
+                if let (Some(bound), Some(columns)) = (bound, columns) {
+                    left_out = &bound - &columns;
+                }
             }
         }
         // WITH * skips projection: all variables pass through unchanged
@@ -2485,7 +2513,7 @@ impl GqlTranslator {
                 wrap_distinct(plan)
             };
         }
-        Ok((plan, with_columns))
+        Ok((plan, with_columns, left_out))
     }
 
     /// Applies an `<order by and page statement>` before the result statement
@@ -2504,11 +2532,7 @@ impl GqlTranslator {
                 // input variables a key reads for the sort.
                 Some(scope) => {
                     let keys = self.sort_keys_after_with(order_by, scope, &plan)?;
-                    let keys = crate::query::sort_by_column::read_new_columns(
-                        &plan,
-                        keys,
-                        scope.aggregating,
-                    );
+                    let keys = read_new_columns(&plan, keys, scope.aggregating);
                     if scope.aggregating || scope.distinct {
                         wrap_sort(plan, keys)
                     } else {
@@ -2530,7 +2554,7 @@ impl GqlTranslator {
                         .iter()
                         .map(|item| self.translate_sort_key(item))
                         .collect::<Result<Vec<_>>>()?;
-                    let keys = crate::query::sort_by_column::read_new_columns(&plan, keys, false);
+                    let keys = read_new_columns(&plan, keys, false);
                     wrap_sort(plan, keys)
                 }
             };
@@ -3285,11 +3309,7 @@ impl GqlTranslator {
         };
         let mut conditions = Vec::new();
         if let Some(name) = bound_edge {
-            conditions.push(LogicalExpression::Binary {
-                left: Box::new(LogicalExpression::Id(candidate.clone())),
-                op: BinaryOp::Eq,
-                right: Box::new(LogicalExpression::Id(name.clone())),
-            });
+            conditions.push(same(&candidate, name.clone()));
         }
         if !edge.properties.is_empty() {
             conditions.push(self.build_property_predicate(&candidate, &edge.properties)?);
@@ -3331,11 +3351,7 @@ impl GqlTranslator {
         };
         let mut conditions = Vec::new();
         if let Some(name) = bound_node {
-            conditions.push(LogicalExpression::Binary {
-                left: Box::new(LogicalExpression::Id(candidate.clone())),
-                op: BinaryOp::Eq,
-                right: Box::new(LogicalExpression::Id(name.clone())),
-            });
+            conditions.push(same(&candidate, name.clone()));
         }
         conditions.extend(has_all_labels(&candidate, &node.labels));
         if let Some(label_expression) = &node.label_expression {
@@ -4809,11 +4825,7 @@ impl GqlTranslator {
 
     /// The parameter that stands for `translated` in a pattern.
     fn stand_in(&self, translated: LogicalExpression) -> ast::Expression {
-        let name = self.names.next("_translated_");
-        self.translated
-            .borrow_mut()
-            .insert(name.clone(), translated);
-        ast::Expression::Parameter(name)
+        ast::Expression::Parameter(self.names.stand_in(translated))
     }
 
     /// Translates a data-modifying statement of one clause (a lone `INSERT`

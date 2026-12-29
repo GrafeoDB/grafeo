@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use grafeo_common::types::{STAR, Value};
 
+use super::cycles::calls_without_yield;
 use crate::query::group_variables::Uses;
 use crate::query::limits::{
     Node, expression_children, expression_children_mut, names_bound_inside, operator_expressions,
@@ -111,6 +112,9 @@ struct Unread {
     edges: HashSet<String>,
     /// Paths of repeated edges.
     paths: HashSet<String>,
+    /// Whether the lists of longer parts keep their names, for a constant: beside a CALL without
+    /// YIELD the planner refuses such a name in a subquery.
+    keep_names: bool,
 }
 
 impl Unread {
@@ -123,6 +127,7 @@ impl Unread {
         let mut made = HashSet::new();
         let mut edges = HashSet::new();
         let mut paths = HashSet::new();
+        let keep = calls_without_yield(root);
         let mut known = true;
         walk(Node::Operator(root), true, &mut |node, all_read| {
             match node {
@@ -161,7 +166,7 @@ impl Unread {
                             );
                         }
                         LogicalOperator::Expand(expand) if expand.quantified && !all_read => {
-                            edges.extend(expand.edge_variable.as_deref());
+                            edges.extend(expand.edge_variable.as_deref().filter(|_| !keep));
                             paths.extend(expand.path_alias.as_deref());
                         }
                         _ => {}
@@ -193,6 +198,7 @@ impl Unread {
                 .collect(),
             edges: once(edges),
             paths: once(paths),
+            keep_names: keep,
         };
         (!(unread.lists.is_empty() && unread.edges.is_empty() && unread.paths.is_empty()))
             .then_some(unread)
@@ -201,6 +207,13 @@ impl Unread {
     /// Takes the names out of the plan `op`.
     fn drop_from(&self, op: &mut LogicalOperator) {
         match op {
+            LogicalOperator::Project(part) if self.keep_names && !part.pass_through_input => {
+                for list in &mut part.projections {
+                    if (list.alias.as_ref()).is_some_and(|name| self.lists.contains(name)) {
+                        list.expression = LogicalExpression::Literal(Value::Bool(true));
+                    }
+                }
+            }
             LogicalOperator::Project(project) => {
                 let lists = &self.lists;
                 let dropped = |name: Option<&String>| name.is_some_and(|name| lists.contains(name));
@@ -273,13 +286,16 @@ impl Unread {
 }
 
 /// How often `project` spells `name` to give that column, or to pass it on: another value of it
-/// that reads the name counts for a reader.
+/// that reads the name counts for a reader, and so does the constant that is left of a list.
 fn spelled_by(project: &ProjectOp, name: &str) -> usize {
     project
         .projections
         .iter()
         .filter(|projection| projection.alias.as_deref() == Some(name))
-        .map(|projection| 1 + usize::from(is_variable(&projection.expression, name)))
+        .map(|projection| match &projection.expression {
+            LogicalExpression::Literal(Value::Bool(true)) => 0,
+            expression => 1 + usize::from(is_variable(expression, name)),
+        })
         .sum()
 }
 

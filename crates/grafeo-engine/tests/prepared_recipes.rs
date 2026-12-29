@@ -803,8 +803,8 @@ const SORTED_PROJECTIONS: [&str; 12] = [
     "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId ORDER BY m.creationDate DESC LIMIT $n",
     "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m, m.id AS id, m.creationDate AS created ORDER BY created SKIP $s LIMIT $n",
     "MATCH (:Person {id: $personId})<-[h:HAS_CREATOR]-(m:Message) RETURN h, m.id ORDER BY m.missing, m.creationDate LIMIT $n",
-    // The column hides the variable of the key.
-    "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS m ORDER BY m.creationDate LIMIT $n",
+    // The key repeats a column that hides its variable.
+    "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.creationDate AS m ORDER BY m.creationDate LIMIT $n",
     // Renamed names, and swapped ones, where the key reads a column that hides a variable: a
     // computed key, which no recipe covers.
     "MATCH (p:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) WITH m AS message, p AS writer ORDER BY message.creationDate LIMIT $n RETURN message.id AS id, writer.firstName AS name",

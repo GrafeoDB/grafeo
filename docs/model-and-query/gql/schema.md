@@ -168,6 +168,10 @@ DROP EDGE TYPE KNOWS
 DROP NODE TYPE IF EXISTS Person
 ```
 
+A node type that a [constraint](#constraints) is on is not dropped: drop the constraint first. The same holds for the
+statements that take such a type along: `DROP GRAPH TYPE`, SQL/PGQ's `DROP PROPERTY GRAPH`, and a `CREATE OR REPLACE
+PROPERTY GRAPH` that leaves its table out.
+
 ## Graph Types
 
 Graph types define which node and edge types a graph can contain.
@@ -355,7 +359,7 @@ CREATE CONSTRAINT person_key FOR (p:Person) ON (p.firstName, p.lastName) NODE KE
 - **Changeable**: a key property may be updated to values no other node holds; an update to a key another node holds fails. Deleting a node, or removing the label from it, frees its key.
 - **Checked at each write**: a key is checked as each property is written, not at the end of the statement, so two nodes cannot swap their keys in one `SET`. Move one of them to a free value first.
 - **By label**: a node is held to the key when it has the label, whatever other labels it has. A label may have more than one key, and each holds.
-- **Per graph**: the constraint belongs to the database and applies in every graph, those created later included, but each graph has its own keys: the same key may be used once in each graph.
+- **Per graph**: the constraint applies in every graph of the [schema](../../operate/catalog-hierarchy.md) it was made in, those created later included, or in every graph outside the schemas when it was made there. Each graph has its own keys: the same key may be used once in each graph.
 - **Concurrent writers**: of two open transactions that write the same key, the second write fails with a write conflict (GQLSTATUS `40000`) right away, without waiting for the first to commit.
 
 A write that breaks a key fails with `GRAFEO-V001`, and nothing of the statement is kept. Like `UNIQUE`, a node key builds an index on its first property, which lookups that name that property use (see below).
@@ -388,7 +392,7 @@ A constraint over data that already breaks it is refused with `GRAFEO-V001`, nam
 
 The index takes the constraint's name, when it was given one that no other index has. `DROP CONSTRAINT` leaves the index and says so, and `DROP INDEX` removes it. A constraint without its index still holds: it reads the label to check each write.
 
-Give a constraint a name after `CREATE CONSTRAINT`; one created without a name is named after its label, properties and kind, such as `Person_email_unique`. A name can be used once: `CREATE CONSTRAINT IF NOT EXISTS name ...` does nothing when the name is taken. `SHOW CONSTRAINTS` lists the constraints with their name, kind, label and properties.
+Give a constraint a name after `CREATE CONSTRAINT`; one created without a name is named after its label, properties and kind, such as `Person_email_unique`. A name can be used once in each schema, and once outside them: `CREATE CONSTRAINT IF NOT EXISTS name ...` does nothing when the name is taken. `SHOW CONSTRAINTS` lists the constraints of the current schema with their name, kind, label and properties, and `DROP CONSTRAINT` drops one of them.
 
 ```sql
 SHOW CONSTRAINTS

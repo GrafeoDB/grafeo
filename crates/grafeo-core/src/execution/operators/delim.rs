@@ -8,10 +8,11 @@
 //! outer row holds. [`DelimValuesOperator`] gives those values to the
 //! subquery's plan, [`DelimReplayOperator`] gives the left rows to the join.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use grafeo_common::types::{LogicalType, Value};
+use grafeo_common::utils::hash::FxHashSet;
 use parking_lot::Mutex;
 
 use super::{DataChunk, HashKey, Operator, OperatorResult};
@@ -67,7 +68,7 @@ impl DelimBuffer {
             return Ok(());
         }
         // By the key the join looks its rows up with.
-        let mut seen: HashSet<HashKey> = HashSet::new();
+        let mut seen: FxHashSet<HashKey> = FxHashSet::default();
         let mut builder: Option<Vec<ValueVector>> = None;
         let mut distinct = Vec::new();
         let mut kept: usize = 0;

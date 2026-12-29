@@ -131,6 +131,22 @@ const QUERIES: &[&str] = &[
     "MATCH (n:C) RETURN n AS m, n.content AS content ORDER BY m._id DESC LIMIT 2",
     "MATCH (n:C) RETURN n AS m, n.content AS content ORDER BY -m._id LIMIT 2",
     "MATCH (:C)-[r:REPLY]->(:P) RETURN r AS e, r.w AS w ORDER BY e._source DESC LIMIT 2",
+    // a key that reads something of a column that hides a variable: a node, an edge, maps with and
+    // without the key, one of unknown values, and one beside an item that the key repeats
+    "MATCH (m:C)-[:REPLY]->(p:P) RETURN m AS p, m.content AS content ORDER BY p.length, p.id LIMIT 3",
+    "MATCH (m:C)-[:REPLY]->(p:P) RETURN m AS p, m.content AS content ORDER BY -p.length, p.id LIMIT 3",
+    "MATCH (m:C)-[r:REPLY]->(p:P) RETURN r AS p, m.content AS content ORDER BY p.w DESC LIMIT 3",
+    "MATCH (m:C)-[:REPLY]->(p:P) RETURN {k: m.id} AS p, m.content AS content ORDER BY p.k DESC LIMIT 3",
+    "MATCH (m:C)-[:REPLY]->(p:P) RETURN {x: 1} AS p, m.content AS content ORDER BY p.k, m.id LIMIT 3",
+    "MATCH (m:C)-[:REPLY]->(p:P) UNWIND [{k: m.id}, null] AS x \
+     RETURN x AS p, m.content AS content ORDER BY p.k DESC LIMIT 3",
+    "MATCH (m:C)-[:REPLY]->(p:P) RETURN p.name AS p, m.content AS content, m.id AS id \
+     ORDER BY p.name, id LIMIT 3",
+    "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content, p.name AS name \
+     ORDER BY toUpper(p.name), p LIMIT 3",
+    // the same where a value has nothing for the key, an error with the rule and without it
+    "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY p.name LIMIT 3",
+    "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY -p.age LIMIT 3",
     // an item that raises fails as it does without the rule
     "MATCH (m:C) RETURN m.id AS id, m.length / 0 AS broken, m.content AS content ORDER BY id LIMIT 3",
     // one of a row the limit drops, under a key that is not returned
@@ -481,6 +497,10 @@ fn the_plan_defers_only_what_it_may() {
         "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY toLower(p) LIMIT 3",
         "MATCH (m:C)-[:REPLY]->(p:P) RETURN m AS p, m.content AS content ORDER BY -p.length LIMIT 3",
         "MATCH (m:C)-[:REPLY]->(p:P) RETURN {k: m.length} AS p, m.content AS content ORDER BY -p.k LIMIT 3",
+        // or something of it, whether that is known to be there or checked in each row
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m AS p, m.content AS content ORDER BY p.length LIMIT 3",
+        "MATCH (m:C)-[r:REPLY]->(p:P) RETURN r AS p, m.content AS content ORDER BY p.w LIMIT 3",
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN {k: m.length} AS p, m.content AS content ORDER BY p.k LIMIT 3",
         // a key that is not returned (#890), of a node and of an edge, and items without a name
         "MATCH (m:C) RETURN m.content AS content ORDER BY m.created LIMIT 3",
         "MATCH (m:C) RETURN m.content ORDER BY m.created DESC, m.id LIMIT 3",
@@ -505,11 +525,10 @@ fn the_plan_defers_only_what_it_may() {
         "MATCH (m:C) RETURN m.id AS id ORDER BY id LIMIT 3",
         "MATCH (n:C) RETURN n AS m, n.content AS content ORDER BY m._id LIMIT 3",
         "MATCH (m:C) RETURN m.id AS id, m.content AS content ORDER BY id",
-        // a property of a column that has the name of a variable, which it may read
-        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY p.name LIMIT 3",
-        "MATCH (m:C)-[r:REPLY]->(:P) RETURN m.id AS r, m.content AS content ORDER BY r.w LIMIT 3",
-        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY p, p.name LIMIT 3",
-        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, m.content AS content ORDER BY p.name SKIP 1 LIMIT 3",
+        // a key that repeats an item beside a column that has the name of its variable
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN p.name AS p, m.content AS content ORDER BY p.name LIMIT 3",
+        "MATCH (m:C)-[r:REPLY]->(:P) RETURN r.w AS r, m.content AS content ORDER BY r.w SKIP 1 LIMIT 3",
+        "MATCH (m:C)-[:REPLY]->(p:P) RETURN m.id AS p, p.name AS n, m.content AS content ORDER BY p, p.name LIMIT 3",
         // a key that is not returned and may raise, is a whole node, or has a subquery
         "MATCH (m:C) RETURN m.content AS content ORDER BY 0 - m.created LIMIT 3",
         "MATCH (m:C) RETURN m.content AS content ORDER BY m LIMIT 3",

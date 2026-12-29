@@ -16,6 +16,8 @@
 
 #![cfg(all(feature = "gql", feature = "cypher"))]
 
+use std::collections::HashMap;
+
 use grafeo_common::types::Value;
 use grafeo_engine::{GrafeoDB, Session};
 
@@ -446,19 +448,9 @@ fn a_merged_path_reads_the_nodes_it_makes() {
             "[a IN [{k: 5}] | a.k][0]",
             "[x IN [2] | a.k + x][0]",
         ] {
-            let pattern = format!("(a:A {{k: 1, l: 'x', z: null}})-[:R]->(b:V {{k: {value}}})");
+            let pattern = format!("(a:A {{k: 1, l: 'x'}})-[:R]->(b:V {{k: {value}}})");
             assert_merges_as_created(language, "", &pattern);
         }
-        // A key that the node does not have is null, which no second run finds
-        let db = GrafeoDB::new_in_memory();
-        let session = db.session();
-        run(
-            &session,
-            language,
-            "MERGE (a:A {k: 1})-[:R]->(b:V {k: a.z, l: 2})",
-        );
-        let stored = run(&session, language, "MATCH (b:V) RETURN b.k, b.l");
-        assert_eq!(stored, [[Value::Null, int(2)]], "{language:?}");
     }
     let pattern = "(a:A {k: 1})-[:R]->(b:V {k: a{.k}})";
     assert_merges_as_created(Language::Cypher, "", pattern);
@@ -481,16 +473,45 @@ fn a_merged_path_reads_the_random_value_it_stores() {
     }
 }
 
-/// Each node of a long path reads the one before it: one step each, however long the path.
+/// A long path has one limit for every kind of value, by the plan depth limit: 40 relationships
+/// here, and 30 when they have a property too. A longer one leaves the graph as it was.
 #[test]
-fn a_long_merged_path_reads_node_after_node() {
-    let nodes: Vec<String> = (0..59)
-        .map(|at| format!("(n{}:N {{k: n{at}.k + n{at}.k - {at} + 1}})", at + 1))
-        .collect();
-    let pattern = format!("(n0:N {{k: 0}})-[:R]->{}", nodes.join("-[:R]->"));
+fn a_long_merged_path_has_one_limit_for_every_kind_of_value() {
+    let path = |relationship: &str, hops: i64, value: fn(i64) -> String| {
+        (1..=hops).fold("(n0:N {k: 0})".to_string(), |path, at| {
+            format!("{path}-{relationship}->(n{at}:N {{k: {}}})", value(at))
+        })
+    };
+    let computed = |at: i64| format!("n{0}.k + n{0}.k - {0} + 1", at - 1);
+    let parameter = |_: i64| "$k".to_string();
+    let literal = |at: i64| at.to_string();
     for language in LANGUAGES {
-        let paths = assert_merges_as_created(language, "", &pattern);
-        assert_eq!(paths.len(), 59, "{language:?}");
+        let paths = assert_merges_as_created(language, "", &path("[:R]", 40, computed));
+        assert_eq!(paths.len(), 40, "{language:?}");
+
+        for (relationship, longest) in [("[:R]", 40), ("[:R {w: $k}]", 30)] {
+            let db = GrafeoDB::new_in_memory();
+            let session = db.session();
+            let merge = |hops: i64, value: fn(i64) -> String| {
+                let query = format!("MERGE {}", path(relationship, hops, value));
+                let params = HashMap::from([("k".to_string(), int(5))]);
+                match language {
+                    Language::Gql => session.execute_with_params(&query, params),
+                    Language::Cypher => session.execute_cypher_with_params(&query, params),
+                }
+            };
+            let relationships = || run(&session, language, "MATCH ()-[r]->() RETURN count(r)");
+            for _ in 0..2 {
+                merge(longest, parameter).unwrap();
+                assert_eq!(relationships(), [[int(longest)]], "{language:?}");
+            }
+            for value in [computed, parameter, literal] {
+                let error = merge(longest + 1, value).expect_err(relationship);
+                let error = error.to_string();
+                assert!(error.contains("plan depth limit"), "{language:?} {error}");
+                assert_eq!(relationships(), [[int(longest)]], "{language:?}");
+            }
+        }
     }
 }
 
@@ -740,5 +761,169 @@ fn a_random_value_beside_what_the_merge_sets_is_read_for_each_row() {
             let count = run(&session, language, "MATCH (z:Z) RETURN count(z)");
             assert_eq!(count, [[int(2)]], "{language:?} {merge}");
         }
+    }
+}
+
+/// Runs `merge` 60 times after `setup`: how many nodes `:V` it leaves.
+fn made_by(language: Language, setup: &str, merge: &str) -> i64 {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    session.execute(setup).unwrap();
+    for _ in 0..60 {
+        run(&session, language, merge);
+    }
+    let count = run(&session, language, "MATCH (v:V) RETURN count(v)");
+    count[0][0].as_int64().unwrap()
+}
+
+/// In a value that reads a new element of the path, or that has a subquery, or that reads the row
+/// beside a SET, the random part is one value a row, and the rest is read for the match and for the
+/// create.
+#[test]
+fn the_random_part_of_a_value_in_a_merged_path_is_one_value_a_row() {
+    const COIN: &str = "toInteger(rand() * 2)";
+    // The node of the row has one edge `:Q`, a node that the MERGE makes has none
+    let setup = "INSERT (:Y {k: 0})-[:Q]->(:W {k: 1})";
+    let mut wrong = Vec::new();
+    for language in LANGUAGES {
+        for (value, most) in [
+            (format!("a.k + {COIN}"), 2),
+            (format!("a.k + {COIN} + {COIN}"), 3),
+            ("CASE WHEN rand() < 0.5 THEN a.k ELSE 0 END".to_string(), 2),
+            // The branch not taken raises where it is worked out
+            (
+                format!("CASE WHEN a.k = 1 THEN {COIN} ELSE 1 / (a.k - 1) END"),
+                2,
+            ),
+            // Deeper than what stands for it in the pattern
+            (format!("a.k * 1 * 1 * 1 * 1 * 1 * 1 * 1 * 1 + {COIN}"), 2),
+            // Only the list, not its body
+            (format!("[x IN [a.k + {COIN}] | x][0]"), 2),
+            (format!("COUNT {{ (y)-[:Q]->() }} + {COIN}"), 2),
+            (format!("COUNT {{ (a)-[:Q]->() }} + {COIN}"), 2),
+            (format!("COUNT {{ (a)-[:R]->(:Y) }} + {COIN}"), 2),
+            // Another value on every run
+            ("a.k + rand()".to_string(), 60),
+        ] {
+            for (merge, sets) in [(
+                format!("MERGE (y)-[:R]->(a:A {{k: 1}})-[r:R {{k: 1}}]->(:V {{k: {value}}})"),
+                ["", " ON CREATE SET y.at = 1", " ON MATCH SET y.at = 1"],
+            )] {
+                for set in sets {
+                    let merge = format!("MATCH (y:Y) {merge}{set}");
+                    let made = made_by(language, setup, &merge);
+                    if made != most {
+                        wrong.push(format!("{language:?} {merge}: {made}, not {most}"));
+                    }
+                }
+            }
+        }
+        // The row, with a clause that sets something
+        for value in ["y.k", "i", "COUNT { (y)-[:Q]->() }"] {
+            for set in ["ON CREATE SET z.at = 1", "ON MATCH SET z.at = 1"] {
+                let merge = format!(
+                    "MATCH (y:Y) UNWIND [0] AS i MERGE (y)-[:R]->(z:V {{k: {value} + {COIN}}}) {set}"
+                );
+                let made = made_by(language, setup, &merge);
+                if made != 2 {
+                    wrong.push(format!("{language:?} {merge}: {made}, not 2"));
+                }
+            }
+        }
+        // As the first clause, and on an edge
+        for merge in [
+            format!("MERGE (a:A {{k: 1}})-[:R]->(:V {{k: a.k + {COIN}}})"),
+            format!("MERGE (a:A {{k: 1}})-[:R {{k: a.k + {COIN}}}]->(:V {{k: 0}})"),
+        ] {
+            let made = made_by(language, setup, &merge);
+            if made != 2 {
+                wrong.push(format!("{language:?} {merge}: {made}, not 2"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The value is the one the pattern without `rand()` gives, with what is random added: what the
+/// match reads is the element, the create the one it makes.
+#[test]
+fn a_value_beside_a_random_part_is_what_it_is_without_it() {
+    let setup = "INSERT (:Y {k: 4, m: {k: 5}})-[:Q]->(:W {k: 1})";
+    for language in LANGUAGES {
+        for (value, stored) in [
+            ("a.k", 1),
+            ("y.k", 4),
+            ("m.k", 5),
+            ("y.m.k", 5),
+            ("COUNT { (y)-[:Q]->() }", 1),
+            ("COUNT { (a)-[:Q]->() }", 0),
+        ] {
+            for random in ["", " + toInteger(rand() * 0)"] {
+                for set in ["", "ON CREATE SET y.at = 1"] {
+                    let db = GrafeoDB::new_in_memory();
+                    let session = db.session();
+                    session.execute(setup).unwrap();
+                    let merge = format!(
+                        "MATCH (y:Y) WITH y, y.m AS m \
+                         MERGE (y)-[:R]->(a:A {{k: 1}})-[r:R {{k: 2}}]->(v:V {{k: {value}{random}}}) {set}"
+                    );
+                    // The second run finds what the first one made
+                    run(&session, language, &merge);
+                    run(&session, language, &merge);
+                    let found = run(&session, language, "MATCH (v:V) RETURN v.k");
+                    assert_eq!(found, [[int(stored)]], "{language:?} {merge}");
+                }
+            }
+        }
+    }
+}
+
+/// A call that raises, in a branch that is not taken, is not worked out before the pattern.
+#[test]
+fn a_call_in_a_branch_not_taken_stays_there_in_a_merged_path() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    session.execute("INSERT (:Y {k: 0})").unwrap();
+    let merge = "MATCH (y:Y) MERGE (a:A {k: y.k})-[:R]->(b:B {k: \
+                 CASE WHEN a.k = 7 THEN date.realtime('bad') ELSE a.k END}) RETURN b.k";
+    for _ in 0..2 {
+        let rows = run(&session, Language::Cypher, merge);
+        assert_eq!(rows, [[int(0)]]);
+    }
+    let taken = merge.replace("a.k = 7", "a.k = 0");
+    assert!(session.execute_cypher(&taken).is_err());
+}
+
+/// Neither the held value nor what stands for it is a column or a parameter of the query.
+#[test]
+fn the_random_part_of_a_value_in_a_merged_path_is_no_column() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    session.execute("INSERT (:Y {k: 0})").unwrap();
+    let star = "MATCH (y:Y) MERGE (y)-[:R]->(a:A {k: 1})-[:R]->(z:Z {id: a.k + rand()}) RETURN *";
+    for result in [session.execute(star), session.execute_cypher(star)] {
+        assert_eq!(result.unwrap().columns, ["y", "a", "z"]);
+    }
+}
+
+/// Of two transactions that merge the same path with a random part, one fails and can run again.
+#[test]
+fn a_random_part_keeps_the_claim_of_a_merged_path() {
+    let merge = "MERGE (a:A {k: 1})-[:R]->(:V {k: a.k + toInteger(rand() * 0)})";
+    for language in LANGUAGES {
+        let db = GrafeoDB::new_in_memory();
+        let (mut first, mut second) = (db.session(), db.session());
+        first.begin_transaction().unwrap();
+        second.begin_transaction().unwrap();
+        run(&first, language, merge);
+        let lost = match language {
+            Language::Gql => second.execute(merge),
+            Language::Cypher => second.execute_cypher(merge),
+        };
+        assert!(lost.expect_err(merge).error_code().is_retryable());
+        second.rollback().unwrap();
+        first.commit().unwrap();
+        run(&second, language, merge);
+        assert_eq!(db.node_count().unwrap(), 2, "{language:?}");
     }
 }

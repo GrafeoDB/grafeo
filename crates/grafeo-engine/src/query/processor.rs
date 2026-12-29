@@ -982,24 +982,16 @@ fn annotate_hints(
 }
 
 /// The property whose index `merge` looks its node up through: the first of
-/// its match properties with a property index and a value that is not a
-/// null literal, as the merge operator picks it (a null value matches no
-/// index entry, so a row with one scans the label).
+/// its match properties with a property index, as the merge operator picks it.
 fn merge_index_hint(
     merge: &crate::query::plan::MergeOp,
     store: &dyn grafeo_core::graph::GraphStore,
 ) -> Option<String> {
-    use crate::query::plan::LogicalExpression;
-    use grafeo_common::types::Value;
-
     let labels: Vec<&str> = merge.labels.iter().map(String::as_str).collect();
     merge
         .match_properties
         .iter()
-        .find(|(key, value)| {
-            !matches!(value, LogicalExpression::Literal(Value::Null))
-                && store.index_serves(&labels, key)
-        })
+        .find(|(key, _)| store.index_serves(&labels, key))
         .map(|(key, _)| key.clone())
 }
 

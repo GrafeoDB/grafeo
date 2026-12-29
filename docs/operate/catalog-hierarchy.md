@@ -74,6 +74,10 @@ type that already exists in the catalog, as ISO GQL defines it.
   (their property types, `NOT NULL`, defaults and inherited properties), from
   GQL, Cypher and the direct API alike: a type created without a schema does
   not check writes in `a`.
+- `CREATE CONSTRAINT` is scoped the same way: a constraint checks the writes in
+  the schema it was made in, and `SHOW CONSTRAINTS` and `DROP CONSTRAINT` read
+  the current schema's. One made without a schema checks the writes outside
+  every schema.
 - `DROP SCHEMA` fails unless the schema is empty (no user-created graphs and
   no types). The auto-created default graph is exempt.
 - Schemas and graphs round-trip through snapshot export / import and WAL

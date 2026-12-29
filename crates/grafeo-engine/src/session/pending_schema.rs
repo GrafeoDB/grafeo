@@ -333,7 +333,7 @@ impl SessionInner {
         }
     }
 
-    /// The graphs a uniqueness rule on `label` and `key`, which `change` adds, reaches with no
+    /// The graphs a uniqueness rule on `node_type` and `key`, which `change` adds, reaches with no
     /// index on `key`: by storage key (`None` for the default graph). Where a write of the
     /// label would meet the rule, as the check over the data reads it. An index is there as
     /// the transaction's queue leaves it, in order: one it creates counts, one it drops does
@@ -346,7 +346,7 @@ impl SessionInner {
     pub(super) fn graphs_a_rule_needs_an_index_in(
         &self,
         change: &StandaloneChange,
-        label: &str,
+        node_type: &str,
         key: &str,
     ) -> Result<Vec<Option<String>>> {
         let what_if = Arc::new(what_if_catalog(change.ops(), &self.effective_catalog())?);
@@ -354,10 +354,8 @@ impl SessionInner {
             .reachable_graphs()
             .into_iter()
             .filter(|(graph, store)| {
-                !self.property_indexes_on(graph, &**store, label, key).any()
-                    && validator_of(&what_if, graph.as_deref())
-                        .node_type(label)
-                        .is_some()
+                !(self.property_indexes_on(graph, &**store, short_name(node_type), key)).any()
+                    && validator_of(&what_if, graph.as_deref()).checks_with(node_type)
             })
             .map(|(graph, _)| graph)
             .collect())
@@ -646,14 +644,14 @@ impl SessionInner {
                 });
             }
         }
-        for def in &constraints {
+        for mut def in constraints {
+            let node_type = def.label;
+            def.label = short_name(&node_type).to_string();
+            def.name = short_name(&def.name).to_string();
             for (key, store) in &graphs {
                 // Only where a write of the label would meet it.
-                if validator_of(&what_if, key.as_deref())
-                    .node_type(&def.label)
-                    .is_some()
-                {
-                    crate::catalog::check_rule_over_nodes(def, &**store, view)
+                if validator_of(&what_if, key.as_deref()).checks_with(&node_type) {
+                    crate::catalog::check_rule_over_nodes(&def, &**store, view)
                         .map_err(crate::query::executor::convert_operator_error)?;
                 }
             }
@@ -832,10 +830,11 @@ impl SessionInner {
             SchemaStatement::CreateIndex(stmt) => {
                 self.refuse_name_claimed("index name", &stmt.name)
             }
-            SchemaStatement::CreateConstraint(stmt) => stmt
-                .name
-                .as_deref()
-                .map_or(Ok(()), |name| self.refuse_name_claimed("constraint", name)),
+            SchemaStatement::CreateConstraint(stmt) => {
+                stmt.name.as_deref().map_or(Ok(()), |name| {
+                    self.refuse_name_claimed("constraint", &self.effective_type_key(name))
+                })
+            }
             SchemaStatement::CreateSchema { name, .. } => self.refuse_name_claimed("schema", name),
             SchemaStatement::CreateProcedure(stmt) => {
                 self.refuse_name_claimed("procedure", &stmt.name)

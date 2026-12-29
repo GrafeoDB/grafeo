@@ -4275,7 +4275,7 @@ impl PyGrafeoDB {
     /// is open.
     ///
     /// While the setting is stored on, the database keeps its WAL for the
-    /// durable change feed, which only the Rust API reads in 0.6.4, up to
+    /// durable change feed, which only the Rust API reads, up to
     /// ``wal_retention_limit`` (1 GiB by default): ``<path>.wal`` stays after
     /// ``close()``. ``disable_cdc()`` releases that WAL at the next
     /// checkpoint.

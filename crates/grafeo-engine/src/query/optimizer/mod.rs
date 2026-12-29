@@ -36,12 +36,12 @@ mod top_k_projection;
 mod turn_cost;
 #[cfg(feature = "gql")]
 mod unread_lists;
-#[cfg(any(feature = "gql", feature = "cypher"))]
-pub(crate) use closing_hops::binds_a_node;
-pub(crate) use closing_hops::without_check;
+pub(crate) use closing_hops::{binds_a_node, without_check};
 pub(crate) use conditions::{holds_conditions, place_conditions};
-#[cfg(any(feature = "gql", feature = "cypher"))]
+#[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) use cycles::bound_names;
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) use cycles::same;
 pub(crate) use cycles::{
     close_cycles, given_by_the_row, names_each_once, plan_names_starting_with, without_call_columns,
 };
@@ -886,7 +886,8 @@ impl Optimizer {
     /// 2. Building a join graph
     /// 3. Using dynamic programming to find the cheapest join order
     fn reorder_joins(&self, op: LogicalOperator, names: cycles::FreshNames) -> LogicalOperator {
-        if self.cyclic_joins == CyclicJoins::Binary {
+        // Only RDF statistics choose the other way, so a build without them leaves it out.
+        if cfg!(not(feature = "triple-store")) || self.cyclic_joins == CyclicJoins::Binary {
             // The search orders joins and the hops of a closed cycle: a plan of neither
             // stays as it is.
             if names.made().is_empty()

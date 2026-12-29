@@ -12,6 +12,7 @@ use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
 use super::cycles::calls_without_yield;
 use super::delim::holds_triples;
 use super::{any_operator, cannot_raise};
+use crate::query::limits::{Node, expression_children};
 use crate::query::plan::{
     EdgeScanOp, FilterOp, JoinType, LogicalExpression, LogicalOperator, NodeScanOp, add_all,
     has_subquery,
@@ -61,9 +62,13 @@ pub(crate) fn place_conditions(
     place(op, row, &mut HashSet::new())
 }
 
-/// Whether `op` holds a filter, without which [`place_conditions`] gives it back as it is.
+/// Whether `op` holds a filter that may read what the operators right below it do not bind,
+/// without which [`place_conditions`] gives `op` back as it is.
 pub(crate) fn holds_conditions(op: &LogicalOperator) -> bool {
-    any_operator(op, &|op| matches!(op, LogicalOperator::Filter(_)))
+    any_operator(op, &|op| {
+        matches!(op, LogicalOperator::Filter(filter)
+            if !reads_only(&filter.predicate, &|name| bound_by_pattern(&filter.input, name)))
+    })
 }
 
 /// [`place_conditions`], with the names `waiting` filters below read and nothing below bound.
@@ -147,6 +152,23 @@ fn wait_for_names(filter: &FilterOp, row: Row<'_>, waiting: &mut HashSet<String>
         names.retain(|name| !bound.contains(name));
         add_all(waiting, names);
     }
+}
+
+/// Whether `is_it` holds for every name that `expression` reads; false for one with a subquery.
+pub(crate) fn reads_only(expression: &LogicalExpression, is_it: &dyn Fn(&str) -> bool) -> bool {
+    let mut only = match expression {
+        LogicalExpression::Variable(name)
+        | LogicalExpression::Property { variable: name, .. }
+        | LogicalExpression::Labels(name)
+        | LogicalExpression::Type(name)
+        | LogicalExpression::Id(name)
+        | LogicalExpression::MapProjection { base: name, .. } => is_it(name),
+        _ => true,
+    };
+    expression_children(expression, &mut |child| {
+        only &= matches!(child, Node::Expression(child) if reads_only(child, is_it));
+    });
+    only
 }
 
 /// Whether a scan or an expand at the top of `op` binds `name`.

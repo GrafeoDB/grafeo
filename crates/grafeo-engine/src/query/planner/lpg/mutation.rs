@@ -294,10 +294,12 @@ impl super::Planner {
         // the left one).
         let residual = match &left_join.condition {
             Some(condition) => {
+                let row = [left_columns.as_slice(), &right_columns].concat();
+                self.check_names_beside_calls(condition, &row)?;
                 let filter_expr = self.convert_expression(condition)?;
                 let mut variable_columns: HashMap<String, usize> = HashMap::new();
-                for (i, name) in left_columns.iter().chain(&right_columns).enumerate() {
-                    variable_columns.entry(name.clone()).or_insert(i);
+                for (i, name) in row.into_iter().enumerate() {
+                    variable_columns.entry(name).or_insert(i);
                 }
                 let predicate = ExpressionPredicate::new(
                     filter_expr,
@@ -390,6 +392,10 @@ impl super::Planner {
         });
         self.profiling.set(profiling);
         let (mut right_op, right_columns) = planned?;
+        if let Some(condition) = &left_join.condition {
+            let row = [left_columns.as_slice(), &right_columns].concat();
+            self.check_names_beside_calls(condition, &row)?;
+        }
         if profiling {
             use crate::query::profile::ProfileEntry;
 
@@ -533,6 +539,7 @@ impl super::Planner {
             (input_op, input_columns, idx)
         } else {
             // Wrap input in a ProjectOperator that adds the list as an extra column
+            self.check_names_beside_calls(list_expression, &input_columns)?;
             let literal_list = self.convert_expression(list_expression)?;
             let mut proj_exprs: Vec<ProjectExpr> =
                 (0..input_columns.len()).map(ProjectExpr::Column).collect();
@@ -1394,7 +1401,7 @@ impl super::Planner {
         if plan.graph.is_none() {
             // A body without a result gives no rows, and its RETURN without items says so.
             if !proc_def.returns.is_empty()
-                && let Some(output) = super::join::subquery_output(&plan.root, false)
+                && let Some(output) = super::join::subquery_output(&plan.root)
             {
                 plan.root = output;
             }
@@ -1537,6 +1544,7 @@ impl super::Planner {
         let mut needs_projection = false;
 
         for (name, expr) in &set_prop.properties {
+            self.check_names_beside_calls(expr, &columns)?;
             // `SET x = e` and `SET x += e` with a node or relationship `e`
             // set `e`'s properties: `e` reaches the write as its id.
             let properties_of;
@@ -1644,6 +1652,7 @@ impl super::Planner {
         expr: &LogicalExpression,
         action_scope_columns: &[String],
     ) -> Result<PropertySource> {
+        self.check_names_beside_calls(expr, action_scope_columns)?;
         if let Ok(source) = self.expression_to_property_source(expr, action_scope_columns) {
             return Ok(source);
         }

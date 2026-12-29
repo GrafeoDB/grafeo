@@ -3,7 +3,8 @@
 # A name inside a repeated pattern is a list outside it, with one item for
 # each repetition, in path order. What needs one node or edge refuses it, an
 # aggregate over a property of the edges is computed for each row over its
-# list, one over the nodes is refused, and the name joins with nothing else.
+# list, one over a property of the nodes is refused, count(x) counts the rows,
+# and the name joins with nothing else.
 # Richard knows Jared and Gilfoyle, and both know Dinesh.
 
 meta:
@@ -75,6 +76,14 @@ tests:
     expect:
       error: "avg(x[-1].v)"
 
+  - name: a_count_of_the_nodes_or_the_edges_counts_the_rows
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){1,2} (t) RETURN count(x) AS x, count(e) AS e, count(y) AS y, count(*) AS n"
+    expect:
+      rows:
+        - [6, 6, 6, 6]
+
   - name: the_node_beside_the_pattern_is_aggregated_over_all_rows
     setup:
       - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
@@ -137,10 +146,10 @@ tests:
     expect:
       error: "'x' is a list here"
 
-  - name: a_count_of_the_nodes_is_refused
+  - name: a_distinct_count_of_the_nodes_is_refused
     setup:
       - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
-    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) RETURN count(x) AS c"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) RETURN count(DISTINCT x) AS c"
     expect:
       error: "size(x)"
 

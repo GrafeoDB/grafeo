@@ -19,8 +19,9 @@ use grafeo_common::utils::error::{Error, QueryError, Result};
 use super::limits::{Node, expression_children, operator_expressions};
 use super::optimizer::stays_in_place;
 use super::plan::{
-    AggregateOp, ApplyOp, BinaryOp, BuiltinFunction, Callee, CreateElement, EntityKind,
-    LogicalExpression, LogicalOperator, ProjectOp, ReturnOp, ShortestPathOp,
+    AggregateFunction, AggregateOp, ApplyOp, BinaryOp, BuiltinFunction, Callee, CreateElement,
+    EntityKind, LogicalExpression, LogicalOperator, ProjectOp, ReturnOp, ShortestPathOp,
+    joined_path,
 };
 use super::translators::common::{GeneratedNames, collect_expression_variables};
 
@@ -753,6 +754,10 @@ impl<'a> Uses<'a> {
                 uses.values([&search.path_alias]);
                 true
             }
+            LogicalOperator::Filter(filter) => {
+                uses.elements.extend(joined_path(&filter.predicate));
+                true
+            }
             LogicalOperator::CreateNode(create) => {
                 uses.element(&create.variable);
                 true
@@ -869,7 +874,6 @@ impl<'a> Uses<'a> {
             | LogicalOperator::Apply(_)
             | LogicalOperator::ParameterScan(_)
             | LogicalOperator::DelimScan(_)
-            | LogicalOperator::Filter(_)
             | LogicalOperator::Sort(_)
             | LogicalOperator::Limit(_)
             | LogicalOperator::Skip(_)
@@ -936,6 +940,12 @@ fn check_expressions(op: &LogicalOperator, scope: &Scope<'_>) -> Result<()> {
             for expression in aggregate
                 .aggregates
                 .iter()
+                // `count(y)` counts the rows, as over a list of edges
+                .filter(|a| {
+                    a.function != AggregateFunction::CountNonNull
+                        || a.distinct
+                        || !matches!(a.expression, Some(LogicalExpression::Variable(_)))
+                })
                 .flat_map(|a| a.expression.iter().chain(&a.expression2))
             {
                 let name = match expression {

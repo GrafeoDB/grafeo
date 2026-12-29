@@ -37,7 +37,7 @@ const CLAUSES: [&str; 16] = [
     "REMOVE b:X",
     "REMOVE b.v",
     "SET a.k = a.k + 1",
-    "MERGE (m:P {k: a.k + 1})",
+    "MERGE (m:P {k: coalesce(a.k, 0) + 1})",
     "MERGE (b)-[:R]->(a)",
     "DETACH DELETE a",
     "DELETE r",

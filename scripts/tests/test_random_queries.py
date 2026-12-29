@@ -178,8 +178,11 @@ def test_a_gap_is_known_by_its_shape_and_its_text_together(monkeypatch):
     assert outcome(shape, "X001: cannot do it", GQL) == "refused"
 
 
+@pytest.mark.parametrize("language", [GQL, CYPHER])
 @pytest.mark.parametrize(("name", "kind"), [("b", "gap"), ("a", "refused")])
-def test_a_where_after_an_order_is_a_gap_only_with_a_name_the_with_drops(name, kind):
+def test_a_where_after_an_order_is_a_gap_only_with_a_name_the_with_drops(
+    name, kind, language
+):
     by_k = Order(Property("a", "k"))
     for where in (
         Exists(node(name).body),
@@ -187,7 +190,7 @@ def test_a_where_after_an_order_is_a_gap_only_with_a_name_the_with_drops(name, k
     ):
         keeps_a = Projection((Item("a", Name("a")),), order=by_k, where=where)
         query = Query(
-            CYPHER, (node("a"), node("b"), keeps_a), returns(Property("a", "k"))
+            language, (node("a"), node("b"), keeps_a), returns(Property("a", "k"))
         )
         assert outcome_of(query, "Undefined variable 'x'") == kind
 

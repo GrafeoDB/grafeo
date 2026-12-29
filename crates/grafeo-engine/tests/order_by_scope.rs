@@ -321,11 +321,11 @@ fn an_order_by_reads_the_column_before_the_variable_of_its_name() {
     }
 }
 
-/// `p.age` beside a column `p` is the variable's, unless the column is certain to be a node, an edge
-/// or a map with an `age`: a text, a number or a list has no properties, and a name that a WITH, an
-/// UNWIND, a LET, a subquery, a procedure or a file gives says nothing of its value.
+/// `p.age` beside a column `p` is the column's, wherever its value comes from: an error over a text,
+/// a number or a list, null over a map without an `age`. A key that repeats an item is that item,
+/// unless the column has an `age` of its own.
 #[test]
-fn a_column_without_properties_leaves_them_to_the_variable() {
+fn a_key_beside_a_column_of_its_name_reads_the_column() {
     let db = GrafeoDB::new_in_memory();
     db.execute(
         "INSERT (:P {name: 'Gus', age: 30, o: 'Gus'}), (:P {name: 'Alix', age: 41, o: 'Mia'}), \
@@ -338,7 +338,6 @@ fn a_column_without_properties_leaves_them_to_the_variable() {
         .unwrap();
     let by_name = ["Alix", "Gus", "Mia"];
     let by_age = ["Mia", "Gus", "Alix"];
-    let by_age_down = ["Alix", "Gus", "Mia"];
     let person = |name: &str, age: i64| {
         let fields = [("name", Value::from(name)), ("age", Value::Int64(age))];
         Value::Map(Arc::new(
@@ -377,100 +376,56 @@ fn a_column_without_properties_leaves_them_to_the_variable() {
         let expected: Vec<Value> = expected.iter().copied().map(Value::from).collect();
         assert_eq!(names, expected, "{language} `{query}`");
     };
+    let refused = |language: &str, query: &str| {
+        let parameters = query.contains('$').then(|| people.clone());
+        let result = db.execute_language(query, language, parameters);
+        let error = result.map(|result| result.rows().to_vec()).unwrap_err();
+        assert!(
+            error.to_string().contains("reads the column p"),
+            "{language} `{query}`: {error}"
+        );
+    };
     for (start, items, expected) in [
         (map, "p.name AS p ORDER BY p.name", &by_name[..]),
-        (map, "p.name AS p ORDER BY p.age", &by_age),
         (given, "p.name AS p ORDER BY p.name", &by_name),
-        (given, "p.name AS p ORDER BY p.age", &by_age),
         (one, "p.name AS p ORDER BY p.name", &by_name),
-        (one, "p.name AS p ORDER BY p.age", &by_age),
         (one, "p.name AS p, p.age AS age ORDER BY p.age", &by_age),
         (
             one,
             "p.name AS p, p.age AS age ORDER BY p.age DESC LIMIT 2",
             &["Alix", "Gus"],
         ),
-        (one, "trim(p.name) AS p ORDER BY p.age", &by_age),
-        (one, "p.name + '' AS p ORDER BY p.age", &by_age),
-        (one, "coalesce(p.name, '?') AS p ORDER BY p.age", &by_age),
-        (
-            one,
-            "CASE WHEN p.age > 28 THEN p.name ELSE 'Mia' END AS p ORDER BY p.age",
-            &by_age,
-        ),
-        (one, "split(p.name, ' ')[0] AS p ORDER BY p.age", &by_age),
-        (with, "x AS p ORDER BY p.age", &by_age),
         (with, "x AS p, p.age AS age ORDER BY p.age", &by_age),
-        (with, "coalesce(x, '?') AS p ORDER BY p.age", &by_age),
-        (
-            with,
-            "CASE WHEN p.age > 0 THEN x END AS p ORDER BY p.age",
-            &by_age,
-        ),
-        (
-            with,
-            "CASE WHEN p.age > 0 THEN x ELSE p END AS p ORDER BY p.age",
-            &by_age,
-        ),
-        (unwind, "x AS p ORDER BY p.age", &by_age),
-        (call, "x AS p ORDER BY p.age", &by_age),
-        (labels, "x AS p ORDER BY p.age", &by_age),
-        (stored, "x AS p ORDER BY p.age", &by_age),
-        (counted, "x AS p ORDER BY p.age", &by_age),
-        (loaded.as_str(), "x AS p ORDER BY p.age", &by_age),
         (
             one,
-            "[x IN [p.name] WHERE true | x][0] AS p ORDER BY p.age",
-            &by_age,
+            "p.name AS n, $people[0] AS p ORDER BY p.age, n",
+            &by_name,
+        ),
+        (one, "p.name AS n, null AS p ORDER BY p.age, n", &by_name),
+        (
+            one,
+            "p.name AS n, properties('x') AS p ORDER BY p.age, n",
+            &by_name,
         ),
         (
             one,
-            "head([x IN [p.name] | x]) AS p ORDER BY p.age",
-            &by_age,
+            "p.name AS n, {name: p.name} AS p ORDER BY p.age, n",
+            &by_name,
         ),
         (
             one,
-            "p.name AS n, [x IN [p.name] | x] AS p ORDER BY p.age",
-            &by_age,
+            "DISTINCT p.name AS n, {name: p.name} AS p ORDER BY p.age, n",
+            &by_name,
         ),
         (
             one,
-            "p.name AS n, COUNT { MATCH (p) } AS p ORDER BY p.age",
-            &by_age,
-        ),
-        (one, "p.name AS n, $people AS p ORDER BY p.age", &by_age),
-        (one, "p.name AS n, $people[0] AS p ORDER BY p.age", &by_age),
-        (
-            one,
-            "p.name AS n, date('2024-03-01') AS p ORDER BY p.age",
-            &by_age,
-        ),
-        (one, "p.name AS n, null AS p ORDER BY p.age", &by_age),
-        (
-            one,
-            "p.name AS n, properties('x') AS p ORDER BY p.age",
-            &by_age,
-        ),
-        (one, "p.name AS n, 1 AS p ORDER BY p.age", &by_age),
-        (
-            one,
-            "p.name AS n, {name: p.name} AS p ORDER BY p.age",
-            &by_age,
+            "p.name AS n, [{name: p}][0] AS p ORDER BY p.age, n",
+            &by_name,
         ),
         (
             one,
-            "DISTINCT p.name AS n, {name: p.name} AS p ORDER BY p.age",
-            &by_age,
-        ),
-        (
-            one,
-            "p.name AS n, [{name: p}][0] AS p ORDER BY p.age",
-            &by_age,
-        ),
-        (
-            one,
-            "p.name AS n, {name: p.name} AS p ORDER BY p.age DESC",
-            &by_age_down,
+            "p.name AS n, {name: p.name} AS p ORDER BY p.age DESC, n",
+            &by_name,
         ),
         (
             one,
@@ -480,19 +435,19 @@ fn a_column_without_properties_leaves_them_to_the_variable() {
         (
             one,
             "p.name AS n, CASE WHEN p.age > 28 THEN {name: p.name} ELSE {o: p.o} END AS p \
-             ORDER BY p.age",
-            &by_age,
+             ORDER BY p.age, n",
+            &by_name,
         ),
         (
             one,
-            "p.name AS n, {name: p.name} AS p ORDER BY p.age DESC LIMIT 1",
+            "p.name AS n, {name: p.name} AS p ORDER BY p.age DESC, n LIMIT 1",
             &["Alix"],
         ),
-        (one, "p.name AS n, {} AS p ORDER BY p.age", &by_age),
+        (one, "p.name AS n, {} AS p ORDER BY p.age, n", &by_name),
         (
             one,
-            "p.name AS n, coalesce({name: p.name}, {o: p.o}) AS p ORDER BY p.age",
-            &by_age,
+            "p.name AS n, coalesce({name: p.name}, {o: p.o}) AS p ORDER BY p.age, n",
+            &by_name,
         ),
         (
             one,
@@ -511,18 +466,16 @@ fn a_column_without_properties_leaves_them_to_the_variable() {
             "p.name AS n, [{a: p, age: -p.age}][0] AS p ORDER BY p.age",
             &by_name,
         ),
-        (one, "p.name AS n, [p.age] AS p ORDER BY p.age", &by_age),
-        (one, "DISTINCT p.name AS p ORDER BY p.age", &by_age),
         (one, "p.name AS p, count(*) AS c ORDER BY p.name", &by_name),
         // The other node's age: 30 beside Gus, 25 beside Alix and 41 beside Mia
         (two, "q AS p ORDER BY p.age", &by_name),
         (two, "p.age AS age, q AS p ORDER BY p.age", &by_name),
-        // After DISTINCT and after an aggregate the key is the item it repeats
-        (distinct, "p.age AS age, q AS p ORDER BY p.age", &by_age),
+        // After DISTINCT and after an aggregate too, though the key repeats an item
+        (distinct, "p.age AS age, q AS p ORDER BY p.age", &by_name),
         (
             two,
             "p.age AS age, q AS p, count(*) AS c ORDER BY p.age",
-            &by_age,
+            &by_name,
         ),
         (two, "properties(q) AS p ORDER BY p.age", &by_name),
         (two, "{a: q}.a AS p ORDER BY p.age", &by_name),
@@ -556,33 +509,71 @@ fn a_column_without_properties_leaves_them_to_the_variable() {
             }
         }
     }
-    // What only one of the languages has
+    // A row of a file is a map without an `age`
+    for language in LANGUAGES {
+        let query = format!("{loaded} x AS p ORDER BY p.age, n");
+        check(language, &query, &by_name);
+    }
+    // A text, a number or a list has no properties
+    for (start, items) in [
+        (map, "p.name AS p ORDER BY p.age"),
+        (given, "p.name AS p ORDER BY p.age"),
+        (one, "p.name AS p ORDER BY p.age"),
+        (one, "trim(p.name) AS p ORDER BY p.age"),
+        (one, "p.name + '' AS p ORDER BY p.age"),
+        (one, "coalesce(p.name, '?') AS p ORDER BY p.age"),
+        (
+            one,
+            "CASE WHEN p.age > 28 THEN p.name ELSE 'Mia' END AS p ORDER BY p.age",
+        ),
+        (one, "split(p.name, ' ')[0] AS p ORDER BY p.age"),
+        (with, "x AS p ORDER BY p.age"),
+        (with, "coalesce(x, '?') AS p ORDER BY p.age"),
+        (with, "CASE WHEN p.age > 0 THEN x END AS p ORDER BY p.age"),
+        (
+            with,
+            "CASE WHEN p.age > 0 THEN x ELSE p END AS p ORDER BY p.age",
+        ),
+        (unwind, "x AS p ORDER BY p.age"),
+        (call, "x AS p ORDER BY p.age"),
+        (labels, "x AS p ORDER BY p.age"),
+        (stored, "x AS p ORDER BY p.age"),
+        (counted, "x AS p ORDER BY p.age"),
+        (one, "[x IN [p.name] WHERE true | x][0] AS p ORDER BY p.age"),
+        (one, "head([x IN [p.name] | x]) AS p ORDER BY p.age"),
+        (one, "p.name AS n, [x IN [p.name] | x] AS p ORDER BY p.age"),
+        (one, "p.name AS n, COUNT { MATCH (p) } AS p ORDER BY p.age"),
+        (one, "p.name AS n, $people AS p ORDER BY p.age"),
+        (one, "p.name AS n, date('2024-03-01') AS p ORDER BY p.age"),
+        (one, "p.name AS n, 1 AS p ORDER BY p.age"),
+        (one, "p.name AS n, [p.age] AS p ORDER BY p.age"),
+        (one, "DISTINCT p.name AS p ORDER BY p.age"),
+    ] {
+        for language in LANGUAGES {
+            for limit in ["", " LIMIT 1"] {
+                refused(language, &format!("{start} {items}{limit}"));
+            }
+        }
+    }
+    for query in [
+        "MATCH (p:P) LET x = p.name RETURN x AS p ORDER BY p.age",
+        "MATCH (p:P) RETURN p.name AS n, VALUE { MATCH (q:P) RETURN count(*) AS c } AS p \
+         ORDER BY p.age",
+        "MATCH (p:P) RETURN p.name AS p ORDER BY p.age NEXT RETURN p",
+    ] {
+        refused("gql", query);
+    }
+    // What only Cypher has
     for (language, query, expected) in [
         (
-            "gql",
-            "MATCH (p:P) LET x = p.name RETURN x AS p ORDER BY p.age",
-            by_age,
-        ),
-        (
-            "gql",
-            "MATCH (p:P) RETURN p.name AS n, VALUE { MATCH (q:P) RETURN count(*) AS c } AS p \
-             ORDER BY p.age",
-            by_age,
-        ),
-        (
-            "gql",
-            "MATCH (p:P) RETURN p.name AS p ORDER BY p.age NEXT RETURN p",
-            by_age,
+            "cypher",
+            "MATCH (p:P) RETURN p.name AS n, p {.name} AS p ORDER BY p.age, n",
+            by_name,
         ),
         (
             "cypher",
-            "MATCH (p:P) RETURN p.name AS n, p {.name} AS p ORDER BY p.age",
-            by_age,
-        ),
-        (
-            "cypher",
-            "MATCH (p:P) RETURN DISTINCT p.name AS n, p {.name} AS p ORDER BY p.age",
-            by_age,
+            "MATCH (p:P) RETURN DISTINCT p.name AS n, p {.name} AS p ORDER BY p.age, n",
+            by_name,
         ),
         (
             "cypher",
@@ -605,14 +596,14 @@ fn a_column_without_properties_leaves_them_to_the_variable() {
     }
     // The row that a LIMIT keeps is the one a write takes
     db.execute(
-        "MATCH (p:P) RETURN {name: p.name} AS p ORDER BY p.age LIMIT 1 \
+        "MATCH (p:P) RETURN {name: p.name, age: 0 - p.age} AS p ORDER BY p.age LIMIT 1 \
          NEXT MATCH (x:P) WHERE x.name = p.name DETACH DELETE x",
     )
     .unwrap();
     check(
         "gql",
         "MATCH (p:P) RETURN p.name AS n ORDER BY n",
-        &["Alix", "Gus"],
+        &["Gus", "Mia"],
     );
     std::fs::remove_file(file).unwrap();
 }
@@ -1216,15 +1207,6 @@ fn a_distinct_result_comes_once_whatever_the_order_by_reads() {
             assert_eq!(nodes, [3, 2].map(Value::Int64), "{language} `{query}`");
         }
 
-        // The result has the name of the variable the key reads
-        let named = format!("{distinct} q.k AS p ORDER BY {count}, q.k");
-        for query in [named.clone(), format!("{named} LIMIT 2")] {
-            assert_eq!(
-                rows(&db, language, &query),
-                numbers(&[3, 2]),
-                "{language} `{query}`"
-            );
-        }
         // A key with a value of its own in every row, beside one of the result
         for items in ["q ORDER BY q.k, rand()", "q AS x ORDER BY x.k, rand()"] {
             let query = format!("{distinct} {items}");
@@ -1253,7 +1235,6 @@ fn a_distinct_result_comes_once_whatever_the_order_by_reads() {
         for statement in [
             format!("{body} MATCH (x:P {{k: k}}) SET x.n = coalesce(x.n, 0) + 1"),
             format!("{body} {create} (:Made {{k: k}})"),
-            format!("CALL {{ {named} }} {create} (:Named {{k: p}})"),
             format!("CALL {{ {distinct} q ORDER BY q.k, rand() }} {create} (:Drawn {{k: q.k}})"),
         ] {
             (written.execute_language(&statement, language, None))
@@ -1268,7 +1249,7 @@ fn a_distinct_result_comes_once_whatever_the_order_by_reads() {
             [[Value::Null], [Value::Int64(1)], [Value::Int64(1)]],
             "{language}"
         );
-        for label in ["Made", "Named", "Drawn"] {
+        for label in ["Made", "Drawn"] {
             let query = format!("MATCH (x:{label}) RETURN x.k AS k ORDER BY k");
             assert_eq!(
                 rows(&written, language, &query),
@@ -1392,20 +1373,20 @@ fn ring() -> GrafeoDB {
     db
 }
 
-/// A subquery in an ORDER BY reads the variable of the MATCH where a column of its name holds a
-/// value, computed or in a variable, and the column where that is certain to hold a node.
+/// The pattern of a subquery in an ORDER BY reads the column of its name, wherever its node comes
+/// from: a null has no edges, and a value is an error.
 #[test]
-fn a_subquery_in_an_order_by_reads_no_value_as_its_node() {
+fn a_pattern_in_an_order_by_reads_the_column_of_its_name() {
     let next = "MATCH (p)-[:N]->(x)";
     let both = ["gql", "cypher"].as_slice();
     let (gql, cypher) = (&both[..1], &both[1..]);
     for (languages, start, item, wanted) in [
-        (both, "", "null", "Mia"),
-        (gql, "LET q = null", "q", "Mia"),
-        (gql, "LET q = p.k", "q", "Mia"),
-        (gql, "LET q = CASE WHEN p.k > 9 THEN 1 END", "q", "Mia"),
-        (cypher, "WITH p, p.k AS q", "q", "Mia"),
-        (cypher, "WITH p, null AS q", "q", "Mia"),
+        (both, "", "null", "Alix"),
+        (gql, "LET q = null", "q", "Alix"),
+        (gql, "LET q = p.k", "q", ""),
+        (gql, "LET q = CASE WHEN p.k > 9 THEN 1 END", "q", "Alix"),
+        (cypher, "WITH p, p.k AS q", "q", ""),
+        (cypher, "WITH p, null AS q", "q", "Alix"),
         (both, "MATCH (p)-[:N]->(q)", "q", "Gus"),
         (both, "OPTIONAL MATCH (p)-[:N]->(q)", "q", "Gus"),
         (both, &format!("{next} WITH p, x AS q"), "q", "Gus"),
@@ -1446,8 +1427,8 @@ fn a_subquery_in_an_order_by_reads_no_value_as_its_node() {
             "q",
             "Gus",
         ),
-        // What a procedure gives is not known to be a node
-        (both, "CALL mia() YIELD q", "q", "Mia"),
+        // One node for every row
+        (both, "CALL mia() YIELD q", "q", "Alix"),
     ] {
         for language in languages {
             for distinct in ["", "DISTINCT "] {
@@ -1456,6 +1437,14 @@ fn a_subquery_in_an_order_by_reads_no_value_as_its_node() {
                      ORDER BY COUNT {{ MATCH (p)-[:R]->() }}, n LIMIT 1"
                 );
                 let result = ring().execute_language(&query, language, None);
+                if wanted.is_empty() {
+                    let error = result.map(|result| result.rows().to_vec()).unwrap_err();
+                    assert!(
+                        error.to_string().contains("a node is needed here"),
+                        "{language} `{query}`: {error}"
+                    );
+                    continue;
+                }
                 let result = result.unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
                 assert_eq!(
                     result.rows()[0][0],
@@ -1465,21 +1454,4 @@ fn a_subquery_in_an_order_by_reads_no_value_as_its_node() {
             }
         }
     }
-}
-
-/// So the statement behind it deletes the node that the LIMIT keeps.
-#[test]
-fn a_null_column_does_not_change_the_node_a_delete_after_a_limit_takes() {
-    let db = ring();
-    db.execute(
-        "CALL { MATCH (p:P) LET q = null RETURN p.name AS n, q AS p \
-         ORDER BY COUNT { MATCH (p)-[:R]->() } LIMIT 1 } \
-         MATCH (x:P {name: n}) DETACH DELETE x",
-    )
-    .unwrap();
-    let left = db
-        .execute("MATCH (x:P) RETURN x.name ORDER BY x.name")
-        .unwrap();
-    let left: Vec<_> = left.rows().iter().map(|row| row[0].clone()).collect();
-    assert_eq!(left, [Value::from("Alix"), Value::from("Gus")]);
 }

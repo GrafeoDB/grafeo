@@ -7,6 +7,9 @@
 //! A null matches nothing, a name of unknown kind that holds a node is that node, and a row
 //! that a guard keeps from the subquery is not looked at.
 //!
+//! The same for a longer edge, which needs a list of edges, and for one name that a body itself
+//! gives to two of a node, an edge and a path.
+//!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main values_in_subquery_patterns::
 //! ```
@@ -154,6 +157,28 @@ const AS_AN_EDGE: [&str; 4] = [
     "MATCH (:Nope)-[d]->()",
 ];
 
+/// Patterns that use `d` as a longer edge, a list of edges.
+const AS_A_LONG_EDGE: [&str; 8] = [
+    "MATCH ()-[d]->{1,2}()",
+    "MATCH ()-[d]->{1}()",
+    "MATCH ()-[d:R]->{1,2}(c) WHERE c.k = 99",
+    "MATCH (a)-[d:R]->{1,2}()",
+    "MATCH (c:Nope)-[d]->{1,2}()",
+    "MATCH ()-[d:NOPE]->{1,2}()",
+    "MATCH (c), ()-[d]->{1,2}(c)",
+    "MATCH (c) WHERE EXISTS { MATCH ()-[d]->{1,2}(c) }",
+];
+
+/// `pattern`, written for GQL, in `language`: Cypher has the lengths of an edge in its brackets.
+fn written_in(language: &str, pattern: &str) -> String {
+    if language == "gql" {
+        return pattern.to_string();
+    }
+    pattern
+        .replace("]->{1,2}", "*1..2]->")
+        .replace("]->{1}", "*1..1]->")
+}
+
 /// What follows the rows, with `{}` for the pattern: every form that runs it, each with a
 /// write that must not happen.
 const FORMS: [[&str; 2]; 8] = [
@@ -196,9 +221,15 @@ fn assert_error(language: &str, query: &str) {
         .unwrap_or_else(|| panic!("{language} `{query}` ran"))
         .to_string();
     assert!(
-        ["is needed here, not", "so it cannot", "has no property"]
-            .iter()
-            .any(|part| error.contains(part)),
+        // A repeated part names an edge the row has already
+        [
+            "is needed here, not",
+            "so it cannot",
+            "has no property",
+            "bound outside it"
+        ]
+        .iter()
+        .any(|part| error.contains(part)),
         "{language} `{query}`: {error}"
     );
     assert_eq!(
@@ -227,7 +258,8 @@ fn assert_refused(rows: [&str; 2], bodies: &[&str], gql_only: bool) {
                 if form[at].starts_with("CALL") && (body.contains("Nope") || body.contains("99")) {
                     continue;
                 }
-                let query = format!("{} {}", rows[at], form[at].replace("{}", body));
+                let body = written_in(language, body);
+                let query = format!("{} {}", rows[at], form[at].replace("{}", &body));
                 assert_error(language, &query);
             }
         }
@@ -256,6 +288,401 @@ fn a_name_that_is_no_edge_is_refused_as_an_edge() {
         &AS_AN_EDGE,
         false,
     );
+}
+
+#[test]
+fn a_name_that_is_no_list_of_edges_is_refused_as_a_longer_edge() {
+    for rows in NOT_NODES
+        .into_iter()
+        .chain([["MATCH (a:N) LET d = a", "MATCH (a:N) WITH a, a AS d"]])
+    {
+        assert_refused(rows, &AS_A_LONG_EDGE, false);
+        assert_refused(rows, &["MATCH (c) ((x)-[d:R]->(z)){1,2} (e)"], true);
+    }
+}
+
+/// The WHERE of a WITH reads a name that the WITH drops, so such a name is refused there too.
+#[test]
+fn a_name_the_with_drops_is_refused_as_a_longer_edge() {
+    let gql = [
+        "MATCH (a:N), (z:N)",
+        "MATCH (a:N) LET z = 1",
+        "MATCH (a:N) LET z = a.k",
+    ];
+    for row in gql {
+        for clause in ["WITH a WHERE", "FILTER"] {
+            for part in [
+                "((x)-[z:R]->(y)){1,2}",
+                "((x)-[z:R]->(y)){1}",
+                "-[z:R]->{1,2}()",
+            ] {
+                let query =
+                    format!("{row} {clause} NOT EXISTS {{ MATCH (a) {part} }} DETACH DELETE a");
+                assert_error("gql", &query);
+            }
+        }
+    }
+    for row in ["MATCH (a:N), (z:N)", "MATCH (a:N) WITH a, a.k AS z"] {
+        let query =
+            format!("{row} WITH a WHERE NOT EXISTS {{ MATCH (a)-[z:R*1..2]->() }} DETACH DELETE a");
+        assert_error("cypher", &query);
+    }
+}
+
+/// A value that a condition of a `CALL` body lets through to a longer edge is an error, as it is
+/// for a node and for one edge.
+#[test]
+fn a_value_past_a_condition_is_refused_as_a_longer_edge() {
+    for (language, query) in [
+        (
+            "gql",
+            "MATCH (a:N) LET d = a.k CALL (d) { FILTER d > 0 MATCH ()-[d:R]->{1,2}() \
+             RETURN count(*) AS c } FILTER c = 0 DETACH DELETE a",
+        ),
+        (
+            "cypher",
+            "MATCH (a:N) WITH a, a.k AS d CALL (d) { WITH d WHERE d > 0 \
+             MATCH ()-[d:R*1..2]->() RETURN count(*) AS c } WITH a, c WHERE c = 0 DETACH DELETE a",
+        ),
+    ] {
+        assert_error(language, query);
+    }
+}
+
+/// One edge, or a literal, is known not to be a list of edges before anything runs, also where
+/// no row comes to the pattern.
+#[test]
+fn one_edge_is_no_longer_edge_before_the_query_runs() {
+    for (language, query) in [
+        (
+            "gql",
+            "MATCH ()-[d:X]->() OPTIONAL MATCH ()-[d]->{1,2}() RETURN 1",
+        ),
+        (
+            "gql",
+            "MATCH ()-[d:X]->() CALL (d) { MATCH ()-[d]->{1,2}() RETURN 1 AS o } RETURN o",
+        ),
+        (
+            "gql",
+            "MATCH (:X) LET d = 1 CALL (d) { MATCH ()-[d]->{1,2}() RETURN 1 AS o } RETURN o",
+        ),
+        (
+            "cypher",
+            "MATCH ()-[d:X]->() OPTIONAL MATCH ()-[d*1..2]->() RETURN 1",
+        ),
+        (
+            "cypher",
+            "MATCH ()-[d:X]->() CALL { WITH d MATCH ()-[d*1..2]->() RETURN 1 AS o } RETURN o",
+        ),
+        (
+            "cypher",
+            "MATCH (:X) WITH 1 AS d OPTIONAL MATCH ()-[d*1..2]->() RETURN 1",
+        ),
+    ] {
+        let error = run(&ring(), language, query).expect_err(query).to_string();
+        assert!(
+            error.contains("GRAFEO-Q002"),
+            "{language} `{query}`: {error}"
+        );
+    }
+}
+
+/// The same in a pattern comprehension, wherever it stands and whatever the edge comes from. A
+/// clause that matched the edge just before proves no list.
+#[test]
+fn one_edge_is_no_longer_edge_of_a_pattern_comprehension() {
+    let size = "size([()-[s:R*1..2]->(b) | b.k])";
+    let forms = [
+        format!("RETURN {size} AS n"),
+        format!("WITH {size} AS n RETURN n"),
+        format!("WITH s WHERE {size} > 0 RETURN 1 AS n"),
+    ];
+    for rows in [
+        "MATCH ()-[s:R]->()",
+        "MATCH ()-[q:R]->() WITH q AS s",
+        "MATCH ()-[q:R]->() UNWIND [q] AS s",
+    ] {
+        for form in &forms {
+            assert_error("cypher", &format!("{rows} {form}"));
+        }
+    }
+    for form in &forms {
+        let query = format!("MATCH ()-[q:R]->() WITH [q] AS s {form}");
+        assert_eq!(run(&ring(), "cypher", &query).unwrap(), [1; 4], "{query}");
+    }
+}
+
+/// A list expression runs its subquery once per item, and a pattern comprehension is a
+/// subquery too.
+#[test]
+fn a_longer_edge_in_a_list_expression_is_checked_too() {
+    for rows in NOT_NODES {
+        for (language, condition) in [
+            (
+                "gql",
+                "any(i IN [1] WHERE NOT EXISTS { MATCH (a)-[d:R]->{1,2}() })",
+            ),
+            (
+                "cypher",
+                "any(i IN [1] WHERE NOT EXISTS { (a)-[d:R*1..2]->() })",
+            ),
+            (
+                "cypher",
+                "none(i IN [1] WHERE EXISTS { MATCH (a)-[d:R*1..2]->() })",
+            ),
+            ("cypher", "size([(a)-[d:R*1..2]->() | 1]) = 0"),
+            (
+                "cypher",
+                "size([()-[d:R*1..2]->(c) WHERE c.k = 99 | c.k]) = 0",
+            ),
+        ] {
+            let (row, after) = if language == "gql" {
+                (rows[0], "FILTER")
+            } else {
+                (rows[1], "WITH * WHERE")
+            };
+            let query = format!("{row} {after} {condition} DETACH DELETE a");
+            let db = ring();
+            let ran = run(&db, language, &query);
+            assert!(ran.is_err(), "{language} `{query}` ran");
+            assert_eq!(
+                left(&db),
+                [Value::Int64(4), Value::Int64(0)],
+                "{language} `{query}` wrote before its error"
+            );
+        }
+    }
+}
+
+/// Bodies whose pattern gives one name to a node and to an edge; `s` is a node of the row.
+const TWO_KINDS: [(&str, &str); 24] = [
+    ("gql cypher", "(k)-[k:R]->{1,2}(b)"),
+    ("gql cypher", "(a)-[k:R]->{1,2}(k)"),
+    ("gql cypher", "(k)-[k:R]->{1}(b)"),
+    ("gql cypher", "(k)-[k:R]->(b)"),
+    ("gql cypher", "(a)-[k:R]->(k)"),
+    ("gql cypher", "(s)-[k:R]->{1,2}(k)"),
+    ("gql cypher", "(a)-[k:R]->(b)-[:R]->(k)"),
+    ("gql cypher", "(s)-[s:R]->{1,2}(b)"),
+    ("gql cypher", "()-[s:R]->{1,2}(b)"),
+    ("gql cypher", "()-[s:R]->(b)"),
+    ("gql", "(k)-[k:R]->?(b)"),
+    ("gql", "(k), ()-[k:R]->{1,2}()"),
+    ("gql", "()-[k:R]->{1,2}(), (k)"),
+    ("gql", "(k) ((x)-[:R]->(z)){1,2} (c), (c)-[k:R]->(b)"),
+    ("gql", "(k) ((x)-[k:R]->(z)){1,2} (c)"),
+    ("gql", "((k)-[k:R]->(b)){1,2}"),
+    ("gql", "((k)-[:R]->(b) | (a)-[k:R]->(b))"),
+    ("gql", "ANY SHORTEST (k)-[k:R]->{1,2}(b)"),
+    ("gql", "ANY SHORTEST (a)-[k:R]->(b)-[:R]->(c), (k)"),
+    ("gql", "ANY SHORTEST (a)-[:R]->(k)-[:R]->(b), ()-[k:R]->()"),
+    ("gql", "ANY SHORTEST (a)-[s:R]->{1,2}(b)"),
+    ("gql", "ANY SHORTEST (a)-[:R]->(b)-[s:R]->{1,2}(c)"),
+    ("cypher", "q = shortestPath((k)-[k:R*1..2]->(b))"),
+    ("cypher", "q = shortestPath((a)-[s:R*1..2]->(b))"),
+];
+
+/// Bodies whose path has the name of a node or an edge in them.
+const PATH_AND_ELEMENT: [(&str, &str); 23] = [
+    ("gql cypher", "p = (p)-[:R]->(b)"),
+    ("gql cypher", "p = (a)-[:R]->(p)"),
+    ("gql cypher", "p = (a)-[p:R]->(b)"),
+    ("gql cypher", "p = (a)-[p:R]->{1,2}(b)"),
+    ("gql cypher", "p = (p)-[:R]->{1,2}(b)"),
+    ("gql cypher", "p = (p:N)"),
+    ("gql cypher", "p = (a)-[:R]->(p)-[:R]->(b)"),
+    ("gql cypher", "p = (a)-[:R]->(b), (p)"),
+    ("gql cypher", "(p), p = (a)-[:R]->(b)"),
+    ("gql cypher", "p = (a)-[:R]->(b) MATCH (p)"),
+    ("gql cypher", "(p) MATCH p = (a)-[:R]->(b)"),
+    ("gql cypher", "()-[p:R]->() MATCH p = (a)-[:R]->(b)"),
+    ("gql cypher", "s = (s)-[:R]->(b)"),
+    ("gql", "((p = (p)-[:R]->(b)))"),
+    ("gql", "p = (a) ((x)-[:R]->(p)){1,2} (b)"),
+    ("gql", "p = (a) ((x)-[p:R]->(y)){1,2} (b)"),
+    ("gql", "p = ANY SHORTEST (p:N)-[:R]->{1,2}(b)"),
+    ("gql", "p = ANY SHORTEST (a)-[p:R]->{1,2}(b)"),
+    ("gql", "p = ANY SHORTEST (a)-[p:R]->(b)"),
+    ("gql", "p = ANY SHORTEST (a)-[:R]->(p)-[:R]->(b)"),
+    ("cypher", "p = shortestPath((p)-[:R*1..2]->(b))"),
+    ("cypher", "p = shortestPath((a)-[p:R*1..2]->(b))"),
+    ("cypher", "p = allShortestPaths((a)-[:R*1..2]->(p))"),
+];
+
+/// Conditions on `s` with a body, true of a row for which the pattern `{}` has no match.
+const NO_MATCH: [(&str, &str); 9] = [
+    ("gql cypher", "NOT EXISTS { MATCH {} }"),
+    ("cypher", "NOT EXISTS { {} }"),
+    ("gql cypher", "COUNT { MATCH {} } = 0"),
+    ("gql", "VALUE { MATCH {} RETURN count(*) } = 0"),
+    ("cypher", "size([{} | 1]) = 0"),
+    (
+        "gql cypher",
+        "EXISTS { MATCH (z) WHERE NOT EXISTS { MATCH {} } }",
+    ),
+    ("gql cypher", "any(i IN [1] WHERE NOT EXISTS { MATCH {} })"),
+    (
+        "gql cypher",
+        "size([i IN [1] WHERE EXISTS { MATCH {} } | i]) = 0",
+    ),
+    (
+        "gql cypher",
+        "CASE WHEN EXISTS { MATCH {} } THEN false ELSE true END",
+    ),
+];
+
+#[test]
+fn one_name_for_a_node_and_an_edge_is_refused_in_every_body() {
+    assert_two_kinds_refused(&TWO_KINDS);
+}
+
+#[test]
+fn one_name_for_a_path_and_an_element_is_refused_in_every_body() {
+    assert_two_kinds_refused(&PATH_AND_ELEMENT);
+}
+
+/// Each of `patterns`, a pattern with the languages that have it, in each condition of
+/// [`NO_MATCH`] is refused before anything is written.
+fn assert_two_kinds_refused(patterns: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for (languages, pattern) in patterns {
+        for (hosts, condition) in NO_MATCH {
+            // A path name, a search and a second MATCH stand behind MATCH only
+            let bare = !["=", "ANY", "MATCH"]
+                .iter()
+                .any(|word| pattern.contains(word));
+            if !bare && !condition.contains("MATCH {}") {
+                continue;
+            }
+            let comprehension = condition.contains("[{}");
+            for language in languages.split(' ').filter(|name| hosts.contains(name)) {
+                let condition = condition.replace("{}", &written_in(language, pattern));
+                let mut queries = vec![
+                    format!("MATCH (s) WHERE {condition} DETACH DELETE s"),
+                    format!("MATCH (s) RETURN {condition} AS none"),
+                ];
+                // A pattern comprehension is not supported in these two
+                if !comprehension {
+                    queries.push(format!("MATCH (s) SET s.hit = ({condition})"));
+                    queries.push(format!("MATCH (s) RETURN s.k AS k ORDER BY {condition}"));
+                }
+                for query in queries {
+                    let db = ring();
+                    match db.execute_language(&query, language, None) {
+                        Ok(_) => wrong.push(format!("{language}, ran: {query}")),
+                        Err(error) if !error.to_string().contains("GRAFEO-Q002") => {
+                            wrong.push(format!("{language}, {error}: {query}"));
+                        }
+                        Err(_) => {}
+                    }
+                    if left(&db) != [Value::Int64(4), Value::Int64(0)] {
+                        wrong.push(format!("{language}, wrote: {query}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// A path of the body may have a name that only the row around it, or a body around it, has.
+#[test]
+fn a_path_may_have_the_name_of_something_around_its_body() {
+    for (language, query, wanted) in [
+        (
+            "gql cypher",
+            "MATCH (p:N) RETURN COUNT { MATCH p = (a)-[:R]->(b) WHERE length(p) = 1 }",
+            vec![4; 4],
+        ),
+        (
+            "gql cypher",
+            "MATCH ()-[p]->() RETURN COUNT { MATCH p = (a)-[:R]->(b) WHERE length(p) = 1 }",
+            vec![4; 4],
+        ),
+        (
+            "gql",
+            "MATCH (n) LET p = 1 RETURN COUNT { MATCH p = (a)-[:R]->(b) WHERE length(p) = 1 }",
+            vec![4; 4],
+        ),
+        (
+            "gql cypher",
+            "MATCH p = (c)-[:R]->(d) RETURN COUNT { MATCH p = (a)-[:R]->(b) }",
+            vec![4; 4],
+        ),
+        (
+            "gql cypher",
+            "MATCH (n) RETURN COUNT { MATCH (p:N) WHERE EXISTS { MATCH p = (a)-[:R]->(b) } }",
+            vec![4; 4],
+        ),
+        (
+            "gql",
+            "MATCH (p) RETURN COUNT { MATCH p = ANY SHORTEST (a)-[:R]->{1,2}(b) }",
+            vec![8; 4],
+        ),
+    ] {
+        for language in language.split(' ') {
+            let found = run(&ring(), language, query);
+            let found = found.unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
+            assert_eq!(found, wanted, "{language} `{query}`");
+        }
+    }
+}
+
+/// A body inside another sees the path of the outer one, not what the row calls by its name.
+#[test]
+fn a_path_of_the_body_around_is_no_node() {
+    for row in ["MATCH (s)", "MATCH (p)"] {
+        for language in ["gql", "cypher"] {
+            let query = format!(
+                "{row} WHERE NOT EXISTS {{ MATCH p = (a)-[:R]->(b) \
+                 WHERE EXISTS {{ MATCH (p)-[:R]->(b) }} }} DETACH DELETE {}",
+                &row[7..8]
+            );
+            let db = ring();
+            let error = (db.execute_language(&query, language, None))
+                .expect_err(&query)
+                .to_string();
+            assert!(
+                error.contains("is a path, so it cannot also be a node"),
+                "{language} `{query}`: {error}"
+            );
+            assert_eq!(left(&db), [Value::Int64(4), Value::Int64(0)], "{query}");
+        }
+    }
+}
+
+/// The variable of a list expression hides a name of the row, and a filter that moves below a
+/// `WITH` still reads what the `WITH` leaves out.
+#[test]
+fn names_in_a_list_expression_are_its_own() {
+    for (language, query, wanted) in [
+        (
+            "gql",
+            "MATCH (n:N)-[s]->() LET l = [n] FILTER any(s IN l WHERE EXISTS { MATCH (s)-[:R]->() }) \
+             RETURN n.k",
+            vec![1, 2, 3, 4],
+        ),
+        (
+            "cypher",
+            "MATCH (n:N)-[s]->() WITH n, s, [n] AS l \
+             WHERE any(s IN l WHERE EXISTS { (s)-[:R]->() }) RETURN n.k",
+            vec![1, 2, 3, 4],
+        ),
+        (
+            "gql",
+            "MATCH (p:N) WITH p.k AS n WHERE any(x IN [2] WHERE p.k > x) RETURN n",
+            vec![3, 4],
+        ),
+    ] {
+        let found = run(&ring(), language, query);
+        let found = found.unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
+        assert_eq!(found, wanted, "{language} `{query}`");
+    }
 }
 
 /// A plain `MATCH` of a name that holds a value finds nothing, so what follows it does not run.
@@ -526,6 +953,7 @@ fn a_kept_plan_checks_each_value_of_a_parameter() {
 /// body binds or gives itself, and values its conditions read.
 #[test]
 fn nodes_nulls_and_names_of_the_body_run_as_before() {
+    let mut wrong = Vec::new();
     for (language, query, wanted) in [
         ("gql", "MATCH (d:N) RETURN COUNT { MATCH (d) }", vec![1; 4]),
         (
@@ -599,6 +1027,99 @@ fn nodes_nulls_and_names_of_the_body_run_as_before() {
             "MATCH (d:N) WITH d.k AS k RETURN COUNT { MATCH (d) }",
             vec![4; 4],
         ),
+        (
+            "gql",
+            "MATCH ()-[d:R]->{2}() RETURN COUNT { MATCH ()-[d:R]->{1,2}() }",
+            vec![1; 4],
+        ),
+        (
+            "cypher",
+            "MATCH ()-[d:R*2]->() RETURN COUNT { MATCH ()-[d:R*1..2]->() }",
+            vec![1; 4],
+        ),
+        (
+            "cypher",
+            "MATCH ()-[r:R]->() WITH [r] AS d RETURN COUNT { MATCH ()-[d:R*1..2]->() }",
+            vec![1; 4],
+        ),
+        (
+            "cypher",
+            "MATCH (q:N)-[r:R]->() WITH q, collect(r) AS d \
+             RETURN COUNT { MATCH (q)-[d:R*1..2]->() }",
+            vec![1; 4],
+        ),
+        (
+            "cypher",
+            "MATCH p = ()-[:R*2]->() WITH relationships(p) AS d \
+             RETURN COUNT { MATCH ()-[d:R*1..2]->() }",
+            vec![1; 4],
+        ),
+        (
+            "cypher",
+            "MATCH (q:N) WITH q, [] AS d RETURN COUNT { MATCH ()-[d:R*1..2]->() }",
+            vec![0; 4],
+        ),
+        (
+            "cypher",
+            "MATCH (q:N) WITH q, null AS d RETURN COUNT { MATCH ()-[d:R*1..2]->() }",
+            vec![0; 4],
+        ),
+        (
+            "cypher",
+            "MATCH ()-[r:R]->() WITH [r, null] AS d RETURN COUNT { MATCH ()-[d:R*1..2]->() }",
+            vec![0; 4],
+        ),
+        // A condition before the pattern drops the value, or another branch of a union has the name.
+        (
+            "gql",
+            "MATCH ()-[r:R]->() FOR d IN [[r], 5] CALL (d) { FILTER NOT d IS TYPED INTEGER \
+             MATCH ()-[d:R]->{1,2}() RETURN count(*) AS c } RETURN c",
+            vec![0, 0, 0, 0, 1, 1, 1, 1],
+        ),
+        (
+            "gql",
+            "MATCH ()-[r:R]->() FOR d IN [[r], 5] CALL (d) { LET t = d IS TYPED INTEGER \
+             FILTER NOT t MATCH ()-[d:R]->{1,2}() RETURN count(*) AS c } RETURN c",
+            vec![0, 0, 0, 0, 1, 1, 1, 1],
+        ),
+        (
+            "gql",
+            "MATCH ()-[r:R]->() FOR d IN [[r], 5] FILTER d IS TYPED INTEGER \
+             OR (NOT d IS TYPED INTEGER AND EXISTS { MATCH ()-[d:R]->{1,2}() }) RETURN count(*)",
+            vec![8],
+        ),
+        (
+            "cypher",
+            "WITH 2 AS d CALL { WITH d RETURN d AS e UNION ALL \
+             MATCH ()-[d:R*1..2]->() RETURN size(d) AS e } RETURN sum(e)",
+            vec![14],
+        ),
+        // No row gets past such a condition to the pattern.
+        (
+            "gql",
+            "MATCH (a:N) LET d = a.k CALL (d) { FILTER d < 0 MATCH ()-[d:R]->{1,2}() \
+             RETURN count(*) AS c } RETURN c",
+            vec![0; 4],
+        ),
+        (
+            "cypher",
+            "MATCH (a:N) WITH a.k AS d CALL (d) { WITH d WHERE d < 0 MATCH ()-[d:R*1..2]->() \
+             RETURN count(*) AS c } RETURN c",
+            vec![0; 4],
+        ),
+        // A condition that compares the edges with a value is no pattern of that name.
+        (
+            "gql",
+            "MATCH (a:N) LET d = a.k CALL (d) { MATCH ()-[r:R]->{1,2}() WHERE r = d \
+             RETURN count(*) AS c } RETURN c",
+            vec![0; 4],
+        ),
+        (
+            "cypher",
+            "MATCH (a:N) WITH a.k AS d CALL (d) { MATCH ()-[r:R*1..2]->() WHERE r = d \
+             RETURN count(*) AS c } RETURN c",
+            vec![0; 4],
+        ),
         // The body gives the name something else before a pattern uses it.
         (
             "cypher",
@@ -637,10 +1158,12 @@ fn nodes_nulls_and_names_of_the_body_run_as_before() {
             vec![3],
         ),
     ] {
-        let found = run(&ring(), language, query);
-        let found = found.unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
-        assert_eq!(found, wanted, "{language} `{query}`");
+        match run(&ring(), language, query) {
+            Ok(found) if found == wanted => {}
+            found => wrong.push(format!("{language} `{query}`: {found:?}, not {wanted:?}")),
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// What to write for the nodes of a mixed list: the label test, and a plain `MATCH`.
@@ -1172,7 +1695,7 @@ fn a_call_without_yield_beside_a_match_keeps_its_nodes() {
         ),
         (
             "cypher",
-            "MATCH (c:N) CALL seven() WITH c, size([(d:N)-->(c) | 1]) AS n SET c.hit = n",
+            "MATCH (c:N) CALL seven() WITH c, size([(x:N)-->(c) | 1]) AS n SET c.hit = n",
             4,
         ),
     ] {
@@ -1345,11 +1868,11 @@ fn a_call_checks_a_name_that_nothing_around_it_matched() {
     }
 }
 
-/// A pattern in the ORDER BY of a RETURN reads the node or edge of the MATCH, also where a computed
-/// column has its name: the columns' kinds were known, so it was refused. After a WITH the name is
-/// the column. `k` 1 has no edge out, 2 has one and 3 has two.
+/// A pattern in the ORDER BY of a RETURN reads the returned column of its name, as after a WITH: a
+/// computed column is no node or edge, and a null has no edges. `k` 1 has no edge out, 2 has one
+/// and 3 has two.
 #[test]
-fn a_pattern_in_an_order_by_reads_the_node_that_a_column_hides() {
+fn a_pattern_in_an_order_by_reads_the_column_that_hides_a_node() {
     let db = GrafeoDB::new_in_memory();
     db.execute("INSERT (a:N {k: 1}), (b:N {k: 2})-[:R {k: 5}]->(a), (c:N {k: 3})-[:R {k: 6}]->(a), (c)-[:R {k: 7}]->(b)")
         .unwrap();
@@ -1362,29 +1885,36 @@ fn a_pattern_in_an_order_by_reads_the_node_that_a_column_hides() {
             .collect()
     };
     for language in ["gql", "cypher"] {
-        for hiding in ["1", "'a'", "[1]", "null", "{z: 1}", "p.k", "p.k + 1"] {
-            for distinct in ["", "DISTINCT "] {
-                let nodes =
-                    format!("MATCH (p:N) RETURN {distinct}p.k AS k, {hiding} AS p ORDER BY");
-                for (key, found) in [
-                    ("COUNT { MATCH (p)-[:R]->() } DESC", &[3, 2, 1][..]),
-                    ("COUNT { MATCH (p)-[:R]->() } DESC LIMIT 1", &[3]),
-                    ("EXISTS { MATCH (p)-[:R]->() }, k DESC", &[1, 3, 2]),
-                    ("EXISTS { MATCH (p)-[:R]->() }, k DESC LIMIT 2", &[1, 3]),
-                    ("COUNT { MATCH (:N)-[:R]->(p) } DESC, k", &[1, 2, 3]),
-                ] {
-                    assert_eq!(
-                        order(language, &format!("{nodes} {key}")),
-                        found,
-                        "{language} `{nodes} {key}`"
+        for distinct in ["", "DISTINCT "] {
+            let nodes = format!("MATCH (p:N) RETURN {distinct}p.k AS k");
+            let edges = format!("MATCH ()-[p:R]->() RETURN {distinct}p.k AS k");
+            let of_an_edge = "EXISTS { MATCH (:N {k: 2})-[p]->() } DESC, k";
+            for key in [
+                "COUNT { MATCH (p)-[:R]->() } DESC, k",
+                "COUNT { MATCH (p)-[:R]->() } DESC, k LIMIT 1",
+                "EXISTS { MATCH (p)-[:R]->() }, k",
+                "COUNT { MATCH (:N)-[:R]->(p) } DESC, k",
+            ] {
+                for hiding in ["1", "'a'", "[1]", "{z: 1}", "p.k", "p.k + 1"] {
+                    let query = format!("{nodes}, {hiding} AS p ORDER BY {key}");
+                    assert!(
+                        db.execute_language(&query, language, None).is_err(),
+                        "{language} `{query}`"
                     );
                 }
-                let edges = format!(
-                    "MATCH ()-[p:R]->() RETURN {distinct}p.k AS k, {hiding} AS p \
-                     ORDER BY EXISTS {{ MATCH (:N {{k: 2}})-[p]->() }} DESC, k DESC"
-                );
-                assert_eq!(order(language, &edges), [5, 7, 6], "{language} `{edges}`");
+                let query = format!("{nodes}, null AS p ORDER BY {key}");
+                let found = &[1, 2, 3][..if key.contains("LIMIT") { 1 } else { 3 }];
+                assert_eq!(order(language, &query), found, "{language} `{query}`");
             }
+            for hiding in ["1", "'a'", "[1]", "{z: 1}", "p.k", "p.k + 1"] {
+                let query = format!("{edges}, {hiding} AS p ORDER BY {of_an_edge}");
+                assert!(
+                    db.execute_language(&query, language, None).is_err(),
+                    "{language} `{query}`"
+                );
+            }
+            let query = format!("{edges}, null AS p ORDER BY {of_an_edge}");
+            assert_eq!(order(language, &query), [5, 6, 7], "{language} `{query}`");
         }
     }
     // A column that is a node is read itself.

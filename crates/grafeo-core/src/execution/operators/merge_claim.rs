@@ -16,15 +16,14 @@
 //! - a node the MERGE creates: its labels, sorted and once each, and its
 //!   match properties, sorted by name, each by the identity a UNIQUE
 //!   constraint compares (`1` and `1.0` are one value, a string and a number
-//!   two, zoned values by their instant); a null entry is left out, as it
-//!   matches an absent property and the created node has none;
+//!   two, zoned values by their instant); a null is an error before the claim;
 //! - a node the row holds: its id;
 //! - a relationship: its type, its match properties as for a node, and its
 //!   direction.
 //!
-//! A value that reads another element of the pattern (`id(a)`) is left out as
-//! well: it may differ in each transaction, and one key too many in common is
-//! only a conflict that a retry solves.
+//! A value that reads another element of the pattern (`id(a)`) is left out, by
+//! a null in its place: it may differ in each transaction, and one key too many
+//! in common is only a conflict that a retry solves.
 //!
 //! A path and its reverse are one key (the smaller fingerprint of the two
 //! orientations), and a pattern with an undirected relationship claims two:
@@ -65,7 +64,7 @@ impl ClaimDirection {
 
 /// One element of a pattern's key, borrowed from the pattern as written: the
 /// key is read in its canonical form (labels sorted and once each, properties
-/// by name without the null entries) when it is hashed or shown, so building
+/// by name without the values left out) when it is hashed or shown, so building
 /// one for every row that creates copies nothing.
 #[derive(Debug, Clone, Copy)]
 enum Element<'a> {
@@ -113,7 +112,7 @@ fn equal_to_itself(value: &Value) -> bool {
     }
 }
 
-/// Whether every match value of `properties` but the nulls is equal to
+/// Whether every match value of `properties` but those left out is equal to
 /// itself: a pattern with one that is not matches nothing.
 fn claimable(properties: &[(String, Value)]) -> bool {
     properties
@@ -131,9 +130,8 @@ fn canonical_labels(labels: &[String]) -> SmallVec<[&str; 4]> {
     sorted
 }
 
-/// The match entries of `properties` a key reads: without the nulls (a null
-/// entry matches an absent property, and the created element has none), by
-/// name, on the stack for the usual few.
+/// The match entries of `properties` a key reads: without the nulls, which
+/// stand for values left out, by name, on the stack for the usual few.
 fn canonical_properties(properties: &[(String, Value)]) -> SmallVec<[(&str, &Value); 4]> {
     let mut kept: SmallVec<[(&str, &Value); 4]> = properties
         .iter()

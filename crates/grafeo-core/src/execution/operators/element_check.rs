@@ -1,12 +1,15 @@
-//! Refuses a row whose value stands where a subquery's pattern needs a node or an edge.
+//! Refuses a row whose value stands where a subquery's pattern needs a node, an edge or a list of
+//! edges.
 
 use super::filter::Predicate;
-use super::{IdKind, Operator, OperatorError, OperatorResult, edge_at, id_kind, node_at};
+use super::{
+    IdKind, Operator, OperatorError, OperatorResult, edge_at, edge_list_at, id_kind, node_at,
+};
 use crate::execution::{DataChunk, ValueVector};
 
 /// Passes its input's rows on, and fails (22G12) at the first one that holds a value, or an
-/// element of the other kind, in a column the pattern after it reads as a node or as an edge.
-/// A null passes: it matches nothing.
+/// element of the other kind, in a column the pattern after it reads as a node, as an edge or
+/// as the list of edges of a longer one. A null passes: it matches nothing.
 ///
 /// The pattern itself finds such a value only when it gets there: a condition on the name, or
 /// a pattern beside it without a match, ends it first, and `NOT EXISTS` would then be true.
@@ -16,18 +19,27 @@ pub struct ElementCheckOperator {
     nodes: Vec<usize>,
     /// The columns it reads as edges.
     edges: Vec<usize>,
+    /// The columns it reads as lists of edges.
+    edge_lists: Vec<usize>,
     /// The rows the pattern runs for, if not all.
     guard: Option<Box<dyn Predicate>>,
 }
 
 impl ElementCheckOperator {
-    /// The rows of `input`, whose columns `nodes` must hold nodes and `edges` edges.
+    /// The rows of `input`, whose columns `nodes` must hold nodes, `edges` edges and
+    /// `edge_lists` lists of edges.
     #[must_use]
-    pub fn new(input: Box<dyn Operator>, nodes: Vec<usize>, edges: Vec<usize>) -> Self {
+    pub fn new(
+        input: Box<dyn Operator>,
+        nodes: Vec<usize>,
+        edges: Vec<usize>,
+        edge_lists: Vec<usize>,
+    ) -> Self {
         Self {
             input,
             nodes,
             edges,
+            edge_lists,
             guard: None,
         }
     }
@@ -42,18 +54,19 @@ impl ElementCheckOperator {
 
 impl ElementCheckOperator {
     /// Refuses the first row of `chunk` that the pattern runs for and that `holds` finds nothing
-    /// in, neither an element of the `kind` nor a null, with what `refuse` says of it.
+    /// in, neither what the pattern needs nor a null, with what `refuse` says of it. A column
+    /// typed as elements of the `kind` is not looked at.
     fn check(
         &self,
         chunk: &DataChunk,
         columns: &[usize],
-        kind: IdKind,
+        kind: Option<IdKind>,
         holds: impl Fn(&ValueVector, usize) -> bool,
         refuse: impl Fn(&ValueVector, usize) -> Result<(), OperatorError>,
     ) -> Result<(), OperatorError> {
         for column in columns.iter().filter_map(|&column| chunk.column(column)) {
             // A column typed as what the pattern needs holds nothing else.
-            if id_kind(column) == Some(kind) {
+            if kind.is_some() && id_kind(column) == kind {
                 continue;
             }
             for row in chunk.selected_indices() {
@@ -81,16 +94,23 @@ impl Operator for ElementCheckOperator {
         self.check(
             &chunk,
             &self.nodes,
-            IdKind::Node,
+            Some(IdKind::Node),
             |column, row| column.get_node_id(row).is_some(),
             |column, row| node_at(column, row).map(|_| ()),
         )?;
         self.check(
             &chunk,
             &self.edges,
-            IdKind::Edge,
+            Some(IdKind::Edge),
             |column, row| column.get_edge_id(row).is_some(),
             |column, row| edge_at(column, row).map(|_| ()),
+        )?;
+        self.check(
+            &chunk,
+            &self.edge_lists,
+            None,
+            |column, row| edge_list_at(column, row).is_ok(),
+            |column, row| edge_list_at(column, row).map(|_| ()),
         )?;
         Ok(Some(chunk))
     }

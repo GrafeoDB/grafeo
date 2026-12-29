@@ -314,13 +314,15 @@ fn a_call_after_a_where_runs_for_the_filtered_rows() {
 #[test]
 fn a_where_reads_only_the_variables_bound_before_it() {
     let db = town();
-    let error = db
-        .execute("MATCH (a:Person) WHERE b.age > 3 MATCH (b:Person) RETURN a.name")
-        .expect_err("`b` is bound only after the WHERE");
-    assert!(
-        error.to_string().contains("Undefined variable 'b'"),
-        "{error}"
-    );
+    for query in [
+        "MATCH (a:Person) WHERE b.age > 3 MATCH (b:Person) RETURN a.name",
+        "MATCH (a:Person {name: 'Al' + 'ix'}) WHERE b.age > 3 MATCH (b:Person) RETURN a.name",
+        "MATCH (a:Person WHERE b.age > 3) MATCH (b:Person) RETURN a.name",
+    ] {
+        let error = (db.execute(query)).expect_err("`b` is bound only later");
+        let error = error.to_string();
+        assert!(error.contains("Undefined variable 'b'"), "{query}: {error}");
+    }
 }
 
 // ---------------------------------------------------------------------------

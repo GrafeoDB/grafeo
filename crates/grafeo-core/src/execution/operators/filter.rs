@@ -1484,11 +1484,11 @@ impl ExpressionPredicate {
         }
     }
 
-    /// Whether the row holds, for the pattern variable `name`, anything but a
-    /// node (an edge, for `edge`) or a null: a reference of the other kind or
-    /// a value, which is recorded as an operand of the wrong kind (22G12) by
-    /// the check of [`node_at`](super::node_at) and [`edge_at`](super::edge_at).
-    fn refused_reference(&self, name: &str, edge: bool, chunk: &DataChunk, row: usize) -> bool {
+    /// Whether the row holds, for the pattern variable `name`, anything but what
+    /// is `needed` (a node, an edge or a list of edges) or a null: a reference
+    /// of another kind or a value, which is recorded as an operand of the wrong
+    /// kind (22G12).
+    fn refused_reference(&self, name: &str, needed: Needed, chunk: &DataChunk, row: usize) -> bool {
         let Some(column) = self
             .variable_columns
             .get(name)
@@ -1496,12 +1496,7 @@ impl ExpressionPredicate {
         else {
             return false;
         };
-        let checked = if edge {
-            super::edge_at(column, row).map(|_| ())
-        } else {
-            super::node_at(column, row).map(|_| ())
-        };
-        match checked {
+        match needed(column, row) {
             Ok(()) => false,
             Err(error) => {
                 self.errors.record(error);
@@ -1584,16 +1579,16 @@ impl ExpressionPredicate {
         row: usize,
         limit: usize,
     ) -> usize {
-        if [(pattern.start, false), (pattern.end, false)]
-            .into_iter()
+        let edge: Needed = match pattern.hops {
+            Hops::One => |column, row| super::edge_at(column, row).map(drop),
             // A variable-length pattern binds its edge variable to a list.
-            .chain(
-                pattern
-                    .edge
-                    .filter(|_| !matches!(pattern.hops, Hops::Path(_)))
-                    .map(|edge| (edge, true)),
-            )
-            .any(|(name, edge)| self.refused_reference(name, edge, chunk, row))
+            Hops::Path(_) => |column, row| super::edge_list_at(column, row).map(drop),
+        };
+        let node: Needed = |column, row| super::node_at(column, row).map(drop);
+        if [(pattern.start, node), (pattern.end, node)]
+            .into_iter()
+            .chain(pattern.edge.map(|name| (name, edge)))
+            .any(|(name, needed)| self.refused_reference(name, needed, chunk, row))
         {
             return 0;
         }
@@ -1716,7 +1711,7 @@ impl ExpressionPredicate {
         max_hops: Option<u32>,
     ) -> bool {
         if let Some(name) = pattern.edge {
-            match self.bound(name, chunk, row, edge_id_list) {
+            match self.bound(name, chunk, row, checked_edges) {
                 Bound::Null => return false,
                 Bound::To(edges) => {
                     return self.path_follows(&edges, start, end, pattern, max_hops);
@@ -5479,6 +5474,9 @@ fn checked_edge(column: &ValueVector, row: usize) -> Option<EdgeId> {
     super::edge_at(column, row).ok().flatten()
 }
 
+/// Fails (22G12) when a column does not hold, at a row, what a pattern needs there.
+type Needed = fn(&ValueVector, usize) -> Result<(), super::OperatorError>;
+
 /// What a row binds a variable of a subquery pattern to.
 enum Bound<T> {
     /// The row has no such variable: the pattern binds it.
@@ -5526,19 +5524,9 @@ fn to_decimal(value: &Value) -> Option<Decimal> {
     }
 }
 
-/// The edges of a path's edge list in `column`, as a variable-length expand
-/// writes it.
-fn edge_id_list(column: &ValueVector, row: usize) -> Option<Vec<EdgeId>> {
-    let Value::List(items) = column.get_value(row)? else {
-        return None;
-    };
-    items
-        .iter()
-        .map(|item| match item {
-            Value::EdgeRef(id) => Some(*id),
-            _ => None,
-        })
-        .collect()
+/// The list of edges `column` holds at `row`, as [`checked_node`].
+fn checked_edges(column: &ValueVector, row: usize) -> Option<Vec<EdgeId>> {
+    super::edge_list_at(column, row).ok().flatten()
 }
 
 /// What item `position` of a list of type `list` holds (see

@@ -4,7 +4,7 @@
 //! that can be optimized and executed.
 
 use super::common::{
-    CallImports, EdgeOccurrence, GeneratedNames, SubqueryKeys, add_write_clause,
+    CallImports, EdgeOccurrence, GeneratedNames, ProjectedColumn, SubqueryKeys, add_write_clause,
     branch_columns_differ, branch_output_columns, build_left_join_with_predicates, call_imports,
     check_branch_columns, collect_expression_variables, combine_with_and,
     comma_part_join_variables, comma_part_reads_earlier_rows, condition_reads, different_edges,
@@ -15,7 +15,7 @@ use super::common::{
 use super::pattern_conditions::PatternConditions;
 use crate::query::functions::resolve_call;
 use crate::query::limits::DepthBound;
-use crate::query::optimizer::bound_names;
+use crate::query::optimizer::{bound_names, same};
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
@@ -125,6 +125,8 @@ struct CypherTranslator {
     left_out: RefCell<HashSet<String>>,
     /// What a bare pattern in the WHERE being translated may not name.
     dropped: RefCell<Dropped>,
+    /// The same for the clause before, whose rows an ORDER BY after it reads.
+    dropped_below: RefCell<Dropped>,
     /// Whether the clause just translated is a CREATE that reads nothing of
     /// the graph: a CREATE right after it, reading nothing either, joins its
     /// operator (see [`CypherTranslator::translate_create_clause`]).
@@ -160,32 +162,21 @@ struct SortScope {
     /// aggregating nor DISTINCT: the input variables a sort key reads are
     /// kept for the sort (see [`CypherTranslator::sort_keeping_input`]).
     keeps_input: bool,
-    /// For a WITH that is DISTINCT, the variables of its input it does not
-    /// pass on (see [`CypherTranslator::left_out_by`]).
-    left_out: HashSet<String>,
 }
 
-/// The names of the rows below a WITH that a WHERE no longer has: one that aggregates, or an ORDER
-/// BY, SKIP or LIMIT stands between. A bare pattern brings in no name, so one of these is an error
-/// in it, where another pattern has a new variable.
+/// The names that a WITH before a clause, or the CALL around it, does not pass on to it. A bare
+/// pattern brings in no name, so one of these is an error in it, where another pattern has a new
+/// variable.
 #[derive(Clone, Default)]
 struct Dropped {
     names: HashSet<String>,
-    /// After a CALL without YIELD, the mark by which the planner knows the rows' other names (see
-    /// [`HIDDEN_COLUMN`]).
-    mark: String,
+    /// Those of them that a CALL without YIELD after the WITH may give anew: the planner knows.
+    given_anew: HashSet<String>,
+    /// After a CALL without YIELD, the mark of each WITH, by which the planner knows the other
+    /// names of the rows below it (see [`HIDDEN_COLUMN`]).
+    marks: Vec<String>,
     /// The names of the subqueries, comprehensions and lists around the pattern.
     own: HashSet<String>,
-}
-
-/// The column of a projection item and the text an ORDER BY key that repeats
-/// the item's expression has (the aggregate's own name for an aggregate).
-struct ProjectedColumn {
-    /// What tells its expression from another one.
-    identity: String,
-    name: String,
-    /// Whether the item has an alias, which names its column.
-    aliased: bool,
 }
 
 impl CypherTranslator {
@@ -199,6 +190,7 @@ impl CypherTranslator {
             with_columns: RefCell::new(None),
             left_out: RefCell::new(HashSet::new()),
             dropped: RefCell::default(),
+            dropped_below: RefCell::default(),
             after_create: Cell::new(false),
             plan_depth: Cell::new(DepthBound::UNKNOWN),
             in_foreach: Cell::new(false),
@@ -333,9 +325,13 @@ impl CypherTranslator {
         // What the clause before projected, if it was a WITH or a RETURN: an
         // ORDER BY sorts it. A WITH or RETURN sets it again; any other clause
         // (a CALL subquery whose body ends with a RETURN among them) clears it.
-        let mut sort_scope = self.sort_scope.take();
+        let sort_scope = self.sort_scope.take();
         let mut left_out = self.left_out.take();
         let mut dropped = self.dropped.take();
+        // An ORDER BY still reads what the WITH before it dropped
+        let below = self.dropped_below.take();
+        let after = matches!(clause, ast::Clause::OrderBy(_))
+            .then(|| std::mem::replace(&mut dropped, below));
         let after_create = self.after_create.take();
         // Not known while a subquery or a body in this clause is translated.
         let depth = self.plan_depth.replace(DepthBound::UNKNOWN);
@@ -357,16 +353,6 @@ impl CypherTranslator {
                 | ast::Clause::Limit(_)
                 | ast::Clause::Where(_)
         );
-        if ends_a_with
-            && let Some(scope) = &mut sort_scope
-            && let Some(with) = &input
-        {
-            left_out = if scope.keeps_input {
-                self.left_out_by(with)
-            } else {
-                std::mem::take(&mut scope.left_out)
-            };
-        }
         // After a WITH whose WHERE read variables it leaves out, a clause
         // other than ORDER BY, SKIP and LIMIT sees only the WITH's columns.
         let input = match (clause, input) {
@@ -390,6 +376,26 @@ impl CypherTranslator {
             *names = bound_names(input, self.call_scope.borrow().as_ref()).unwrap_or_default();
             self.call_imports.hide(names);
         }
+        // A clause may give anew what a WITH dropped: one before this one, or this one's patterns
+        for names in [&mut dropped.names, &mut dropped.given_anew] {
+            if names.is_empty() {
+                continue;
+            }
+            if let (false, Some(input)) = (may_join, &input) {
+                let bound = bound_names(input, self.call_scope.borrow().as_ref());
+                *names = bound.map_or_else(HashSet::new, |bound| &*names - &bound);
+            }
+            let patterns: &[ast::Pattern] = match clause {
+                ast::Clause::Match(m) | ast::Clause::OptionalMatch(m) => &m.patterns,
+                ast::Clause::Create(create) => &create.patterns,
+                ast::Clause::Merge(merge) => std::slice::from_ref(&merge.pattern),
+                _ => &[],
+            };
+            for name in patterns.iter().flat_map(Self::pattern_variables) {
+                names.remove(&name);
+            }
+        }
+        self.dropped.replace(dropped.clone());
         let plan = match clause {
             ast::Clause::Match(match_clause) => {
                 (self.call_imports).matching(input, &self.call_scope, |input| {
@@ -400,7 +406,6 @@ impl CypherTranslator {
                 self.translate_optional_match(match_clause, input)
             }
             ast::Clause::Where(where_clause) => {
-                self.dropped.replace(dropped.clone());
                 self.translate_where(where_clause, input, &left_out)
             }
             ast::Clause::With(with_clause) => self.translate_with(with_clause, input),
@@ -439,10 +444,16 @@ impl CypherTranslator {
         }
         if !ends_a_with {
             left_out.clear();
+        }
+        self.dropped_below.replace(dropped.clone());
+        if matches!(clause, ast::Clause::With(_)) {
             dropped = self.dropped.take();
+            left_out = self.left_out.take();
+        } else if matches!(clause, ast::Clause::Call(call) if call.yield_items.is_none()) {
+            dropped.given_anew.extend(dropped.names.drain());
         }
         self.left_out.replace(left_out);
-        self.dropped.replace(dropped);
+        self.dropped.replace(after.unwrap_or(dropped));
         self.after_create.set(matches!(
             clause,
             ast::Clause::Create(create_clause) if !create_reads_graph(create_clause)
@@ -704,11 +715,18 @@ impl CypherTranslator {
         whole_row: bool,
         translate: impl FnOnce() -> T,
     ) -> T {
+        let dropped = self.dropped.borrow().clone();
+        if !whole_row {
+            let inner = &mut *self.dropped.borrow_mut();
+            inner.names.extend(inner.given_anew.drain());
+            (inner.names).extend(names.iter().flatten().cloned());
+        }
         let call_scope = self.call_scope.replace(names);
         let with_columns = self.with_columns.take();
         let after_call = (self.after_call).replace_with(|row| row.clone().filter(|_| whole_row));
         let imports = self.call_imports.names.borrow().clone();
         let translated = translate();
+        self.dropped.replace(dropped);
         self.call_imports.names.replace(imports);
         self.call_scope.replace(call_scope);
         self.with_columns.replace(with_columns);
@@ -921,7 +939,8 @@ impl CypherTranslator {
                 "Empty MATCH pattern",
             )));
         }
-        let parts = patterns.iter().map(Self::pattern_variables);
+        let parts = (patterns.iter().any(Self::holds_a_condition))
+            .then(|| patterns.iter().map(Self::pattern_variables));
         self.pattern_conditions.within(parts, || {
             let Some((named, edges, groups)) = self.relationships_to_compare(patterns) else {
                 return self.translate_pattern_parts(patterns, input);
@@ -934,6 +953,38 @@ impl CypherTranslator {
                 None => plan,
             })
         })
+    }
+
+    /// Whether a condition of `pattern` may wait for a name bound later: an
+    /// element has a `WHERE` or a property that is no literal or parameter, or
+    /// the pattern is a path search.
+    fn holds_a_condition(pattern: &ast::Pattern) -> bool {
+        let computed = |properties: &[(String, ast::Expression)]| {
+            properties.iter().any(|(_, value)| {
+                !matches!(
+                    value,
+                    ast::Expression::Literal(_) | ast::Expression::Parameter(_)
+                )
+            })
+        };
+        let on_node = |node: &ast::NodePattern| computed(&node.properties);
+        match pattern {
+            ast::Pattern::Node(node) => on_node(node),
+            ast::Pattern::Path(path) => {
+                on_node(&path.start)
+                    || path.chain.iter().any(|step| {
+                        computed(&step.properties)
+                            || (step.length.is_some() && !step.properties.is_empty())
+                            || step.where_clause.is_some()
+                            || on_node(&step.target)
+                    })
+            }
+            ast::Pattern::NamedPath {
+                path_function,
+                pattern,
+                ..
+            } => path_function.is_some() || Self::holds_a_condition(pattern),
+        }
     }
 
     /// openCypher matches relationships isomorphically: a MATCH binds one
@@ -1401,11 +1452,15 @@ impl CypherTranslator {
         };
         let mut conditions = Vec::new();
         if let Some(name) = bound_edge {
-            conditions.push(LogicalExpression::Binary {
-                left: Box::new(LogicalExpression::Id(candidate.clone())),
-                op: BinaryOp::Eq,
-                right: Box::new(LogicalExpression::Id(name.clone())),
-            });
+            if quantified {
+                // `[r*]` of an empty list matches nothing
+                conditions.push(LogicalExpression::Binary {
+                    left: Box::new(LogicalExpression::Variable(name.clone())),
+                    op: BinaryOp::Ne,
+                    right: Box::new(LogicalExpression::List(Vec::new())),
+                });
+            }
+            conditions.push(same(&candidate, name.clone()));
         }
         if !rel.properties.is_empty() {
             conditions.push(self.build_property_predicate(&candidate, &rel.properties)?);
@@ -1568,14 +1623,7 @@ impl CypherTranslator {
 
         // For cycle patterns, enforce that expanded target == original source
         let expand = if is_cycle {
-            wrap_filter(
-                expand,
-                LogicalExpression::Binary {
-                    left: Box::new(LogicalExpression::Variable(expand_target)),
-                    op: BinaryOp::SameElement,
-                    right: Box::new(LogicalExpression::Variable(to_variable.clone())),
-                },
-            )
+            wrap_filter(expand, same(&expand_target, to_variable.clone()))
         } else {
             expand
         };
@@ -1639,30 +1687,12 @@ impl CypherTranslator {
         Ok((result, hop))
     }
 
-    /// The variables `with`, the plan of a WITH that does not aggregate (a
-    /// DISTINCT not yet put on it), reads its rows with and does not pass on.
-    /// None where its input's variables are not known here.
-    fn left_out_by(&self, with: &LogicalOperator) -> HashSet<String> {
-        let imports = self.call_scope.borrow();
-        let bound = super::common::with_input(with)
-            .and_then(|input| input.bound_variables(imports.as_ref()));
-        let columns = match self.with_columns.borrow().as_ref() {
-            Some(columns) => Some(columns.iter().cloned().collect()),
-            None => with.bound_variables(imports.as_ref()),
-        };
-        match (bound, columns) {
-            (Some(bound), Some(columns)) => &bound - &columns,
-            _ => HashSet::new(),
-        }
-    }
-
     /// Filters the rows by a WHERE. `left_out` holds the variables of a WITH
     /// before it that only an ORDER BY, SKIP or LIMIT still reads.
     ///
     /// # Errors
     ///
-    /// A subquery or pattern that names a variable in `left_out`: it would be
-    /// a new variable there, which matches rows the statement does not mean.
+    /// A subquery or pattern that names a variable in `left_out`.
     fn translate_where(
         &self,
         where_clause: &ast::WhereClause,
@@ -1676,23 +1706,7 @@ impl CypherTranslator {
             ))
         })?;
         let predicate = self.translate_predicate(&where_clause.predicate)?;
-        if !left_out.is_empty() && super::common::has_subquery(&predicate) {
-            let named = super::common::subquery_reads(&predicate).unwrap_or_else(|| {
-                let mut names = HashSet::new();
-                crate::query::planner::lpg::subquery::expression_names(&predicate, &mut names);
-                names
-            });
-            if let Some(name) = named.intersection(left_out).min() {
-                return Err(Error::from(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    format!(
-                        "Undefined variable '{name}': the WITH before this WHERE does not pass \
-                         it on. Add it to the WITH, or put the WHERE before the ORDER BY, SKIP \
-                         or LIMIT"
-                    ),
-                )));
-            }
-        }
+        super::common::check_names_left_out(&predicate, left_out)?;
 
         // When the input is a LeftJoin (from OPTIONAL MATCH), classify the
         // predicate so right-side references become join conditions rather
@@ -1770,21 +1784,22 @@ impl CypherTranslator {
                 plan = self.names.distinct_star(plan);
             }
 
+            self.left_out.take();
             self.sort_scope.replace(Some(SortScope {
                 clause: "WITH",
                 aggregating: false,
                 distinct: with_clause.distinct,
                 items: None,
                 keeps_input: false,
-                left_out: HashSet::new(),
             }));
             return Ok(plan);
         };
 
-        let mut dropped = Dropped::default();
+        let mut dropped = self.dropped.borrow().clone();
         if self.after_call.borrow().is_some() {
-            dropped.mark = self.names.next("\u{3}") + "\u{3}";
-            let expression = LogicalExpression::Variable(HIDDEN_COLUMN.to_string() + &dropped.mark);
+            let mark = self.names.next("\u{3}") + "\u{3}";
+            let expression = LogicalExpression::Variable(HIDDEN_COLUMN.to_string() + &mark);
+            dropped.marks.push(mark);
             let alias = None;
             input = LogicalOperator::Project(ProjectOp {
                 projections: vec![Projection { expression, alias }],
@@ -1793,7 +1808,7 @@ impl CypherTranslator {
                 group_variables: Vec::new(),
             });
         }
-        let bound = input.bound_variables(self.call_scope.borrow().as_ref());
+        let bound = bound_names(&input, self.call_scope.borrow().as_ref()).unwrap_or_default();
 
         // The items still read the imports the WITH gives another value.
         let missing;
@@ -1874,15 +1889,16 @@ impl CypherTranslator {
         };
         plan = with_imports(plan, missing, has_aggregates);
         // Before its WHERE, which keeps some of them for itself.
-        let left_out = if with_clause.distinct && !has_aggregates {
-            self.left_out_by(&plan)
-        } else {
-            HashSet::new()
+        let columns = plan.bound_variables(self.call_scope.borrow().as_ref());
+        let without = |names: &HashSet<String>| match &columns {
+            Some(columns) => names - columns,
+            None => HashSet::new(),
         };
-
+        let mut left_out = without(&bound);
+        dropped.names.extend(bound);
+        dropped.names = without(&dropped.names);
         if has_aggregates {
-            let columns = plan.bound_variables(self.call_scope.borrow().as_ref());
-            dropped.names = (bound.zip(columns)).map_or_else(HashSet::new, |(b, c)| &b - &c);
+            left_out.clear();
             self.dropped.replace(dropped.clone());
         }
         if let Some(where_clause) = &with_clause.where_clause {
@@ -1910,6 +1926,7 @@ impl CypherTranslator {
         }
 
         self.dropped.replace(dropped);
+        self.left_out.replace(left_out);
 
         if with_clause.distinct {
             plan = wrap_distinct(plan);
@@ -1921,7 +1938,6 @@ impl CypherTranslator {
             distinct: with_clause.distinct,
             items: Some(items.clone()),
             keeps_input: !has_aggregates && !with_clause.distinct,
-            left_out,
         }));
         Ok(plan)
     }
@@ -2253,7 +2269,7 @@ impl CypherTranslator {
                     .flat_map(|rel| [&mut rel.properties, &mut rel.target.properties]),
             ),
             &self.names,
-            ast::Expression::Variable,
+            ast::Expression::Parameter,
             |value| self.translate_expression(value),
         )?;
 
@@ -2309,21 +2325,12 @@ impl CypherTranslator {
                 .collect(),
             span: None,
         };
-        // A null in a MERGE pattern matches an absent or null property, as the MERGE operators
-        // match it (an insert stores no null); a pattern's property map compares by equality,
-        // which a null never meets, so those entries become conditions of the match.
-        let (matching, null_keys) = merge_match_entries(path);
-        let mut match_clauses = vec![ast::Clause::Match(ast::MatchClause {
-            patterns: vec![named(matching)],
+        // A null in a property map equals nothing, so its row reaches the CREATE, which refuses it.
+        let matching = ast::Clause::Match(ast::MatchClause {
+            patterns: vec![named(path)],
             span: None,
-        })];
-        if let Some(predicate) = null_keys {
-            match_clauses.push(ast::Clause::Where(ast::WhereClause {
-                predicate,
-                span: None,
-            }));
-        }
-        let matched = branch(match_clauses, merge_clause.on_match.as_ref());
+        });
+        let matched = branch(vec![matching], merge_clause.on_match.as_ref());
         // CREATE binds no path: the path variable is matched through the
         // elements it just created, every one of them bound.
         let mut create_clauses = vec![ast::Clause::Create(ast::CreateClause {
@@ -2509,7 +2516,6 @@ impl CypherTranslator {
             distinct: return_clause.distinct,
             items: items.map(<[ast::ProjectionItem]>::to_vec),
             keeps_input: false,
-            left_out: HashSet::new(),
         }));
         Ok(plan)
     }
@@ -3165,7 +3171,7 @@ impl CypherTranslator {
 
     /// The columns of a projection's `items` (see [`ProjectedColumn`]).
     fn projected_columns(&self, items: &[ast::ProjectionItem]) -> Result<Vec<ProjectedColumn>> {
-        items
+        let mut columns = items
             .iter()
             .map(|item| {
                 let (text, identity) = self.projection_text(&item.expression)?;
@@ -3176,7 +3182,16 @@ impl CypherTranslator {
                     aliased: item.alias.is_some(),
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        let read = |item: &ast::ProjectionItem| {
+            if contains_aggregate(&item.expression) {
+                return Ok(LogicalExpression::Literal(Value::Null));
+            }
+            self.translate_expression(&item.expression)
+        };
+        let read = items.iter().map(read).collect::<Result<Vec<_>>>()?;
+        crate::query::sort_by_column::read_columns_first(&mut columns, &read);
+        Ok(columns)
     }
 
     /// The text of a projected expression: the name of its column when it
@@ -3671,7 +3686,7 @@ impl CypherTranslator {
         match expr {
             ast::Expression::Literal(lit) => self.translate_literal(lit),
             ast::Expression::Variable(name) => Ok(LogicalExpression::Variable(name.clone())),
-            ast::Expression::Parameter(name) => Ok(LogicalExpression::Parameter(name.clone())),
+            ast::Expression::Parameter(name) => Ok(self.names.parameter(name)),
             ast::Expression::PropertyAccess { base, property } => {
                 if let ast::Expression::Variable(var) = base.as_ref() {
                     Ok(LogicalExpression::Property {
@@ -3958,13 +3973,13 @@ impl CypherTranslator {
     ///
     /// # Errors
     ///
-    /// A name that the WITH before the pattern does not pass on.
+    /// A name that a WITH before the pattern, or the CALL around it, does not pass on.
     fn reading_its_names(&self, pattern: LogicalOperator) -> Result<LogicalOperator> {
         let names = pattern.bound_variables(None).unwrap_or_default();
         let dropped = self.dropped.borrow();
         if let Some(name) = (&names & &dropped.names).difference(&dropped.own).min() {
             return Err(Error::from(QueryError::invalid_reference(format!(
-                "Undefined variable '{name}': the WITH before this WHERE does not pass it on"
+                "Undefined variable '{name}': it is not passed on to this pattern"
             ))));
         }
         let row = self.after_call.borrow();
@@ -3972,11 +3987,13 @@ impl CypherTranslator {
         let unknown = unknown.filter(|name| !name.starts_with("_anon_"));
         Ok(unknown.fold(pattern, |pattern, name| {
             let known = dropped.own.contains(&name);
-            let mark = if known { "" } else { &dropped.mark };
-            let column = LogicalExpression::Variable(format!("{HIDDEN_COLUMN}{mark}{name}"));
+            let marks = dropped.marks.iter().filter(|_| !known).map(String::as_str);
+            let anew = !known && dropped.given_anew.contains(&name);
+            let columns = (marks.chain(anew.then_some("\u{2}\u{3}")).chain([""]))
+                .map(|mark| LogicalExpression::Variable(format!("{HIDDEN_COLUMN}{mark}{name}")));
             let always = LogicalExpression::Unary {
                 op: UnaryOp::IsNotNull,
-                operand: Box::new(LogicalExpression::List(vec![column])),
+                operand: Box::new(LogicalExpression::List(columns.collect())),
             };
             wrap_filter(pattern, always)
         }))
@@ -4231,6 +4248,14 @@ impl CypherTranslator {
         input: LogicalOperator,
         expressions: impl Iterator<Item = &'e mut LogicalExpression>,
     ) -> Result<LogicalOperator> {
+        if self.after_call.borrow().is_some() {
+            // Only the planner knows the columns after a CALL without YIELD
+            for expression in expressions {
+                let whole = std::mem::replace(expression, LogicalExpression::Literal(Value::Null));
+                *expression = self.lower_pattern_comprehensions(whole);
+            }
+            return Ok(input);
+        }
         let mut lifted = Vec::new();
         for expression in expressions {
             self.take_pattern_comprehensions(expression, &mut lifted);
@@ -4426,10 +4451,8 @@ impl CypherTranslator {
         lifted: Vec<LiftedComprehension>,
     ) -> Result<LogicalOperator> {
         // The variables of the row each comprehension runs for: those of the
-        // input, not the lists collected before it. After a CALL without YIELD
-        // they are not all known.
-        let outer = (input.bound_variables(self.call_scope.borrow().as_ref()))
-            .filter(|_| self.after_call.borrow().is_none());
+        // input, not the lists collected before it.
+        let outer = input.bound_variables(self.call_scope.borrow().as_ref());
         let mut current_input = input;
 
         for LiftedComprehension {
@@ -4787,10 +4810,11 @@ fn levels_added(clause: &ast::Clause) -> Option<DepthBound> {
                 bound(2 + aggregation(items), items_levels(items)?.max(1))
             }
         },
-        // The sort, and a projection that drops what only the keys read.
+        // The sort, and a projection that drops what only the keys read. A read of a column that
+        // hides a variable has a check around it, and the check reads it again.
         ast::Clause::OrderBy(order_by) => bound(
             2,
-            deepest(order_by.items.iter().map(|item| &item.expression))?,
+            2 * deepest(order_by.items.iter().map(|item| &item.expression))? + 16,
         ),
         ast::Clause::Skip(_) | ast::Clause::Limit(_) => bound(1, 0),
         ast::Clause::Merge(merge) => {
@@ -4904,6 +4928,8 @@ fn deepest<'a>(mut expressions: impl Iterator<Item = &'a ast::Expression>) -> Op
 /// with.
 fn expression_levels(expression: &ast::Expression) -> Option<usize> {
     let below = match expression {
+        // It stands for any expression (see `GeneratedNames::stand_in`)
+        ast::Expression::Parameter(name) if name.starts_with("_translated_") => return None,
         ast::Expression::Literal(_)
         | ast::Expression::Variable(_)
         | ast::Expression::Parameter(_) => 0,
@@ -5382,69 +5408,6 @@ fn sum_of_no_values_is_zero(column: LogicalExpression) -> LogicalExpression {
         BuiltinFunction::Coalesce,
         vec![column, LogicalExpression::Literal(Value::Int64(0))],
     )
-}
-
-/// The match branch of a path MERGE: `path` keeping the entries of its property maps whose
-/// value is a literal other than null, and the condition for each other entry, all of them
-/// joined by `AND` (`None` when there are none). An insert stores no null, so the match takes
-/// an element whose key is absent or null for a null value: `x.k IS NULL` for a literal null,
-/// and `x.k = v OR (v IS NULL AND x.k IS NULL)` for a value known only as the statement runs
-/// (a parameter, a computed value). A literal value stays an entry of the pattern, which an
-/// index on the key serves. Every element of `path` has a name. GQL's MERGE reads its entries
-/// the same way.
-fn merge_match_entries(mut path: ast::PathPattern) -> (ast::PathPattern, Option<ast::Expression>) {
-    let mut conditions = Vec::new();
-    let mut take = |variable: Option<&String>, properties: &mut Vec<(String, ast::Expression)>| {
-        let Some(variable) = variable else {
-            return;
-        };
-        properties.retain(|(key, value)| {
-            let property = || ast::Expression::PropertyAccess {
-                base: Box::new(ast::Expression::Variable(variable.clone())),
-                property: key.clone(),
-            };
-            let is_null = |operand: ast::Expression| ast::Expression::Unary {
-                op: ast::UnaryOp::IsNull,
-                operand: Box::new(operand),
-            };
-            let binary = |left: ast::Expression, op: ast::BinaryOp, right: ast::Expression| {
-                ast::Expression::Binary {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                }
-            };
-            match value {
-                ast::Expression::Literal(ast::Literal::Null) => {
-                    conditions.push(is_null(property()));
-                }
-                ast::Expression::Literal(_) => return true,
-                value => conditions.push(binary(
-                    binary(property(), ast::BinaryOp::Eq, value.clone()),
-                    ast::BinaryOp::Or,
-                    binary(
-                        is_null(value.clone()),
-                        ast::BinaryOp::And,
-                        is_null(property()),
-                    ),
-                )),
-            }
-            false
-        });
-    };
-    take(path.start.variable.as_ref(), &mut path.start.properties);
-    for rel in &mut path.chain {
-        take(rel.variable.as_ref(), &mut rel.properties);
-        take(rel.target.variable.as_ref(), &mut rel.target.properties);
-    }
-    let predicate = conditions
-        .into_iter()
-        .reduce(|left, right| ast::Expression::Binary {
-            left: Box::new(left),
-            op: ast::BinaryOp::And,
-            right: Box::new(right),
-        });
-    (path, predicate)
 }
 
 #[cfg(test)]

@@ -348,6 +348,10 @@ pub(crate) fn struct_type(fields: Vec<(String, LogicalType)>) -> LogicalType {
     )
 }
 
+/// A chunk of at most this many rows, as one inside a subquery often is, has its columns copied:
+/// that costs less than giving back their room (see [`DataChunk::fitted`]).
+const FEW_ROWS: usize = 2;
+
 /// A project operator that selects and transforms columns.
 pub struct ProjectOperator {
     /// Child operator to read from.
@@ -537,7 +541,9 @@ impl ProjectOperator {
 
                     // The last copy of a column that keeps its rows and type
                     let later = &self.projections[i + 1..];
-                    if !(later.iter()).any(|p| matches!(p, ProjectExpr::Column(c) if c == col_idx))
+                    if input.row_count() > FEW_ROWS
+                        && !(later.iter())
+                            .any(|p| matches!(p, ProjectExpr::Column(c) if c == col_idx))
                         && input.selection().is_none()
                         && input_col.len() == input.row_count()
                         && (self.output_types[i] == LogicalType::Any
@@ -831,7 +837,7 @@ impl ProjectOperator {
             }
         }
 
-        for (i, col_idx) in passed_on {
+        for &(i, col_idx) in &passed_on {
             let output_col = output
                 .column_mut(i)
                 .expect("column exists: index matches projection schema");
@@ -844,7 +850,9 @@ impl ProjectOperator {
         output.set_count(input.row_count());
         // A column passed on has the room its producer gave it, which may be
         // for many more rows, and what keeps the chunk counts its rows only.
-        let output = output.fitted();
+        if !passed_on.is_empty() {
+            output = output.fitted();
+        }
         let per_row = if self.resolves_references {
             self.resolve_references(&output)?
         } else {
@@ -1372,31 +1380,38 @@ mod tests {
     }
 
     /// A column passed on gives the values of its selected rows, the nulls too, whether it goes on
-    /// whole or is copied, and beside projections that read it.
+    /// whole or is copied, as few rows are, and beside projections that read it.
     #[test]
     fn a_column_passed_on_keeps_its_values() {
+        for rows in [FEW_ROWS, FEW_ROWS + 1] {
+            assert_values_kept(rows);
+        }
+    }
+
+    /// Asserts it for the first `count` of three rows.
+    fn assert_values_kept(count: usize) {
         let name = |name: &str| Value::from(name);
         let mut names = ValueVector::with_type(LogicalType::String);
         let mut ages = ValueVector::with_type(LogicalType::Int64);
         let mut nodes = ValueVector::with_type(LogicalType::Node);
         let mut edges = ValueVector::with_type(LogicalType::Edge);
         let mut mixed = ValueVector::new();
-        for (row, value) in [name("Mia"), Value::Null, name("Butch")]
-            .into_iter()
-            .enumerate()
-        {
+        let values = [
+            (name("Mia"), Value::Int64(1)),
+            (Value::Null, name("a")),
+            (name("Butch"), Value::Null),
+        ];
+        for (row, (value, other)) in (0..).zip(values.into_iter().take(count)) {
             names.push_value(value);
-            ages.push_int64(20 + i64::try_from(row).unwrap());
-            nodes.push_node_id(NodeId::new(row as u64));
-            edges.push_edge_id(EdgeId::new(7 + row as u64));
-        }
-        for value in [Value::Int64(1), name("a"), Value::Null] {
-            mixed.push_value(value);
+            ages.push_value(Value::Int64(20 + row));
+            nodes.push_node_id(NodeId::new(row.unsigned_abs()));
+            edges.push_edge_id(EdgeId::new(7 + row.unsigned_abs()));
+            mixed.push_value(other);
         }
         let whole = DataChunk::new(vec![names, ages, nodes, edges, mixed]);
         let mut selected = whole.clone();
         selected.set_selection(crate::execution::SelectionVector::from_predicate(
-            3,
+            count,
             |row| row != 1,
         ));
         let mut empty = whole.clone();
@@ -1447,40 +1462,59 @@ mod tests {
         own[3] = LogicalType::Edge;
         for types in [any, own] {
             let (rows, columns) = projected(&whole, projections, &types);
-            assert_eq!(rows, expected);
+            assert_eq!(rows, expected[..count]);
             assert_eq!(columns[1], LogicalType::Node);
             assert_eq!(columns[3], LogicalType::Edge);
             let (rows, _) = projected(&selected, projections, &types);
-            assert_eq!(rows, [expected[0].clone(), expected[2].clone()]);
+            assert_eq!(rows[0], expected[0]);
+            assert_eq!(rows[1..], expected[2..count.max(2)]);
             let (rows, columns) = projected(&empty, projections, &types);
             assert_eq!(rows, Vec::<Vec<Value>>::new());
             assert_eq!(columns.len(), 8);
         }
     }
 
-    /// A chunk of one row with room for many gives a chunk with room for its row: a sort or a join
-    /// that keeps the chunk counts the rows.
+    /// A chunk of few rows with room for many gives a chunk with room for its rows, whether its
+    /// columns go on whole or are copied: a sort or a join that keeps the chunk counts the rows.
     #[test]
-    fn a_column_passed_on_keeps_no_room_beyond_its_rows() {
+    fn a_projection_keeps_no_room_beyond_its_rows() {
         let own = [LogicalType::String, LogicalType::Node, LogicalType::Any];
         let any = [const { LogicalType::Any }; 3];
-        let with_room = || {
+        let with_room = |rows| {
             let mut chunk = DataChunk::with_capacity(&own, 2048);
             let mia = [Value::from("Mia"), Value::Int64(1), Value::Int64(1)];
             for (column, value) in mia.into_iter().enumerate() {
-                chunk.column_mut(column).unwrap().push_value(value);
+                for _ in 0..rows {
+                    chunk.column_mut(column).unwrap().push_value(value.clone());
+                }
             }
-            chunk.set_count(1);
+            chunk.set_count(rows);
+            chunk
+        };
+        // A selection has its rows copied, however many they are
+        let selected = |rows| {
+            let mut chunk = with_room(rows + 1);
+            chunk.set_selection(crate::execution::SelectionVector::from_predicate(
+                rows + 1,
+                |row| row > 0,
+            ));
             chunk
         };
         let projections = || (0..3).map(ProjectExpr::Column).collect();
-        for types in [&own, &any] {
-            for chunk in projected_chunks(with_room, projections, types) {
-                assert_eq!(chunk.row_count(), 1);
+        for (types, rows) in [
+            (&own, 1),
+            (&any, 1),
+            (&own, FEW_ROWS + 1),
+            (&any, FEW_ROWS + 1),
+        ] {
+            let whole = projected_chunks(|| with_room(rows), projections, types);
+            let copied = projected_chunks(|| selected(rows), projections, types);
+            for chunk in whole.into_iter().chain(copied) {
+                assert_eq!(chunk.row_count(), rows);
                 for column in chunk.columns() {
                     let room = column.slot_bytes();
                     let kind = column.data_type();
-                    assert!(room <= size_of::<Value>(), "{kind:?}: {room}");
+                    assert!(room <= rows * size_of::<Value>(), "{kind:?}: {room}");
                 }
             }
         }

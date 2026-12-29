@@ -145,7 +145,9 @@ fn the_statements_run_with_a_plain_name() {
     ];
     assert_eq!(refused("cypher", STATEMENTS), not_in_scope);
     assert_eq!(refused("gql", STATEMENTS), not_in_scope);
-    assert_eq!(refused("cypher", CYPHER), Vec::<&str>::new());
+    // The `WITH x` drops the column of the call
+    let dropped = "CALL two() MATCH (x:P) FOREACH ({n} IN [1] | SET x.z = 1) WITH x MATCH (x) WHERE (x)-[:F]->({n}) DETACH DELETE x";
+    assert_eq!(refused("cypher", CYPHER), [dropped]);
 }
 
 /// In the direct API, a property `*` of a map sets each entry, as it did; `update_nodes` stores

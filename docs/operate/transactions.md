@@ -232,7 +232,7 @@ stays out:
 - Different patterns that each match what the other creates (`MERGE (n:A {k: 1}) ON CREATE SET n:B` against
   `MERGE (:A:B {k: 1})`) do not conflict.
 - A Gremlin `coalesce(V().has(...), addV(...))` upsert is a read and a create, not a MERGE.
-- Updates of existing nodes keep first-writer-wins until 0.6.4: transactions that update the same nodes in
+- Updates of existing nodes are first-writer-wins: transactions that update the same nodes in
   overlapping orders (`MERGE ... ON MATCH SET`, `SET n += ...`, `upsert_nodes` over existing keys) can fail on
   every retry.
 

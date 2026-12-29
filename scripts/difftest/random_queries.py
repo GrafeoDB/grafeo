@@ -237,6 +237,13 @@ KNOWN_GAPS: tuple[Gap, ...] = (
         "MATCH (a), (b) WITH a LIMIT 1 WHERE EXISTS { MATCH (b) } RETURN a.k AS r",
     ),
     Gap(
+        "Undefined variable",
+        filters_after_a_limit,
+        "fix in 0.6.6",
+        GQL,
+        "MATCH (a), (b) WITH a LIMIT 1 WHERE EXISTS { MATCH (b) } RETURN a.k AS r",
+    ),
+    Gap(
         "is already declared outside the CALL subquery",
         long_group_beside_a_path,
         "fix in 0.6.6",

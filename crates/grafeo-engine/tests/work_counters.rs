@@ -304,6 +304,30 @@ fn a_top_k_reads_the_deferred_items_for_its_rows_only() {
     }
 }
 
+/// After a WITH the key reads the property of the node once a row too, with no second read that
+/// checks whether there is one.
+#[cfg(grafeo_work_counters)]
+#[test]
+fn a_key_over_a_hiding_column_after_a_with_reads_each_property_once() {
+    use grafeo_common::work::Work;
+    let db = people();
+    let work = |name: &str| {
+        let hop = "MATCH (a:P)-[:K]->(b:P) WITH b AS";
+        work_of(
+            &db,
+            &format!("{hop} {name}, a.g AS g ORDER BY {name}.x RETURN g"),
+        )
+    };
+    let (hiding, other) = (work("a"), work("c"));
+    assert_eq!(
+        hiding.get(Work::ColumnRead),
+        other.get(Work::ColumnRead),
+        "{} against {}",
+        hiding.describe(),
+        other.describe()
+    );
+}
+
 /// A hop reads one adjacency list per source node.
 #[cfg(grafeo_work_counters)]
 #[test]

@@ -621,17 +621,13 @@ impl super::Planner {
         let key_names: Vec<String> = agg.group_by.iter().map(expression_to_string).collect();
         let input_writes = agg.input.has_mutations();
         let lifted_aggregate;
-        let agg = if agg
-            .group_by
-            .iter()
-            .chain(
-                agg.aggregates.iter().flat_map(|aggregate| {
-                    aggregate.expression.iter().chain(&aggregate.expression2)
-                }),
-            )
-            .any(|expression| {
-                self.has_subquery_to_lift(expression, Some(&input_columns), input_writes)
-            }) {
+        let arguments = (agg.aggregates.iter())
+            .flat_map(|aggregate| aggregate.expression.iter().chain(&aggregate.expression2));
+        let mut read = agg.group_by.iter().chain(arguments);
+        (read.clone()).try_for_each(|read| self.check_names_beside_calls(read, &input_columns))?;
+        let agg = if read.any(|expression| {
+            self.has_subquery_to_lift(expression, Some(&input_columns), input_writes)
+        }) {
             let mut owned = agg.clone();
             let expressions =
                 owned

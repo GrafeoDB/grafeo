@@ -296,6 +296,15 @@ impl LoadDataOperator {
 
 impl Operator for LoadDataOperator {
     fn next(&mut self) -> OperatorResult {
+        // A browser has no files: opening one is the error, and the readers stay out of the build.
+        if cfg!(all(target_family = "wasm", target_os = "unknown"))
+            && self.format != LoadDataFormat::Parquet
+        {
+            self.open_text()?;
+            return Err(OperatorError::Execution(
+                "This build cannot read files".to_string(),
+            ));
+        }
         match self.format {
             LoadDataFormat::Csv => {
                 if !self.opened {

@@ -6,6 +6,7 @@
 //! (see `GraphPatternTranslator` in the GQL translator): SQL/PGQ takes its
 //! graph patterns from GQL.
 
+use hashbrown::HashMap;
 use std::collections::HashSet;
 
 use super::common::{
@@ -18,12 +19,21 @@ use crate::query::plan::{
     AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, CallProcedureOp, CountExpr,
     CreatePropertyGraphOp, DistinctColumns, DistinctOp, DropPropertyGraphOp, ExceptOp, IntersectOp,
     LogicalExpression, LogicalOperator, LogicalPlan, ProcedureYield, PropertyGraphColumn,
-    PropertyGraphEdgeTable, PropertyGraphNodeTable, ReturnItem, SortKey, SortOrder, UnaryOp,
-    UnionOp,
+    PropertyGraphEdgeTable, PropertyGraphNodeTable, ReturnItem, SortKey, SortOp, SortOrder,
+    UnaryOp, UnionOp,
 };
+use crate::query::sort_by_column::reads_a_hiding_column;
 use grafeo_adapters::query::sql_pgq::{self, ast};
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
+
+/// The expression of each of `columns` by its name.
+fn expressions_by_name(columns: &ast::ColumnsClause) -> HashMap<&str, &ast::Expression> {
+    let columns = columns.items.iter();
+    columns
+        .map(|column| (column.alias.as_str(), &column.expression))
+        .collect()
+}
 
 /// Translates a SQL/PGQ query string to a logical plan.
 ///
@@ -180,16 +190,13 @@ impl SqlPgqTranslator {
     }
 
     fn translate_select(&self, select: &ast::SelectStatement) -> Result<LogicalPlan> {
+        // The columns above a sort of them
+        let mut named;
         // Build the column alias → original expression map for resolving SQL references.
         // SQL WHERE/ORDER BY reference output column aliases (e.g., `g.age`), which must
         // be resolved back to graph expressions (e.g., `a.age`) for the binder/planner.
-        let column_map: hashbrown::HashMap<&str, &ast::Expression> = select
-            .graph_table
-            .columns
-            .items
-            .iter()
-            .map(|col| (col.alias.as_str(), &col.expression))
-            .collect();
+        let mut columns = &select.graph_table.columns;
+        let mut column_map = expressions_by_name(columns);
         let table_alias = select.table_alias.as_deref();
 
         // Plan structure, from the top:
@@ -252,14 +259,13 @@ impl SqlPgqTranslator {
                     .map(|item| &item.expression),
                 _ => None,
             };
-            let keys: Vec<SortKey> = order_by
-                .iter()
-                .map(|item| {
+            let keys = |columns: &HashMap<&str, &ast::Expression>| -> Result<Vec<SortKey>> {
+                let keys = order_by.iter().map(|item| {
                     Ok(SortKey {
                         expression: self.translate_sql_expression(
                             output_column(&item.expression).unwrap_or(&item.expression),
                             table_alias,
-                            &column_map,
+                            columns,
                         )?,
                         order: match item.direction {
                             ast::SortDirection::Asc => SortOrder::Ascending,
@@ -267,10 +273,30 @@ impl SqlPgqTranslator {
                         },
                         nulls: None,
                     })
+                });
+                keys.collect()
+            };
+            // A key that reads something of a column named like a variable (`COLUMNS (p.u AS p))
+            // ORDER BY p.k`) sorts the columns, which hide the variables
+            named = columns.clone();
+            for column in &mut named.items {
+                column.expression = ast::Expression::Variable(column.alias.clone());
+            }
+            let by_name = expressions_by_name(&named);
+            let of_the_columns = keys(&by_name)?;
+            let LogicalOperator::Return(ret) = self.translate_columns(columns, plan)? else {
+                unreachable!("the COLUMNS are a RETURN")
+            };
+            plan = if (of_the_columns.iter()).any(|key| reads_a_hiding_column(&ret, key)) {
+                (columns, column_map) = (&named, by_name);
+                LogicalOperator::Sort(SortOp {
+                    keys: of_the_columns,
+                    input: Box::new(LogicalOperator::Return(ret)),
+                    passes_on: true,
                 })
-                .collect::<Result<_>>()?;
-
-            plan = wrap_sort(plan, keys);
+            } else {
+                wrap_sort(*ret.input, keys(&column_map)?)
+            };
         }
 
         // 4-5. OFFSET and LIMIT cut the rows of the query (ISO/IEC 9075-2
@@ -508,7 +534,7 @@ impl SqlPgqTranslator {
             }
         } else {
             // SELECT * or no explicit outer SELECT: just use COLUMNS directly
-            plan = self.translate_columns(&select.graph_table.columns, plan)?;
+            plan = self.translate_columns(columns, plan)?;
         }
 
         // 7b. Deferred ORDER BY for aggregate queries.

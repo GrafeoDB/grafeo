@@ -85,3 +85,15 @@ tests:
         - [Alix]
         - [Mia]
         - [Vincent]
+
+  - name: a_count_of_two_patterns_for_a_node_with_two_edges
+    setup:
+      - "CREATE (a:Stop {k: 1})-[:NEXT]->(:Stop {k: 2})-[:NEXT]->(:Stop {k: 3})-[:NEXT]->(d:Stop {k: 4}), (a)-[:NEXT]->(d)"
+    query: "MATCH (n:Stop) RETURN n.k AS k, COUNT { MATCH (q:Stop {k: n.k - 1}), (q)-[:NEXT]->(n) } AS c ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0]
+        - [2, 1]
+        - [3, 1]
+        - [4, 1]

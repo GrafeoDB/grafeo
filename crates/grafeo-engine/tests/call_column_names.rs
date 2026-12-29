@@ -113,7 +113,11 @@ const BOUND_AFTER: &[&str] = &[
     "{c} MATCH (a:P {k: 1})-[:F]->(n) RETURN n.k",
     "{c} MATCH (a:P {k: 1})-[n:F]->(b) RETURN b.k",
     "{c} MATCH p = (n:P {k: 1})-[:F]->(b) RETURN length(p), b.k",
+    "{c} MATCH (a:P)-[n:F*1..2]->(b) RETURN a.k AS k, b.k AS e ORDER BY k, e",
+    "{c} MATCH (a:P)-[n:F]->{1,2}(b) RETURN a.k AS k, b.k AS e ORDER BY k, e",
+    "{c} MATCH (a:P) ((x)-[:F]->(n)){1,2} (b) RETURN a.k AS k, b.k AS e ORDER BY k, e",
     "{c} OPTIONAL MATCH (n:P {k: 1}) RETURN n.k",
+    "{c} MATCH (a:P) OPTIONAL MATCH (n:P) WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } RETURN a.k AS k, n.k AS e ORDER BY k, e",
     "{c} WITH * MATCH (n:P {k: 1}) RETURN n.k",
     "{c} MATCH (n:P {k: 1}) SET n.hit = true",
     "{c} MATCH (a:P {k: 1})-[:F]->(n) SET n.hit = true",
@@ -141,22 +145,126 @@ const BOUND_AFTER: &[&str] = &[
     "{c} CALL (*) { MATCH (n:P {k: 1}) SET n.hit = true }",
     "{c} MATCH (a:P {k: 1}) CALL (a) { MATCH (a)-[:F]->(n) RETURN count(*) AS c } WITH a, c WHERE c = 0 DETACH DELETE a",
     "{c} MATCH (a:P {k: 1}) CALL (*) { MATCH (a)-[:F]->(n) RETURN count(*) AS c } WITH a, c WHERE c = 0 DETACH DELETE a",
-    "{c} MATCH (a:P {k: 1}) WITH a, [(a)-[:F]->(n) | n.k] AS l WHERE size(l) = 0 DETACH DELETE a",
-    "MATCH (a:P) {c} FILTER NOT EXISTS { MATCH (a)-[:F]->(b) WHERE EXISTS { MATCH (b)-[:F]->(n) } } DETACH DELETE a",
-    "MATCH (a:P) {c} FILTER COUNT { MATCH (a)-[:F]->(b) WHERE COUNT { MATCH (b)-[:F]->(n) } > 0 } = 0 DETACH DELETE a",
-    "MATCH (a:P) {c} FILTER VALUE { MATCH (a)-[:F]->(n) RETURN count(n) } = 0 DETACH DELETE a",
-    "MATCH (a:P) {c} FILTER NOT EXISTS { MATCH (a)-[:F]->(n) WHERE n.k > 2 } DETACH DELETE a",
-    "MATCH (a:P) {c} FILTER size([(a)-[:F]->(n) | n.k]) = 0 DETACH DELETE a",
     "{c} UNWIND [2] AS n RETURN COUNT { MATCH (y:P) WHERE y.k <= n } AS a",
     "{c} LET n = 2 RETURN COUNT { MATCH (y:P) WHERE y.k <= n } AS a",
     "{c} WITH *, 2 AS n RETURN COUNT { MATCH (y:P) WHERE y.k <= n } AS a",
     "{c} MATCH (n:P {k: 2}) RETURN COUNT { MATCH (y:P) WHERE y.k <= n.k } AS a",
     "{c} WITH 2 AS n MATCH (x:P) WHERE COUNT { MATCH (y:P) WHERE y.k <= n } = 1 DETACH DELETE x",
+    "MATCH (a:P) {c} OPTIONAL MATCH (a)-[:F]->(n) WITH a, n WHERE n IS NULL DETACH DELETE a",
+    "{c} MATCH (n:P {k: 2}) MATCH (a:P) WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a MATCH (a) WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WITH a WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WITH * WHERE NOT EXISTS { MATCH (a)-[:F]->(n) WHERE n.k > 2 } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a FILTER NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a FILTER NOT EXISTS { MATCH (a)-[:F]->(n) WHERE n.k > 2 } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a, count(*) AS c WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
+    "MATCH (a:P)-[:F]->(b) {c} WITH b AS a WHERE NOT EXISTS { MATCH (a)-[:F]->(z) } DETACH DELETE a",
+    "MATCH (a:P)-[:F]->(b) {c} WITH b AS a ORDER BY COUNT { MATCH (a)-[:F]->(z) }, a.k LIMIT 1 DETACH DELETE a",
+    "MATCH (a:P)-[:F]->(b) {c} WITH a AS b, b AS a WHERE NOT EXISTS { MATCH (a)-[:F]->(z) } DETACH DELETE b",
+    "MATCH (a:P)-[:F]->(b) {c} WITH DISTINCT b AS a WHERE a.k > 9 OR EXISTS { MATCH (a)-[:F]->(z) } RETURN a.k AS k ORDER BY k",
+    "MATCH (a:P) {c} RETURN a.k AS k, size([n IN [a] WHERE EXISTS { MATCH (n)-[:F]->(z) }]) AS s ORDER BY k",
+    "MATCH (a:P) {c} RETURN a.k AS k, VALUE { MATCH (a)-[:F]->(b) RETURN count(b) AS n } AS v ORDER BY k",
+    "MATCH (a:P) {c} RETURN a.k AS k, VALUE { MATCH (a)-[:F]->(b) RETURN b.k AS n ORDER BY n LIMIT 1 } AS v ORDER BY k",
+    "MATCH (a:P) {c} RETURN a.k AS k, VALUE { MATCH (a)-[:F]->(b) RETURN sum(b.k) AS n ORDER BY n } AS v ORDER BY k",
+    "MATCH (a:P) {c} FILTER VALUE { MATCH (a)-[:F]->(b) RETURN count(b) AS n } = 0 DETACH DELETE a",
+    // A WHERE behind a page does not see the column, as after a WITH that aggregates
+    "MATCH (a:P) {c} WITH a LIMIT 9 WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a ORDER BY a.k LIMIT 9 WHERE EXISTS { MATCH (a)-[:F]->(n) } RETURN a.k AS k ORDER BY k",
+    // What a WITH kept for its WHERE or ORDER BY is gone after it
+    "MATCH (a:P) {c} WITH a WHERE EXISTS { MATCH (a)-[:F]->() } RETURN * ORDER BY a.k",
+    "MATCH (a:P) {c} WITH a WHERE EXISTS { MATCH (a)-[:F]->() } WITH * RETURN * ORDER BY a.k",
+    "MATCH (a:P) {c} WITH a ORDER BY EXISTS { MATCH (a)-[:F]->() }, a.k LIMIT 2 RETURN * ORDER BY a.k",
+    "MATCH (a:P) {c} WITH a WHERE EXISTS { MATCH (a)-[:F]->() } MATCH (a)-[:F]->(n) RETURN a.k AS k, n.k AS e ORDER BY k",
+    "MATCH (a:P) {c} WITH a, 3 AS n WHERE EXISTS { MATCH (a)-[:F]->(q) WHERE q.k < n } RETURN a.k AS k, n ORDER BY k",
+    // A known exception to IN_A_SUBQUERYS_PATTERN: a node of a repeated part, whose name is a list
+    "{c} MATCH (a:P) RETURN a.k AS k, COUNT { MATCH (a) ((x)-[:F]->(n)){1,2} } AS s ORDER BY k",
+    "{c} MATCH (a:P) RETURN a.k AS k, COUNT { MATCH (a) ((x)-[:F]->(n)){1,2} WHERE size(n) = 2 } AS s ORDER BY k",
+    "{c} MATCH (a:P) WHERE NOT EXISTS { MATCH (a) ((x)-[:F]->(n)){1,2} } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE NOT EXISTS { MATCH (a) ((x)-[:F]->(n)){1,2} } DETACH DELETE a",
+    "MATCH (a:P) {c} FILTER NOT EXISTS { MATCH (a) ((x)-[:F]->(n)){1,2} } DETACH DELETE a",
+    // Another one: the WHERE of an OPTIONAL MATCH that reads only what that one matches
+    "{c} MATCH (a:P) OPTIONAL MATCH (a)-[:F]->(m) WHERE NOT EXISTS { MATCH (m)-[:F]->(n) } RETURN a.k AS k, m.k AS e ORDER BY k",
+    // Names of a repeated part that are no column, where a list between would be an error
+    "{c} MATCH (a:P) WHERE any(i IN [1] WHERE EXISTS { MATCH (a) ((x)-[e:F]->(y)){1,2} }) RETURN a.k AS k ORDER BY k",
+    "{c} MATCH (a:P) RETURN a.k AS k, [i IN [1] | EXISTS { MATCH (a) ((x)-[:F]->(g)){1,2} }] AS s ORDER BY k",
+    "{c} MATCH (a:P) WHERE NOT EXISTS { MATCH (a) ((x)-[e:F]->(y)){1,2} } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE NOT EXISTS { MATCH (a) ((x)-[e:F]->(y)-[:F]->(g)){1,2} } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH ((x)-[e:F]->(y)-[:F]->(g)){1,2} } RETURN a.k AS k ORDER BY k",
+    "{c} WITH 1 AS o MATCH (a:P) ((x)-[n:F]->(y)-[:F]->(z)){1} (b) RETURN a.k AS k, b.k AS e ORDER BY k",
+    "{c} WITH 1 AS o MATCH (a:P) ((x)-[:F]->(n)-[:F]->(z)){1} (b) RETURN size(n) AS k, b.k AS e ORDER BY e",
+];
+
+/// Statements that name `n` in the pattern of a subquery: not the column the row has there.
+const IN_A_SUBQUERYS_PATTERN: &[&str] = &[
+    "{c} MATCH (a:P {k: 1}) WITH a, [(a)-[:F]->(n) | n.k] AS l WHERE size(l) = 0 DETACH DELETE a",
+    "{c} MATCH (a:P) WITH *, size([(a)-[:F]->(n) | 1]) AS s WHERE s = 0 DETACH DELETE a",
+    "{c} MATCH (a:P) WITH a, sum(size([(a)-[:F]->(n) | 1])) AS s WHERE s = 0 DETACH DELETE a",
+    "{c} MATCH (a:P) RETURN size([(a)-[:F]->(n) | 1]) AS s, count(*) AS c",
+    "{c} MATCH (a:P) RETURN a.k AS k, [(a)-[n:F]->(b) | b.k] AS l ORDER BY k",
+    "MATCH (a:P) {c} FILTER NOT EXISTS { MATCH (a)-[:F]->(b) WHERE EXISTS { MATCH (b)-[:F]->(n) } } DETACH DELETE a",
+    "MATCH (a:P) {c} FILTER COUNT { MATCH (a)-[:F]->(b) WHERE COUNT { MATCH (b)-[:F]->(n) } > 0 } = 0 DETACH DELETE a",
+    "MATCH (a:P) {c} FILTER VALUE { MATCH (a)-[:F]->(n) RETURN count(n) } = 0 DETACH DELETE a",
+    "MATCH (a:P) {c} FILTER VALUE { MATCH (a)-[:F]->(n) RETURN n.k AS n } = 3 DETACH DELETE a",
+    "MATCH (a:P) {c} FILTER NOT EXISTS { MATCH (a)-[:F]->(n) WHERE n.k > 2 } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH * WHERE size([(a)-[:F]->(n) | n.k]) = 0 DETACH DELETE a",
     "MATCH (a:P) {c} FILTER NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
     "MATCH (a:P) {c} WITH a WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
     "MATCH (a:P) {c} WITH * WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
     "MATCH (a:P) {c} FILTER COUNT { MATCH (a)-[:F]->(n) } = 0 DETACH DELETE a",
-    "MATCH (a:P) {c} OPTIONAL MATCH (a)-[:F]->(n) WITH a, n WHERE n IS NULL DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
+    "{c} MATCH (a:P WHERE NOT EXISTS { MATCH (a)-[:F]->(n) }) DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE NOT EXISTS { MATCH (a)-[n:F]->() } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE NOT EXISTS { MATCH (a)-[n:F*1..2]->() } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE NOT EXISTS { MATCH (a)-[n:F]->{1,2}() } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE NOT EXISTS { MATCH (a) ((x)-[n:F]->(y)){1,2} } DETACH DELETE a",
+    "MATCH (a:P) {c} FILTER NOT EXISTS { MATCH (a)-[n:F*1..2]->() } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE NOT EXISTS { MATCH (a)-[n:F*1..2]->() } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE NOT EXISTS { MATCH (a)-[n:F]->{1,2}() } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE NOT EXISTS { MATCH (a) ((x)-[n:F]->(y)){1,2} } DETACH DELETE a",
+    "{c} MATCH (a:P) RETURN a.k AS k, COUNT { MATCH (a)-[n:F*1..2]->() } AS s ORDER BY k",
+    "{c} MATCH (a:P) RETURN a.k AS k, COUNT { MATCH (a) ((x)-[n:F]->(y)){1,2} } AS s ORDER BY k",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a) ((x)-[n:F]->(y)-[:F]->(z)){1,2} } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a) ((x)-[:F]->(y)-[n:F]->(z)){1} } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a) ((x)-[:F]->(n)-[:F]->(z)){1,2} } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE NOT EXISTS { MATCH (a) ((x)-[:F]->(y)-[:F]->(n)){1,2} } DETACH DELETE a",
+    "MATCH (a:P) {c} FILTER EXISTS { MATCH (a) ((x)-[n:F]->(y)-[:F]->(z)){1,2} } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE EXISTS { MATCH (a) ((x)-[n:F]->(y)-[:F]->(z)){1,2} } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH DISTINCT a WHERE EXISTS { MATCH (a) ((x)-[:F]->(n)-[:F]->(z)){1} } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a ORDER BY EXISTS { MATCH (a) ((x)-[n:F]->(y)-[:F]->(z)){1} }, a.k LIMIT 2 DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a) ((x)-[n:F]->(y)-[:F]->(z)){1,2} WHERE size(n) = 2 } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a)-[:F]->(b) WHERE EXISTS { MATCH (b) ((x)-[n:F]->(y)-[:F]->(z)){1} } } DETACH DELETE a",
+    "{c} MATCH (a:P) RETURN a.k AS k, COUNT { MATCH (a) ((x)-[n:F]->(y)-[:F]->(z)){1} } AS s ORDER BY k",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a)-[n:F]->?(b) WHERE b.k > 2 } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a) ((x)-[n:F]->{1,2}(y)-[:F]->(z)){1} } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a) ((x)-[n:F]->{1,2}(y)){1} } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a) ((x)-[n:F]->(y)-[:F]->(z)){0,1} } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a) ((x)<-[n:F]-(y)-[:F]->(z)){1,2} } DETACH DELETE a",
+    "{c} MATCH (a:P) WHERE EXISTS { MATCH (a) ((x)-[n:F]->(y)-[:F]->(z) WHERE x.k < 9){1,2} } DETACH DELETE a",
+    "MATCH (a:P) {c} FILTER NOT EXISTS { MATCH (a) ((x)-[:F]->(n)){1,2} WHERE size(n) = 2 } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE NOT EXISTS { MATCH s = shortestPath((a)-[:F*]->(n)) } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE NOT EXISTS { MATCH (a)-[:F]->(b), (n)-[:F]->(b) } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE NOT EXISTS { MATCH (n:P {k: a.k + 1}) } DETACH DELETE a",
+    "MATCH (a:P) {c} OPTIONAL MATCH (m:P) WHERE m.k = a.k AND EXISTS { MATCH (a)-[:F]->(n) } SET m.hit = true",
+    "MATCH (a:P) {c} SET a.hit = EXISTS { MATCH (a)-[:F]->(n) }",
+    "MATCH (a:P) {c} CREATE (:L {c: COUNT { MATCH (a)-[:F]->(n) }})",
+    "MATCH (a:P) {c} CALL { WITH * MATCH (a) WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a }",
+    "MATCH (a:P) {c} UNWIND [COUNT { MATCH (a)-[:F]->(n) }] AS u RETURN u",
+    "MATCH (a:P) {c} RETURN a.k AS k, COUNT { MATCH (a)-[:F]->(n) } AS s ORDER BY k",
+    "MATCH (a:P) {c} RETURN a.k AS k ORDER BY COUNT { MATCH (a)-[:F]->(n) }, k",
+    "MATCH (a:P) {c} WITH a ORDER BY COUNT { MATCH (a)-[:F]->(n) }, a.k LIMIT 1 DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a WHERE a.k < 9 ORDER BY EXISTS { MATCH (a)-[n:F]->() }, a.k LIMIT 1 DETACH DELETE a",
+    "{c} MATCH (a:P) WITH a ORDER BY COUNT { MATCH (a)-[:F]->(n) }, a.k LIMIT 1 DETACH DELETE a",
+    "MATCH (a:P) {c} RETURN COUNT { MATCH (a)-[:F]->(n) } AS s, count(*) AS c",
+    "MATCH (a:P) {c} RETURN sum(COUNT { MATCH (a)-[:F]->(n) }) AS s",
+    "MATCH (a:P) {c} FILTER NOT EXISTS { MATCH (a)-[:F]->(b), (n)-[:F]->(b) } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH * WHERE EXISTS { MATCH (a)-[:F]->(n) WHERE n.k > 2 } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH * WHERE a.k = 9 OR EXISTS { MATCH (a)-[:F]->(n) WHERE n.k > 2 } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH * WHERE a.k = 9 OR NOT EXISTS { MATCH (a)-[:F]->(b) WHERE EXISTS { MATCH (b)-[:F]->(n) WHERE n.k > 2 } } DETACH DELETE a",
+    "MATCH (a:P) {c} OPTIONAL MATCH (m:P) WHERE m.k = a.k AND NOT EXISTS { MATCH (a)-[:F]->(n) WHERE n.k > 2 } DETACH DELETE m",
+    "MATCH (a:P) {c} WITH DISTINCT a WHERE NOT EXISTS { MATCH (a)-[:F]->(n) } DETACH DELETE a",
+    "MATCH (a:P) {c} WITH a AS b WHERE COUNT { MATCH (b)-[:F]->(n) } = 0 DETACH DELETE b",
+    "MATCH (a:P) {c} WITH a WHERE a.k = 9 OR EXISTS { MATCH (a)-[:F]->(n) WHERE n.k > 2 } DETACH DELETE a",
+    "MATCH (a:P) {c} RETURN a.k AS k, [(a)-[:F]->(b) | EXISTS { MATCH (b)-[:F]->(n) }] AS l ORDER BY k",
 ];
 
 #[test]
@@ -177,6 +285,7 @@ fn a_subquery_reads_the_column_or_fails() {
         "{c} CALL { WITH * MATCH (x:P) WITH x WHERE COUNT { MATCH (x)-[:F]->(y) WHERE y.k > {n} } = 0 DETACH DELETE x }",
         "{c} CALL { WITH * MATCH (x:P) WITH x WHERE size([(x)-[:F]->(y) WHERE y.k > {n} | y.k]) = 0 DETACH DELETE x }",
         "{c} MATCH (x:P) WITH x WHERE NOT EXISTS { MATCH (x)-[:F]->(y) WHERE y.k > {n} } DETACH DELETE x",
+        "MATCH (x:P) {c} WITH x ORDER BY EXISTS { MATCH (x)-[:F]->(y) WHERE y.k > {n} }, x.k LIMIT 1 DETACH DELETE x",
         "{c} MATCH (x:P) WITH * WHERE NOT EXISTS { MATCH (x)-[:F]->(y) WHERE y.k > {n} } DETACH DELETE x",
         "{c} MATCH (x:P) WHERE NOT EXISTS { MATCH (x)-[:F]->(y) WHERE y.k > {n} } DETACH DELETE x",
         "{c} MATCH (x:P) WHERE NOT EXISTS { MATCH (x)-[:F]->({k: {n}}) } DETACH DELETE x",
@@ -215,6 +324,318 @@ fn a_subquery_reads_the_column_or_fails() {
         }
         assert!(name != "n" || ran > 10, "only {ran} statements ran");
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+}
+
+/// A pattern in a subquery may not name the column: as a new variable it would match any element
+/// where the reader sees the procedure's, so a `NOT EXISTS` before a `DELETE` takes other nodes.
+#[test]
+fn a_pattern_in_a_subquery_may_not_name_the_column() {
+    let undefined = outcome("RETURN typo", "gql").0;
+    let untouched = outcome("RETURN 1", "gql").1;
+    let mut wrong = Vec::new();
+    for statement in IN_A_SUBQUERYS_PATTERN {
+        let mut ran = 0;
+        for language in ["gql", "cypher"] {
+            for procedure in ["nod", "edg", "one"] {
+                let with =
+                    |call: &str| statement.replace("{c}", &format!("CALL {procedure}(){call}"));
+                // A clause the language does not have
+                if outcome(&with(" YIELD n AS other"), language).0.is_err() {
+                    continue;
+                }
+                ran += 1;
+                let (rows, graph) = outcome(&with(""), language);
+                if rows != undefined || graph != untouched {
+                    wrong.push(format!("{language}, {procedure}: {statement}\n  {rows:?}"));
+                }
+            }
+        }
+        if ran == 0 {
+            wrong.push(format!("{statement} runs in no language"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    let query = "CALL nod() MATCH (a:P) WHERE EXISTS { MATCH (a)-[:F]->(n) } RETURN a.k";
+    let error = database().execute(query).unwrap_err().to_string();
+    assert!(
+        error.contains("YIELD n to") && error.contains("YIELD n AS"),
+        "{error}"
+    );
+}
+
+/// A subquery that only reads the column, a bare pattern, one with the column as the variable of a
+/// list around it and one in the body of a list are as after `YIELD n`.
+#[test]
+fn a_subquery_beside_the_column_that_makes_no_variable_runs() {
+    const RUNS: &[&str] = &[
+        "WHERE EXISTS { MATCH (a)-[:F]->(b) WHERE b.k = n.k }",
+        "WHERE size([(a)-[:F]->(b) | n.k]) > 0",
+        "WHERE size([(a)-[:F]->(b) WHERE b.k < n.k | n.k]) > 0",
+        "WHERE (a)-[:F]->(n)",
+        "WHERE NOT (a)-[:F]->(n)",
+        "WHERE EXISTS { MATCH (a)-[:F]->(b) WHERE (b)-[:F]->(n) }",
+        "WHERE size([(a)-[:F]->(b) WHERE (b)-[:F]->(n) | b.k]) > 0",
+        "WHERE EXISTS { MATCH n = (a)-[:F]->() }",
+        "WHERE size([n IN [a] WHERE EXISTS { MATCH (n)-[:F]->() }]) > 0",
+        "WHERE size([n IN [a] WHERE (n)-[:F]->()]) > 0",
+        "WHERE EXISTS { MATCH (a)-[:F]->(b) WHERE any(n IN [1] WHERE n < b.k) }",
+        "WHERE any(i IN [1] WHERE EXISTS { MATCH (a)-[:F]->(n) })",
+        "WHERE size([i IN [1] WHERE EXISTS { MATCH (a)-[:F]->(n) }]) = 0",
+        "WITH a WHERE any(i IN [1] WHERE EXISTS { MATCH (a)-[:F]->(n) })",
+        "WITH a, [(a)-[:F]->(b) | n.k] AS l WHERE size(l) > 0",
+        "WITH a, [(a)-[:F]->(b) WHERE b.k > n.k | b.k] AS l WHERE size(l) = 0",
+        "WITH *, [(a)-[:F]->(b) | n.k + b.k] AS l WHERE size(l) > 0",
+        "WITH a, size([(a)-[:F]->(b) | n.k]) AS s, count(*) AS c WHERE s > 0",
+        "WITH a, sum(size([(a)-[:F]->(b) | n.k])) AS s WHERE s > 0",
+        "WITH a WITH a, [(a)-[:F]->(b) | b.k] AS l WHERE size(l) > 0",
+        "WITH a WHERE EXISTS { MATCH (a)-[:F]->(b) WHERE b.k = n.k }",
+        "WITH a ORDER BY EXISTS { MATCH (a)-[:F]->(b) WHERE b.k = n.k } DESC, a.k LIMIT 1",
+    ];
+    for condition in RUNS {
+        let mut ran = 0;
+        for language in ["gql", "cypher"] {
+            for rows in ["{c} MATCH (a:P)", "MATCH (a:P) {c}"] {
+                let statement = format!("{rows} {condition} DETACH DELETE a");
+                let with = |call: &str| outcome(&statement.replace("{c}", call), language);
+                let (plain, named) = (with("CALL nod()"), with("CALL nod() YIELD n"));
+                ran += usize::from(named.0.is_ok());
+                assert_eq!(plain, named, "{language}: {statement}");
+            }
+        }
+        assert!(ran > 0, "{condition} runs in no language");
+    }
+    // In a list too, the column of nodes is no list of edges
+    let in_a_list = "{c} MATCH (a:P) \
+         WHERE NOT any(i IN [1] WHERE EXISTS { MATCH (a) ((x)-[n:F]->(y)){1,2} }) DETACH DELETE a";
+    for call in ["CALL nod()", "CALL nod() YIELD n"] {
+        let db = database();
+        let before = outcome_in(&db, "RETURN 1", "gql").1;
+        let (ran, after) = outcome_in(&db, &in_a_list.replace("{c}", call), "gql");
+        assert!(ran.is_err(), "{call}: {ran:?}");
+        assert_eq!(before, after, "{call}");
+    }
+}
+
+/// A repeated part of several edges that names a variable the WITH of its WHERE drops keeps the rows
+/// of 0.6.4, where the same name without the WITH is an error. Beside a CALL without YIELD it is an
+/// error with the WITH too.
+#[test]
+fn a_longer_part_that_names_a_variable_the_with_drops_keeps_its_rows() {
+    for row in [
+        "MATCH (a:P), (n:P)",
+        "MATCH (a:P) CALL nod() YIELD n",
+        "CALL nod() YIELD n MATCH (a:P)",
+        "MATCH (a:P) CALL { MATCH (n:P {k: 3}) RETURN n }",
+        "MATCH (a:P), (n:P) CALL { WITH a SET a.hit = true }",
+        "MATCH (a:P) CALL nod() WITH a MATCH (n:P)",
+        "MATCH (a:P) CALL nod() WITH a, count(*) AS c MATCH (n:P)",
+    ] {
+        let query = format!(
+            "{row} WITH a WHERE EXISTS {{ MATCH (a) ((x)-[n:F]->(y)-[:F]->(z)){{1}} }} RETURN DISTINCT a.k"
+        );
+        let rows = outcome(&query, "gql").0;
+        assert_eq!(rows, Ok(vec![vec![Value::Int64(1)]]), "{query}");
+    }
+    for row in [
+        "CALL nod() MATCH (a:P), (z:P)",
+        "MATCH (a:P), (z:P) CALL nod()",
+    ] {
+        let query = format!(
+            "{row} WITH a WHERE EXISTS {{ MATCH (a) ((x)-[:F]->(y)-[:F]->(z)){{1}} }} RETURN a.k"
+        );
+        let error = database().execute(&query).unwrap_err().to_string();
+        assert!(
+            error.contains("Variable 'z' is in a repeated pattern"),
+            "{query}: {error}"
+        );
+    }
+}
+
+/// Beside a CALL without YIELD a list of a longer part that nothing reads keeps its name, which a
+/// subquery may not give the column, and is not built; one that something reads is.
+#[test]
+fn a_list_that_nothing_reads_is_only_a_name_beside_a_call_without_yield() {
+    let plan = |lengths: &str, read: &str| {
+        let query = format!(
+            "EXPLAIN CALL nod() WITH 1 AS o \
+             MATCH (a:P) ((x)-[e:F]->(y)-[:F]->(g)){lengths} (b) RETURN {read} AS s"
+        );
+        format!("{:?}", database().execute(&query).unwrap().rows())
+    };
+    let names = "true AS x, true AS e, true AS y, true AS g";
+    for (lengths, branches) in [("{1}", 1), ("{1,2}", 2)] {
+        let plan = plan(lengths, "count(*)");
+        assert_eq!(plan.matches(names).count(), branches, "{plan}");
+    }
+    let plan = plan("{1}", "sum(size(x))");
+    assert!(plan.contains("[a] AS x, true AS e, true AS y"), "{plan}");
+}
+
+/// A pattern that names the column in a subquery that reads it too takes the procedure's node, as
+/// after `YIELD n`; a new variable would give 3 as well.
+#[test]
+fn a_subquery_that_names_the_column_and_reads_it_takes_the_procedures_node() {
+    let db = database();
+    db.execute("MATCH (a:P {k: 3}) INSERT (a)-[:F]->(:P {k: 4})-[:F]->(:P {k: 5})")
+        .unwrap();
+    for condition in [
+        "EXISTS { MATCH (a)-[:F]->(x) WHERE x.k <> n.k AND EXISTS { MATCH (x)-[:F]->(n) } }",
+        "COUNT { MATCH (a)-[:F]->(x) WHERE x.k <> n.k AND COUNT { MATCH (x)-[:F]->(n) } > 0 } > 0",
+    ] {
+        for call in ["CALL nod()", "CALL nod() YIELD n"] {
+            for language in ["gql", "cypher"] {
+                let query = format!("{call} MATCH (a:P) WHERE {condition} RETURN a.k");
+                let rows = outcome_in(&db, &query, language).0;
+                assert_eq!(rows, Ok(vec![vec![Value::Int64(1)]]), "{language}: {query}");
+            }
+        }
+    }
+}
+
+/// The body of a list expression reads the column as after `YIELD n`, and what is no column there
+/// is an error: a null would make the row sort, group or pass as any other.
+#[test]
+fn a_list_body_reads_the_column() {
+    const READS: &[&str] = &[
+        "{c} MATCH (b:P) WHERE any(i IN [1] WHERE {n} > i) RETURN b.k AS k ORDER BY k",
+        "{c} MATCH (b:P) WHERE all(i IN [1] WHERE {n} > b.k) DETACH DELETE b",
+        "{c} MATCH (b:P) WHERE none(i IN [1] WHERE {n} > b.k) DETACH DELETE b",
+        "{c} MATCH (b:P) WHERE single(i IN [1, 2] WHERE i = {n}) DETACH DELETE b",
+        "{c} MATCH (b:P) WITH * WHERE any(i IN [1] WHERE {n} > b.k) DETACH DELETE b",
+        "{c} MATCH (b:P) OPTIONAL MATCH (b)-[:F]->(q) WHERE any(i IN [1] WHERE {n} > b.k) SET q.hit = true",
+        "{c} MATCH (b:P) OPTIONAL MATCH (d:P) WHERE d.k = b.k AND none(i IN [1] WHERE {n} > b.k) DETACH DELETE d",
+        "{c} MATCH (b:P) OPTIONAL MATCH (d:P) WHERE d.k = b.k AND any(i IN [1] WHERE {n} > d.k) SET d.hit = true",
+        "{c} MATCH (b:P) OPTIONAL MATCH (d:P) WHERE d.k = b.k AND any(i IN [1] WHERE {n} > i) RETURN b.k AS k, d.k AS m ORDER BY k, m",
+        "{c} MATCH (b:P) RETURN [i IN [1] | {n} + i] AS l",
+        "{c} MATCH (b:P) RETURN size([i IN [1, 2, 3, 7] WHERE i = {n}]) AS s",
+        "{c} MATCH (b:P) RETURN [i IN [1] | [j IN [i] | j + {n}]] AS l",
+        "{c} MATCH (b:P) RETURN DISTINCT [i IN [1] | {n} + i] AS l",
+        "{c} MATCH (b:P) RETURN b.k AS k ORDER BY [i IN [1] | b.k = {n}][0], k",
+        "{c} MATCH (b:P) RETURN b.k AS k, 1 AS b ORDER BY [i IN [1] | b + {n}][0], k",
+        "{c} MATCH (b:P) WITH * ORDER BY [i IN [1] | b.k > {n}][0], b.k LIMIT 1 DETACH DELETE b",
+        "{c} MATCH (b:P) RETURN sum([i IN [1] | {n} + i][0]) AS s",
+        "{c} MATCH (b:P) RETURN count(DISTINCT [i IN [1] | {n} + i]) AS s",
+        "{c} MATCH (b:P) RETURN [i IN [1] | {n} + i] AS g, count(*) AS c",
+        "{c} MATCH (b:P) WITH [i IN [1] | {n} + i] AS g, collect(b.k) AS l RETURN g, size(l) AS s",
+        "{c} MATCH (b:P) SET b.c = [i IN [1] | {n} + i][0]",
+        "{c} MATCH (b:P) SET b += {c: [i IN [1] | {n} + i][0]}",
+        "{c} INSERT (:P {k: 9, c: [i IN [1] | {n} + i][0]})",
+        "{c} CREATE (:P {k: 9, c: [i IN [1] | {n} + i][0]})",
+        "{c} MERGE (b:P {k: 1}) ON MATCH SET b.c = [i IN [1] | {n} + i][0]",
+        "{c} UNWIND [i IN [1] | {n} + i] AS u RETURN u",
+        "{c} MATCH (b:P) CALL (*) { RETURN [i IN [1] | {n} + i] AS l } RETURN l",
+        "{c} MATCH (b:P) RETURN reduce(s = 0, i IN [1] | s + {n}) AS s",
+    ];
+    // Not there: the WITH leaves it out
+    const LEFT_OUT: &str =
+        "{c} MATCH (b:P) WITH b MATCH (b) WHERE NOT any(i IN [1] WHERE {n} = b.k) DETACH DELETE b";
+    let undefined = outcome("RETURN typo", "gql").0;
+    let untouched = outcome("RETURN 1", "gql").1;
+    let values = [
+        ("one", "{v}"),
+        ("nod", "{v}.k"),
+        ("nod", "size(labels({v}))"),
+        ("nod", "COUNT { MATCH (y:P) WHERE y.k <= {v}.k }"),
+    ];
+    let (mut ran, mut wrong) = (0, Vec::new());
+    for language in ["gql", "cypher"] {
+        for (procedure, value) in values {
+            for read in READS.iter().chain([&LEFT_OUT]) {
+                let with = |call: &str, name: &str| {
+                    let value = value.replace("{v}", name);
+                    let statement = read.replace("{c}", call).replace("{n}", &value);
+                    outcome(&statement, language)
+                };
+                let plain = format!("CALL {procedure}()");
+                let named = with(&format!("{plain} YIELD n"), "n");
+                let column = with(&plain, "n");
+                ran += usize::from(column.0.is_ok());
+                let mut check = |name: &str, got: Outcome, right: Outcome| {
+                    if got != right {
+                        wrong.push(format!(
+                            "{language}, {procedure}, {name}: {read}\n  {got:?}\n  not {right:?}"
+                        ));
+                    }
+                };
+                // A clause the language does not have
+                let runs = *read == LEFT_OUT || named.0.is_ok();
+                check("n", column, named);
+                if runs {
+                    let right = (undefined.clone(), untouched.clone());
+                    check("typo", with(&plain, "typo"), right);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(ran > 100, "only {ran} statements ran");
+}
+
+/// The condition of an `OPTIONAL MATCH` reads the variables of the row in a subquery, whatever
+/// stands between them and the call: as new variables they would match any node.
+#[test]
+fn a_condition_of_an_optional_match_reads_the_row() {
+    const ROWS: &[&str] = &[
+        "{c} MATCH (x:P)",
+        "{c} MATCH (x:P) CALL oth()",
+        "{c} MATCH (x:P) CALL oth() YIELD o",
+        "MATCH (x:P) CALL oth() {c}",
+        "{c} MATCH (x:P) CALL oth() WITH x",
+        "{c} MATCH (x:P) CALL (x) { MATCH (x) RETURN 1 AS i }",
+        "{c} MATCH (x:P) CALL (x) { CALL oth() RETURN * }",
+        "{c} CALL { MATCH (x:P) RETURN x }",
+        "{c} MATCH (x:P) CALL (x) { RETURN 1 AS i UNION ALL MATCH (z:P {k: 9}) RETURN 1 AS i }",
+        "{c} MATCH (x:P) MATCH s = shortestPath((x)-[:F*0..3]->(y:P {k: 3}))",
+        "{c} MATCH s = allShortestPaths((x:P)-[:F*0..3]->(y:P {k: 3}))",
+        "{c} MATCH (x:P) MATCH s = ANY SHORTEST (x)-[:F]->{0,3}(y:P {k: 3})",
+        "{c} MATCH (x:P) FOREACH (i IN [1] | SET x.hit = true)",
+    ];
+    const MATCHES: &[&str] = &[
+        "OPTIONAL MATCH (m:P) WHERE {w} RETURN x.k AS k, m.k AS m ORDER BY k, m",
+        "OPTIONAL MATCH (m:P WHERE {w}) RETURN x.k AS k, m.k AS m ORDER BY k, m",
+        "OPTIONAL MATCH (m:P) WHERE {w} WITH x, m WHERE m IS NULL DETACH DELETE x",
+        "OPTIONAL MATCH (m:P) WHERE {w} SET m.c = x.k",
+    ];
+    const FOLLOWED: &str = "EXISTS { MATCH (x)-[:F]->(q) WHERE q.k = m.k }";
+    let mut statements = vec![
+        // A `WITH` that leaves `x` out: the pattern's is a new one
+        format!(
+            "{{c}} MATCH (x:P) CALL oth() WITH count(*) AS i OPTIONAL MATCH (m:P) WHERE {FOLLOWED} \
+             RETURN i, m.k AS m ORDER BY m"
+        ),
+    ];
+    for rows in ROWS {
+        for matches in MATCHES {
+            for condition in [FOLLOWED, &format!("m.k > 0 AND {FOLLOWED}")] {
+                statements.push(format!("{rows} {}", matches.replace("{w}", condition)));
+            }
+        }
+    }
+    let statements: Vec<&str> = statements.iter().map(String::as_str).collect();
+    let wrong = wrong(&statements, |plain, named| plain == named);
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Such a condition may read the column too.
+#[test]
+fn a_condition_of_an_optional_match_reads_the_column_and_the_row() {
+    const STATEMENT: &str = "CALL nod(){y} MATCH (x:P) CALL oth() OPTIONAL MATCH (m:P) \
+        WHERE EXISTS { MATCH (x)-[:F]->(q) WHERE q.k = m.k AND q.k = n.k } \
+        RETURN x.k AS k, m.k AS m ORDER BY k";
+    let (one, two, three) = (Value::Int64(1), Value::Int64(2), Value::Int64(3));
+    let rows = [
+        [one, Value::Null],
+        [two, three.clone()],
+        [three, Value::Null],
+    ];
+    for language in ["gql", "cypher"] {
+        for call in ["", " YIELD n"] {
+            let result = database()
+                .execute_language(&STATEMENT.replace("{y}", call), language, None)
+                .unwrap();
+            assert_eq!(result.rows(), rows, "{language}{call}");
+        }
     }
 }
 
@@ -763,10 +1184,21 @@ fn a_bare_pattern_in_a_body_or_a_branch_reads_the_column_only_where_it_is() {
         let by_its_row = statement.contains("size([")
             || !statement.contains("{e}")
                 && (["[{b}]", "any(", "hit = {b}"].iter()).any(|at| statement.contains(at));
-        // The body's own value, which the WITH that aggregates leaves out: an error either way
-        let dropped = statement.contains("1 AS {e} WITH y, count(*) AS r WHERE");
         for first in ["", "UNWIND [1] AS u "] {
             for (end, renamed) in [("n", "other"), ("zz", "zz")] {
+                // The body's own value, which a WITH before the pattern leaves out: an error either
+                // way, unless the call after it gives the name again
+                let dropped = statement.split_once("AS {e} ").is_some_and(|(_, rest)| {
+                    let rest = rest.trim_start_matches("MATCH (y:P) ");
+                    rest.strip_prefix("WITH y").is_some_and(|rest| {
+                        !rest.starts_with(" WHERE") && (end == "zz" || !rest.starts_with(" {c}"))
+                    })
+                });
+                // The column, which a WITH before the pattern leaves out: `n` stands for no other node
+                let left_out = !has_column
+                    && end == "n"
+                    && (["(x:P) WITH x", "(y:P) WITH y"].iter())
+                        .any(|start| statement.contains(&format!("{{c}} MATCH {start}")));
                 let with = |call: &str, end: &str| {
                     let call = format!("{first}CALL nod(){call}");
                     let pattern = format!("(y)-[:F]->({end})");
@@ -778,8 +1210,9 @@ fn a_bare_pattern_in_a_body_or_a_branch_reads_the_column_only_where_it_is() {
                 };
                 let plain = with("", end);
                 let named = with(" YIELD n AS other", if has_column { renamed } else { end });
-                let refused = plain.0.is_err() && (star || has_column && by_its_row && end == "n");
-                if named.0.is_err() != dropped || (plain != named && !refused) {
+                let refused = plain.0.is_err() && (star || has_column && by_its_row && end == "n")
+                    || left_out && plain.0 == Err("42002".to_string());
+                if named.0.is_err() != dropped || (left_out || plain != named) && !refused {
                     wrong.push(format!(
                         "{first}{statement} ({end})\n  {plain:?}\n  not {named:?}"
                     ));
@@ -889,8 +1322,10 @@ fn a_name_in_backquotes_is_no_name_of_the_engine() {
                 )
             };
             let plain = with("mm");
+            // The first one reads `{m}` after the `WITH` that drops it
+            let runs = *statement != of_a_variable[0];
             assert!(
-                language == "gql" || plain.0.is_ok(),
+                language == "gql" || plain.0.is_ok() == runs,
                 "{statement}: {plain:?}"
             );
             for name in NAMES {
@@ -999,7 +1434,7 @@ fn a_star_that_nothing_gives_is_refused() {
 fn a_plan_and_a_result_show_no_control_character() {
     for statement in [
         "CALL nod() MATCH (x:P) WHERE (x)-[:F]->(n) RETURN *",
-        "CALL nod() MATCH (x:P) WHERE NOT (x)-[:F]->(n) AND size([(x)-[:F]->(n) | 1]) = 0 RETURN x",
+        "CALL nod() MATCH (x:P) WHERE NOT (x)-[:F]->(n) AND size([(x)-[:F]->(q) WHERE (q)-[:F]->(n) | 1]) = 0 RETURN x",
         "MATCH (n:P) CALL nod() WITH * WHERE n.k = 1 RETURN *",
         "CALL nod() MATCH (x:P) CALL (*) { WITH x, 1 AS o WITH x MATCH (x) WHERE (x)-[:F]->(n) RETURN 1 AS i } RETURN *",
         "CALL nod() MATCH (x:P) CALL (*) { WITH x, 1 AS o WITH x, count(*) AS c WHERE (x)-[:F]->(n) RETURN * } RETURN *",
@@ -1132,7 +1567,7 @@ fn a_star_has_each_name_once() {
         ("MATCH (n:P {k: 1}) CALL nod()", "n", 1),
         ("MATCH (a:P {k: 1}) CALL three()", "a, n", 3),
         (
-            "MATCH (a:P {k: 1}) CALL three() WITH * WHERE EXISTS { MATCH (a)-[:F]->(n) } RETURN *",
+            "MATCH (a:P {k: 1}) CALL three() WITH * WHERE EXISTS { MATCH n = (a)-[:F]->() } RETURN *",
             "a, n",
             3,
         ),
@@ -1195,6 +1630,9 @@ fn names_that_are_no_column_are_no_error() {
         "MATCH (a:P) WHERE VALUE { MATCH (b:P) WHERE b.k = VALUE { MATCH (c:P) WHERE c.k = a.k RETURN max(c.k) } RETURN max(b.k) } > 2 RETURN a.k",
         "MATCH (a:P) OPTIONAL MATCH (a)-[:F]->(b) WHERE b.k > a.k + 5 RETURN a.k, b.k ORDER BY a.k",
         "MATCH (a:P) WITH a.k AS q ORDER BY a.k WHERE q > 2 RETURN q",
+        "MATCH (a:P) RETURN a.k ORDER BY a.k + 0",
+        "MATCH (a:P) RETURN a.k AS q, a.k ORDER BY a.k + 0",
+        "MATCH (a:P) WITH DISTINCT a.k AS q RETURN q ORDER BY q + 0",
         "MATCH (`a b`:P), (_x:P) WHERE `a b`.k > 2 AND _x.k > 2 RETURN `a b`.k, _x.k",
     ] {
         for language in ["gql", "cypher"] {

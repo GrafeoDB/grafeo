@@ -1633,6 +1633,15 @@ pub struct ConstraintDefinition {
 }
 
 impl ConstraintDefinition {
+    /// The schema it was made in, which its name and its label are stored with
+    /// (`schema/name`, `schema/Label`); `None` for one made outside every schema.
+    #[cfg(feature = "gql")]
+    pub(crate) fn schema(&self) -> Option<&str> {
+        let (schema, _) = self.name.split_once('/')?;
+        let label = self.label.strip_prefix(schema)?;
+        label.starts_with('/').then_some(schema)
+    }
+
     /// The type constraints that enforce it on the label's node type.
     fn type_constraints(&self) -> Vec<TypeConstraint> {
         match self.kind {
@@ -2774,6 +2783,12 @@ impl CatalogConstraintValidator {
                 .schema()
                 .is_some_and(|schema| schema.lists_node_type(&name));
         (!listed).then_some(def)
+    }
+
+    /// Whether the node type with the name `key` in the catalog checks nodes of its label here:
+    /// not one of another schema.
+    pub(crate) fn checks_with(&self, key: &str) -> bool {
+        (self.node_type(unqualified(key))).is_some_and(|def| def.name == key)
     }
 
     /// Whether the check of a uniqueness rule may read the index on `key` of `label`: one on the

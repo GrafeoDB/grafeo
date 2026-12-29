@@ -565,11 +565,6 @@ fn conflicting_pairs() -> Vec<Pair> {
             gql("MERGE (:A {k: [1.0]})"),
         ),
         pair(
-            "a null entry and no entry",
-            gql("MERGE (:A {name: 'Alix', k: null})"),
-            gql("MERGE (:A {name: 'Alix'})"),
-        ),
-        pair(
             "properties in either order",
             gql("MERGE (:A {a: 1, b: 2})"),
             gql("MERGE (:A {b: 2, a: 1})"),

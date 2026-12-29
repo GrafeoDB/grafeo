@@ -387,7 +387,7 @@ pub(crate) fn operator_expressions<'a>(
 /// `expression`.
 pub(crate) fn expression_children<'a>(
     expression: &'a LogicalExpression,
-    visit: &mut impl FnMut(Node<'a>),
+    visit: &mut dyn FnMut(Node<'a>),
 ) {
     let mut expressions = |expressions: &mut dyn Iterator<Item = &'a LogicalExpression>| {
         for child in expressions {

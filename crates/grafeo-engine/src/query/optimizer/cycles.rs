@@ -421,9 +421,9 @@ fn scanned_per_row(op: &LogicalOperator) -> Option<&NodeScanOp> {
     }
 }
 
-/// The fresh variable is the node bound before ([`BinaryOp::SameElement`]): a value bound
-/// there is refused, never read as the id of a node.
-pub(super) fn same(fresh: &str, bound: String) -> LogicalExpression {
+/// The fresh variable is the node or edge bound before ([`BinaryOp::SameElement`]): a value
+/// bound there is refused, never read as the id of one.
+pub(crate) fn same(fresh: &str, bound: String) -> LogicalExpression {
     LogicalExpression::Binary {
         left: Box::new(LogicalExpression::Variable(fresh.to_string())),
         op: BinaryOp::SameElement,

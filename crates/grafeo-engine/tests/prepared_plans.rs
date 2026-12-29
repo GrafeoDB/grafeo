@@ -572,6 +572,48 @@ fn a_missing_parameter_fails_before_and_after_the_statement_is_prepared() {
     assert!(after.contains("Missing parameter: $name"), "{after}");
 }
 
+/// A parameter nobody gave, or a count that is none, fails the first call of a statement as it
+/// fails a call after the statement was prepared, and a call with good values after it answers.
+#[test]
+fn the_first_call_fails_as_a_later_one() {
+    let not_an_integer = |value: &str| {
+        format!("GRAFEO-Q006: invalid value type: SKIP/LIMIT must be an integer, got {value}")
+    };
+    let none = "GRAFEO-Q002: semantic error: Missing parameter";
+    let where_and_limit = "MATCH (p:Person) WHERE p.age > $least RETURN p.name LIMIT $limit";
+    let unread = "MATCH (p:Person) LET sum = p.age + $least RETURN p.name LIMIT $limit";
+    let good = params(&[("least", Value::Int64(1)), ("limit", Value::Int64(2))]);
+    for statement in [where_and_limit, unread] {
+        for (name, value, error) in [
+            ("least", None, format!("{none}: $least")),
+            ("limit", None, format!("{none} for SKIP/LIMIT: $limit")),
+            ("limit", Some(Value::from("2")), not_an_integer("\"2\"")),
+            ("limit", Some(Value::Null), not_an_integer("NULL")),
+            (
+                "limit",
+                Some(Value::Int64(-1)),
+                "GRAFEO-Q006: negative limit value: SKIP/LIMIT must be non-negative, got -1"
+                    .to_string(),
+            ),
+        ] {
+            let mut bad = good.clone();
+            bad.remove(name);
+            bad.extend(value.map(|value| (name.to_string(), value)));
+            let db = people();
+            let session = db.session();
+            let call = |values: &HashMap<String, Value>| {
+                session
+                    .execute_with_params(statement, values.clone())
+                    .map(|result| result.rows().len())
+                    .map_err(|error| error.to_string())
+            };
+            let answers = [call(&bad), call(&good), call(&bad)];
+            let expected = [Err(error.clone()), Ok(2), Err(error)];
+            assert_eq!(answers, expected, "{statement}: {name}");
+        }
+    }
+}
+
 /// A plan's operators without its run's figures (rows and times), to
 /// compare two plans of one statement.
 fn operators(profile: &str) -> String {

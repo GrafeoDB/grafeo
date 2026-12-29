@@ -317,13 +317,17 @@ impl super::Planner {
                 // For EXISTS { MATCH (n)-[:TYPE]->() }: a check on n's own edges. The condition on
                 // a name in a bare pattern is always true, but for a column of a call, which this
                 // check cannot read.
+                let no_column = |item: &LogicalExpression| {
+                    matches!(item, LogicalExpression::Variable(name)
+                        if name.starts_with(HIDDEN_COLUMN)
+                            && !self.scalar_columns.borrow().contains(name))
+                };
                 let mut pattern = subplan.as_ref();
                 while let LogicalOperator::Filter(filter) = pattern
                     && let LogicalExpression::Unary { operand, .. } = &filter.predicate
                     && let LogicalExpression::List(items) = operand.as_ref()
-                    && let [LogicalExpression::Variable(name)] = items.as_slice()
-                    && name.starts_with(HIDDEN_COLUMN)
-                    && !self.scalar_columns.borrow().contains(name)
+                    && !items.is_empty()
+                    && items.iter().all(no_column)
                 {
                     pattern = &filter.input;
                 }

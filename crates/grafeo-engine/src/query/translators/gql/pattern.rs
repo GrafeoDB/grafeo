@@ -228,7 +228,7 @@ impl GqlTranslator {
                     .flat_map(|edge| [&mut edge.properties, &mut edge.target.properties]),
             ),
             &self.names,
-            ast::Expression::Variable,
+            ast::Expression::Parameter,
             |value| self.translate_expression(value),
         )?;
 
@@ -307,10 +307,8 @@ impl GqlTranslator {
                 .extend(set.map(ast::QueryClause::Set));
             statement
         };
-        // An insert stores no null, so a null entry matches an element without the key (see
-        // `merge_match_entries`).
-        let (matching, entries) = merge_match_entries(path);
-        let mut matched = branch(
+        // A null in a property map equals nothing, so its row reaches the insert, which refuses it.
+        let matched = branch(
             ast::QueryClause::Match(ast::MatchClause {
                 optional: false,
                 path_mode: None,
@@ -322,22 +320,12 @@ impl GqlTranslator {
                     search_prefix: None,
                     path_mode: None,
                     keep: None,
-                    pattern: ast::Pattern::Path(matching),
+                    pattern: ast::Pattern::Path(path),
                 }],
                 span: None,
             }),
             merge_clause.on_match.as_ref(),
         );
-        if let Some(expression) = entries {
-            matched.ordered_clauses.insert(
-                1,
-                ast::QueryClause::Filter(ast::WhereClause {
-                    expression,
-                    filter: false,
-                    span: None,
-                }),
-            );
-        }
         // A bare node in an INSERT path refers to a node of the row, so each
         // new node is inserted on its own first, with its labels and
         // properties, and the path then joins them.
@@ -556,8 +544,7 @@ impl GqlTranslator {
     }
 
     /// Builds a predicate expression for property filters like {name: 'Alix', age: 30}: an
-    /// equality per entry, so a null entry finds nothing (a MERGE's match reads its entries
-    /// through `merge_match_entries` instead).
+    /// equality per entry, so a null entry finds nothing.
     pub(super) fn build_property_predicate(
         &self,
         variable: &str,
@@ -727,11 +714,7 @@ impl GqlTranslator {
             if is_cycle {
                 plan = wrap_filter(
                     plan,
-                    LogicalExpression::Binary {
-                        left: Box::new(LogicalExpression::Variable(expand_target.clone())),
-                        op: BinaryOp::SameElement,
-                        right: Box::new(LogicalExpression::Variable(target_var.clone())),
-                    },
+                    crate::query::optimizer::same(&expand_target, target_var.clone()),
                 );
             }
 
@@ -1000,6 +983,45 @@ fn insert_input_variables(plan: &LogicalOperator) -> HashSet<String> {
     vars
 }
 
+/// Whether a condition of `match_clause` may wait for a name bound later: an
+/// element has a `WHERE` or a property that is no literal or parameter, or the
+/// pattern is a path search, a union or in parentheses.
+pub(super) fn hold_conditions(match_clause: &ast::MatchClause) -> bool {
+    let computed = |properties: &[(String, ast::Expression)]| {
+        properties.iter().any(|(_, value)| {
+            !matches!(
+                value,
+                ast::Expression::Literal(_) | ast::Expression::Parameter(_)
+            )
+        })
+    };
+    let on_node =
+        |node: &ast::NodePattern| computed(&node.properties) || node.where_clause.is_some();
+    match_clause.search_prefix.is_some()
+        || match_clause.patterns.iter().any(|part| {
+            part.path_function.is_some()
+                || part.search_prefix.is_some()
+                || match &part.pattern {
+                    ast::Pattern::Node(node) => on_node(node),
+                    ast::Pattern::Path(path) => {
+                        on_node(&path.source)
+                            || path.edges.iter().any(|edge| {
+                                let repeats = edge.min_hops.is_some()
+                                    || edge.max_hops.is_some()
+                                    || edge.questioned;
+                                computed(&edge.properties)
+                                    || (repeats && !edge.properties.is_empty())
+                                    || edge.where_clause.is_some()
+                                    || on_node(&edge.target)
+                            })
+                    }
+                    ast::Pattern::Quantified { .. }
+                    | ast::Pattern::Union(_)
+                    | ast::Pattern::MultisetUnion(_) => true,
+                }
+        })
+}
+
 /// A copy of `match_clause` in which every anonymous edge pattern has a
 /// variable from `names`, so that a check over the edges of the clause can
 /// name them.
@@ -1104,11 +1126,9 @@ pub(super) fn different_edges(patterns: &[&ast::Pattern]) -> Result<Option<Logic
 /// Refuses a name that two parts of `match_clause` give a path, each to its
 /// own (`p = (a)-->(b)`) or to a parenthesized one in it (`(p = (a)-->(b))`): a
 /// graph pattern declares a path variable once (ISO/IEC 39075:2024 16.4 SR 4).
-/// The sides of a union are one part, and may share it.
+/// The sides of a union are one part, and may share it. No element of the clause may have the
+/// name either (16.3 SR 4): the list of a repeated part would take its place.
 pub(super) fn check_path_names(match_clause: &ast::MatchClause) -> Result<()> {
-    let [_, _, ..] = match_clause.patterns.as_slice() else {
-        return Ok(());
-    };
     let mut given: HashSet<String> = HashSet::new();
     for part in &match_clause.patterns {
         let names = path_names(part);
@@ -1122,6 +1142,22 @@ pub(super) fn check_path_names(match_clause: &ast::MatchClause) -> Result<()> {
             )));
         }
         given.extend(names);
+    }
+    if given.is_empty() {
+        return Ok(());
+    }
+    for part in &match_clause.patterns {
+        for (name, kind) in GqlTranslator::element_variables(&part.pattern) {
+            if given.contains(&name) {
+                let element = match kind {
+                    EntityKind::Node => "a node",
+                    EntityKind::Edge => "an edge",
+                };
+                return Err(Error::from(QueryError::semantic(format!(
+                    "Variable '{name}' is a path, so it cannot also be {element}"
+                ))));
+            }
+        }
     }
     Ok(())
 }
@@ -1264,66 +1300,4 @@ pub(super) fn edge_hop_bounds(edge: &ast::EdgePattern) -> (u32, Option<u32>) {
     } else {
         (edge.min_hops.unwrap_or(1), edge.max_hops)
     }
-}
-
-/// The match branch of a path MERGE: `path` keeping the entries of its property maps whose
-/// value is a literal other than null, and the condition for each other entry, all of them
-/// joined by `AND` (`None` when there are none). An insert stores no null, so the match takes
-/// an element whose key is absent or null for a null value: `x.k IS NULL` for a literal null,
-/// and `x.k = v OR (v IS NULL AND x.k IS NULL)` for a value known only as the statement runs
-/// (a parameter, a computed value). A literal value stays an entry of the pattern, which an
-/// index on the key serves. Every element of `path` has a name.
-fn merge_match_entries(mut path: ast::PathPattern) -> (ast::PathPattern, Option<ast::Expression>) {
-    let mut conditions = Vec::new();
-    let mut take = |variable: Option<&String>, properties: &mut Vec<(String, ast::Expression)>| {
-        let Some(variable) = variable else {
-            return;
-        };
-        properties.retain(|(key, value)| {
-            let property = || ast::Expression::PropertyAccess {
-                variable: variable.clone(),
-                property: key.clone(),
-            };
-            let is_null = |operand: ast::Expression| ast::Expression::Unary {
-                op: ast::UnaryOp::IsNull,
-                operand: Box::new(operand),
-            };
-            let binary = |left: ast::Expression, op: ast::BinaryOp, right: ast::Expression| {
-                ast::Expression::Binary {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                }
-            };
-            match value {
-                ast::Expression::Literal(ast::Literal::Null) => {
-                    conditions.push(is_null(property()));
-                }
-                ast::Expression::Literal(_) => return true,
-                value => conditions.push(binary(
-                    binary(property(), ast::BinaryOp::Eq, value.clone()),
-                    ast::BinaryOp::Or,
-                    binary(
-                        is_null(value.clone()),
-                        ast::BinaryOp::And,
-                        is_null(property()),
-                    ),
-                )),
-            }
-            false
-        });
-    };
-    take(path.source.variable.as_ref(), &mut path.source.properties);
-    for edge in &mut path.edges {
-        take(edge.variable.as_ref(), &mut edge.properties);
-        take(edge.target.variable.as_ref(), &mut edge.target.properties);
-    }
-    let condition = conditions
-        .into_iter()
-        .reduce(|left, right| ast::Expression::Binary {
-            left: Box::new(left),
-            op: ast::BinaryOp::And,
-            right: Box::new(right),
-        });
-    (path, condition)
 }

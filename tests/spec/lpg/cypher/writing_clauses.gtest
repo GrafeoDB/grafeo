@@ -465,14 +465,12 @@ tests:
       rows:
         - [1]
 
-  - name: merge_relationship_null_key_matches_absent_property
-    statements:
+  - name: merge_relationship_null_key_is_an_error
+    setup:
       - "CREATE (:N {id: 1})-[:T]->(:N {id: 2})"
-      - "MATCH (a:N {id: 1}), (b:N {id: 2}) MERGE (a)-[:T {k: null}]->(b)"
-      - "MATCH (:N)-[t:T]->(:N) RETURN count(t) AS c"
+    query: "MATCH (a:N {id: 1}), (b:N {id: 2}) MERGE (a)-[:T {k: null}]->(b)"
     expect:
-      rows:
-        - [1]
+      error: "MERGE cannot match on a null: property 'k' of its pattern is null"
 
   # ---------------------------------------------------------------------------
   # A relationship points the way its arrow does (openCypher 9, CREATE and

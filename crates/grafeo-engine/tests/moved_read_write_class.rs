@@ -87,22 +87,22 @@ fn a_write_behind_a_moved_read_takes_the_rows_as_they_were() {
         (
             "sort reads the column late, set",
             "gql",
-            "MATCH (p:P) FOR i IN RANGE(1, 1030) RETURN p AS q, p.name AS p, i AS i ORDER BY p.k \
-             NEXT FILTER i >= 0 SET q.name = p || '!'",
+            "MATCH (p:P) FOR i IN RANGE(1, 1030) RETURN p AS q, p.name AS nm, i AS i ORDER BY p.k \
+             NEXT FILTER i >= 0 SET q.name = nm || '!'",
             (names(&[(1, Some("a!")), (2, Some("b!"))]), vec![], vec![]),
         ),
         (
             "sort with a limit reads the column late, set",
             "gql",
-            "MATCH (p:P) FOR i IN RANGE(1, 1030) RETURN p AS q, p.name AS p, i AS i ORDER BY p.k \
-             LIMIT 2059 NEXT FILTER i >= 0 SET q.name = p || '!'",
+            "MATCH (p:P) FOR i IN RANGE(1, 1030) RETURN p AS q, p.name AS nm, i AS i ORDER BY p.k \
+             LIMIT 2059 NEXT FILTER i >= 0 SET q.name = nm || '!'",
             (names(&[(1, Some("a!")), (2, Some("b!"))]), vec![], vec![]),
         ),
         (
             "insert reads the column late, then set",
             "gql",
-            "MATCH (p:P) FOR i IN RANGE(1, 1030) RETURN p AS q, p.name AS p, i AS i ORDER BY p.k \
-             NEXT INSERT (:Log {n: p, i: i}) SET q.name = 'z'",
+            "MATCH (p:P) FOR i IN RANGE(1, 1030) RETURN p AS q, p.name AS nm, i AS i ORDER BY p.k \
+             NEXT INSERT (:Log {n: nm, i: i}) SET q.name = 'z'",
             (
                 names(&[(1, Some("z")), (2, Some("z"))]),
                 counts(&[("a", 1030), ("b", 1030)]),

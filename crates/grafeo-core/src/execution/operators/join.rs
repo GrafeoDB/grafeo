@@ -395,12 +395,14 @@ impl HashKey {
         };
         match columns {
             [column] => of(*column),
-            columns => Ok(HashKey::Composite(
-                columns
-                    .iter()
-                    .map(|&column| of(column))
-                    .collect::<Result<_, _>>()?,
-            )),
+            columns => {
+                // A `collect` into a `Result` leaves room for four keys.
+                let mut keys = Vec::with_capacity(columns.len());
+                for &column in columns {
+                    keys.push(of(column)?);
+                }
+                Ok(HashKey::Composite(keys))
+            }
         }
     }
 
@@ -2071,6 +2073,20 @@ mod tests {
             builder.advance_row();
         }
         builder.finish()
+    }
+
+    /// A join keeps the key of every build row, so a key has no room to spare.
+    #[test]
+    fn a_key_of_several_columns_takes_no_more_room_than_its_columns() {
+        let chunk = create_int_chunk(&[7]);
+        for columns in [&[0, 0][..], &[0, 0, 0], &[0; 5]] {
+            let HashKey::Composite(keys) = HashKey::of_row(&chunk, 0, columns).unwrap() else {
+                panic!("{columns:?}: a key of several columns");
+            };
+            assert_eq!(keys, vec![HashKey::Int64(7); columns.len()]);
+            assert_eq!(keys.capacity(), columns.len());
+        }
+        assert!(HashKey::of_row(&chunk, 0, &[0, 1]).is_err());
     }
 
     #[test]

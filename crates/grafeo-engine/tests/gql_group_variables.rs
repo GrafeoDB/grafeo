@@ -1180,12 +1180,12 @@ fn a_name_of_a_group_that_is_bound_elsewhere_is_refused() {
 }
 
 /// Edges keep their aggregates, one value per row; over the nodes of a group
-/// an aggregate would count the rows, so it is refused and names `size`.
+/// one that compares or collects them is refused and names `size`.
 #[test]
 fn an_aggregate_over_the_nodes_of_a_group_is_refused() {
     for call in [
-        "count(x)",
         "count(DISTINCT x)",
+        "count(DISTINCT x) + count(x)",
         "collect_list(x)",
         "size(collect_list(x))",
     ] {
@@ -1198,6 +1198,58 @@ fn an_aggregate_over_the_nodes_of_a_group_is_refused() {
             ),
             "size(q)",
         );
+    }
+}
+
+/// `count` of the nodes of a group counts the rows that have the group, as over
+/// its edges and as in 0.6.4, in every place an aggregate can stand.
+#[test]
+fn a_count_of_the_nodes_of_a_group_counts_the_rows() {
+    let db = TWO_ROUTES.open();
+    // From node 1: two walks of one edge, two of two
+    let walks = "MATCH (s {k: 1}) ((x)-[e:F]->(y)){1,2} (t)";
+    for (rest, expected) in [
+        ("RETURN count(y) AS c", vec![vec!["4"]]),
+        (
+            "RETURN count(x) AS c, count(*) AS n, count(e) AS e",
+            vec![vec!["4", "4", "4"]],
+        ),
+        ("RETURN count(y) + 0 AS c", vec![vec!["4"]]),
+        ("WITH count(y) AS c RETURN c", vec![vec!["4"]]),
+        ("WITH y AS f RETURN count(f) AS c", vec![vec!["4"]]),
+        (
+            "CALL (y) { RETURN count(y) AS c } RETURN sum(c) AS c",
+            vec![vec!["4"]],
+        ),
+        (
+            "RETURN size(y) AS n, count(y) AS c GROUP BY n ORDER BY count(y), n",
+            vec![vec!["1", "2"], vec!["2", "2"]],
+        ),
+        (
+            "RETURN t.k AS t, count(*) AS n HAVING count(y) > 1",
+            vec![vec!["3", "2"]],
+        ),
+        ("FILTER s.k = 9 RETURN count(y) AS c", vec![vec!["0"]]),
+    ] {
+        assert_eq!(rows(&db, &format!("{walks} {rest}")), expected, "{rest}");
+    }
+    for (query, expected) in [
+        (
+            "MATCH (s) OPTIONAL MATCH (s) ((x)-[e:F]->(y)){2} (t) \
+             RETURN count(y) AS c, count(e) AS e, count(*) AS n",
+            vec![vec!["2", "2", "5"]],
+        ),
+        (
+            "MATCH (s {k: 1}) ((x)-[e:F]->(y)){0,1} (t) \
+             RETURN count(y) AS c, count(e) AS e, count(*) AS n",
+            vec![vec!["3", "3", "3"]],
+        ),
+        (
+            "MATCH ((x)-[:F]->(m)-[:F]->(y)){1} RETURN count(m) AS c",
+            vec![vec!["2"]],
+        ),
+    ] {
+        assert_eq!(rows(&db, query), expected, "{query}");
     }
 }
 
@@ -1876,7 +1928,7 @@ fn a_list_of_edges_is_compared_with_another_in_every_place() {
 }
 
 /// A list that is not of a pattern, or has another name now, is compared too,
-/// in every kind of subquery; a value that is no list of edges equals none.
+/// in every kind of subquery; a value that is no list of edges is an error.
 #[test]
 fn a_list_of_edges_without_its_pattern_is_compared_with_a_repeated_edge() {
     let db = TWO_ROUTES.open();
@@ -1899,7 +1951,6 @@ fn a_list_of_edges_without_its_pattern_is_compared_with_a_repeated_edge() {
             ("MATCH ()-[q:F]->{1}() WITH q AS e", 4, 4),
             ("MATCH ((x)-[q:F]->(y)){1} WITH q AS e", 4, 4),
             ("MATCH ()-[q:F]->{1,2}() WITH q AS e", 6, 4),
-            ("MATCH (a) WITH a.k AS e", 4, 0),
         ] {
             let same = if part.contains("{1,2}") && start.contains("{1,2}") {
                 all
@@ -1936,6 +1987,13 @@ fn a_list_of_edges_without_its_pattern_is_compared_with_a_repeated_edge() {
                 assert_eq!(rows(&db, &query), [[count.to_string()]], "{query}");
             }
         }
+        let query =
+            format!("MATCH (a) LET e = a.k FILTER NOT EXISTS {{ MATCH {part} }} DETACH DELETE a");
+        let error = db.execute(&query).expect_err(&query).to_string();
+        assert!(
+            error.contains("a list of edges is needed"),
+            "{query}: {error}"
+        );
         // One edge under a new name is one edge still
         for rest in [
             format!("FILTER EXISTS {{ MATCH {part} }} RETURN 1 AS c"),
@@ -2220,15 +2278,22 @@ fn a_list_bound_before_is_the_walk_of_a_cypher_pattern() {
     }
     // A list that is longer than the walk, or holds no edge, matches nothing
     let other = "MATCH (a)-[r:F]->() WITH a, [1] AS rs";
-    for (before, kept) in [(two, 2), (other, 4)] {
+    for before in [two, other] {
         let query = format!("{before} MATCH (a)-[rs*1]->(b) RETURN a.k, b.k");
         assert!(cypher(&query).is_empty(), "{query}");
-        let query = format!("{before} OPTIONAL MATCH (a)-[rs*1]->(b) RETURN b.k");
-        assert_eq!(cypher(&query), vec![["null"]; kept], "{query}");
     }
-    let single = format!("{one} MATCH (a)-[rs]->(b) RETURN b.k");
-    let error = db.execute_cypher(&single).unwrap_err().to_string();
-    assert!(error.contains("so it cannot be an edge"), "{error}");
+    let query = format!("{two} OPTIONAL MATCH (a)-[rs*1]->(b) RETURN b.k");
+    assert_eq!(cypher(&query), vec![["null"]; 2], "{query}");
+    for query in [
+        format!("{one} MATCH (a)-[rs]->(b) RETURN b.k"),
+        format!("{other} OPTIONAL MATCH (a)-[rs*1]->(b) RETURN b.k"),
+    ] {
+        let error = db.execute_cypher(&query).unwrap_err().to_string();
+        assert!(
+            error.contains("so it cannot be an edge"),
+            "{query}: {error}"
+        );
+    }
 }
 
 /// Edges that have to differ still do when nothing reads their names.

@@ -137,9 +137,9 @@ pub(crate) const EDGE_WRITERS: [&str; 3] = [
 ];
 
 /// Beside a column `p` that hides the variable `p`, a key `p.k` of a body is the column's, as after
-/// a WITH. A RETURN that ends a statement, a procedure or a VALUE reads the column first too, and
-/// the variable where that ties. The map's `k` runs against the node's, so the first row is the
-/// node with 3 by the column and the node with 1 by the variable.
+/// a WITH, and so is that of a RETURN that ends a statement, a procedure or a VALUE. The map's `k`
+/// runs against the node's, so the first row is the node with 3 by the column and the node with 1
+/// by the variable.
 #[test]
 fn a_sorted_body_reads_the_column_that_hides_a_variable() {
     let database = || {
@@ -174,9 +174,9 @@ fn a_sorted_body_reads_the_column_that_hides_a_variable() {
                 format!("CALL {{ CALL {{ {sorted} }} RETURN n }} RETURN n"),
                 &[3],
             ),
-            // After DISTINCT and after an aggregate the key is the item it repeats
-            (format!("CALL {{ {repeated} }} RETURN n"), &[1]),
-            (format!("CALL {{ {grouped} }} RETURN n"), &[1]),
+            // Also where the key repeats an item
+            (format!("CALL {{ {repeated} }} RETURN n"), &[3]),
+            (format!("CALL {{ {grouped} }} RETURN n"), &[3]),
             (sorted.to_string(), &[3]),
             ("CALL w() YIELD n RETURN n".to_string(), &[3]),
         ] {

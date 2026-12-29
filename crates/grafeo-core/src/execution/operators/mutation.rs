@@ -1027,13 +1027,16 @@ impl Operator for CreateOperator {
         out.set_count(rows.len());
 
         // A MERGE's create branch keeps the values of every step, a row's each, for its claim.
+        // None may be null: such a row matched nothing, whatever the graph holds.
         let mut claimed = Vec::new();
         let mut claim = |step: usize, properties: &[(String, Value)]| {
+            OperatorError::refuse_null_in_merge(properties)?;
             let part = |(index, (key, value)): (usize, &(String, Value))| {
                 let read = self.unclaimed.contains(&(step, index));
                 (key.clone(), if read { Value::Null } else { value.clone() })
             };
             claimed.push(properties.iter().enumerate().map(part).collect::<Vec<_>>());
+            Ok::<_, OperatorError>(())
         };
         for (index, (step, expressions)) in self.steps.iter().zip(&mut self.expressions).enumerate()
         {
@@ -1045,7 +1048,7 @@ impl Operator for CreateOperator {
                             expressions.resolve_row(properties, &out, row, &self.writer)?;
                         if self.claim.is_some() {
                             self.writer.store_lists_as_vectors(labels, &mut properties);
-                            claim(index, &properties);
+                            claim(index, &properties)?;
                         }
                         ids.push_node_id(self.writer.create_node(labels, properties)?);
                     }
@@ -1066,7 +1069,7 @@ impl Operator for CreateOperator {
                         let properties =
                             expressions.resolve_row(properties, &out, row, &self.writer)?;
                         if self.claim.is_some() {
-                            claim(index, &properties);
+                            claim(index, &properties)?;
                         }
                         let edge_id = self.writer.create_edge(from, to, edge_type, properties)?;
                         if let Some(ids) = &mut ids {

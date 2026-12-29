@@ -467,31 +467,26 @@ fn a_misspelled_name_in_a_pattern_comprehension_of_a_where_deletes_nothing() {
     }
 }
 
-/// A name given in another part of the statement than the body can see is not told apart yet.
+/// A name that GQL's `WHERE` still sees behind the `WITH` that drops it, and a path of the body.
 #[test]
-fn a_name_given_out_of_scope_is_not_called_undefined() {
-    for (languages, query) in [
+fn a_dropped_name_in_the_where_and_a_path_of_the_body_are_no_unknown_names() {
+    for (query, want) in [
         (
-            "gql cypher",
-            "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person) WHERE q.age > c.age } MATCH (c:City) RETURN p.name AS n",
-        ),
-        (
-            "gql",
             "MATCH (p:Person) WITH p.name AS n WHERE EXISTS { MATCH (q:Person) WHERE q.age > p.age } RETURN n",
+            vec!["Alix", "Gus"],
         ),
         (
-            "gql",
             "MATCH (p:Person) WHERE EXISTS { MATCH t = (p)-[:KNOWS]->(q) WHERE path_length(t) = 1 } RETURN p.name AS n",
+            vec!["Alix"],
         ),
     ] {
-        for language in languages.split(' ') {
-            if let Err(error) = outcome(language, query) {
-                assert!(
-                    !error.contains("Undefined variable"),
-                    "{language}: {query}: {error}"
-                );
-            }
-        }
+        let mut rows = outcome("gql", query).expect(query);
+        rows.sort_by_key(|row| row[0].to_string());
+        let want: Vec<_> = want
+            .into_iter()
+            .map(|name| vec![Value::from(name)])
+            .collect();
+        assert_eq!(rows, want, "{query}");
     }
 }
 

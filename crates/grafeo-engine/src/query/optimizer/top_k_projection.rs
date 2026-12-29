@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use super::Optimizer;
 use crate::query::plan::{
     LimitOp, LogicalExpression, LogicalOperator, ProjectOp, Projection, ReturnItem, ReturnOp,
-    has_subquery, reads_a_record,
+    SortKey, has_subquery, reads_a_record,
 };
 use crate::query::planner::common::{output_column_name, resolved_column_name};
-use crate::query::sort_by_column::hiding_columns;
+use crate::query::sort_by_column::read_returned_columns;
 
 impl Optimizer {
     /// Moves the items of the `RETURN` under the statement's `ORDER BY ... LIMIT`
@@ -30,8 +30,8 @@ impl Optimizer {
     /// name the `RETURN` does not make or one has a subquery (which may read any variable of the
     /// row, #868), when one reads what only the record of a returned node or edge has
     /// (`ORDER BY m._id`, #882),
-    /// when one is a property of a column that hides a variable (`RETURN q.name AS
-    /// p ORDER BY p.age`: it may read the variable, which the projection below drops),
+    /// when one repeats an item beside a column that hides a variable (`RETURN p.name AS p ORDER BY
+    /// p.name`: the planner knows which columns need no check in each row),
     /// or when no property moves (nothing to gain). With a key that is not returned, an item
     /// without a name or a `SKIP`, nothing moves above a write either, nor when each property
     /// that moves is a sort key, read before the limit anyway. A function call or a
@@ -89,10 +89,20 @@ impl Optimizer {
         let names: Vec<String> = (ret.items.iter())
             .map(|item| output_column_name(item.alias.as_deref(), &item.expression))
             .collect();
+        let keys = read_returned_columns(ret, &sort.keys, false, None, &|_| false).1;
+        let repeats = |(written, key): (&SortKey, &SortKey)| {
+            let written = resolved_column_name(&written.expression);
+            let mut items = ret.items.iter();
+            written != resolved_column_name(&key.expression)
+                && items.any(|item| resolved_column_name(&item.expression) == written)
+        };
+        if sort.keys.iter().zip(&keys).any(repeats) {
+            return LogicalOperator::Limit(limit);
+        }
         // What the sort keys read: columns, and variables that are none.
         let mut sorted = HashSet::new();
         let mut unreturned: Vec<&String> = Vec::new();
-        for key in &sort.keys {
+        for key in &keys {
             let mut read = HashSet::new();
             Self::collect_variables(&key.expression, &mut read);
             if !read.iter().all(|variable| names.contains(variable)) {
@@ -167,20 +177,10 @@ impl Optimizer {
                 && passed.contains(name)
                 && !matches!(&item.expression, LogicalExpression::Variable(variable) if variable == name)
         });
-        // Only a plain `p.age` may read the variable a column `p` hides: any other key reads the
-        // column (see `read_new_columns`).
-        let plain: Vec<&str> = sort
-            .keys
-            .iter()
-            .filter_map(|key| match &key.expression {
-                LogicalExpression::Property { variable, .. } => Some(variable.as_str()),
-                _ => None,
-            })
-            .collect();
-        let hidden = || hiding_columns(ret).iter().any(|name| plain.contains(name));
-        if clashes || (!plain.is_empty() && hidden()) {
+        if clashes {
             return LogicalOperator::Limit(limit);
         }
+        sort.keys = keys;
 
         let mut below = Vec::with_capacity(ret.items.len() + passed.len());
         let mut above = Vec::with_capacity(ret.items.len());

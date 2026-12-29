@@ -1,6 +1,6 @@
 //! Projection, RETURN, sort, limit, and skip planning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use grafeo_common::collections::GrafeoSet;
 use grafeo_common::types::Value;
@@ -14,9 +14,10 @@ use super::{
     resolved_column_name, value_to_logical_type,
 };
 use crate::query::plan::{
-    BinaryOp, BuiltinFunction, Callee, DistinctColumns, HIDDEN_COLUMN, ReturnItem, UnaryOp,
-    is_in_star, reads_a_record, shown_name,
+    BinaryOp, BuiltinFunction, Callee, DistinctColumns, HIDDEN_COLUMN, ReturnItem, SortKey,
+    UnaryOp, is_in_star, reads_a_record, shown_name,
 };
+use crate::query::sort_by_column::read_returned_columns;
 
 impl super::Planner {
     /// Plans a RETURN clause.
@@ -1020,21 +1021,26 @@ impl super::Planner {
         }
     }
 
-    /// Whether `items` give the name `name` to another value than the variable `name`, one that is
-    /// certain to have `property`: a key `a.p` reads the column of `b AS a` and nothing else.
-    fn a_column_has(&self, items: &[ReturnItem], name: &str, property: &str) -> bool {
-        items.iter().any(|item| {
-            item.alias.as_deref() == Some(name)
-                && !matches!(&item.expression, LogicalExpression::Variable(v) if v == name)
-                && self.has_property(&item.expression, property)
-        })
-    }
-
-    /// Whether every one of `items` with the name `name` gives [plain](Self::is_plain) values.
-    fn holds_plain_values(&self, items: &[ReturnItem], name: &str) -> bool {
-        (items.iter())
-            .filter(|item| item.alias.as_deref() == Some(name))
-            .all(|item| self.is_plain(&item.expression))
+    /// The names in the subqueries of `key` that are columns of `items`. One that only a pattern
+    /// has is the pattern's own, unless its column is a node or an edge or `hides` a variable.
+    fn subquery_columns(
+        &self,
+        items: &[ReturnItem],
+        key: &LogicalExpression,
+        hides: impl Fn(&str) -> bool,
+    ) -> HashSet<String> {
+        let outside = names_in_subqueries(key, &unbound_reads).unwrap_or_default();
+        let mut names = subquery_reads(key).unwrap_or_default();
+        names.retain(|name| {
+            let mut columns = items
+                .iter()
+                .filter(|item| item.alias.as_ref() == Some(name));
+            gives_anew(items, name)
+                && (hides(name)
+                    || outside.contains(name)
+                    || columns.any(|item| is_element(self.held_entity(&item.expression))))
+        });
+        names
     }
 
     /// Whether `value` is certain to be a text, a number, a boolean or a null in every row, which
@@ -1104,101 +1110,6 @@ impl super::Planner {
                 _ => false,
             },
             _ => false,
-        }
-    }
-
-    /// Whether computing `item` over a row raises on none: a value, a property of a node or an
-    /// edge, and the string functions of those (null of what is no text).
-    fn raises_on_no_row(&self, item: &LogicalExpression) -> bool {
-        match item {
-            LogicalExpression::Variable(_)
-            | LogicalExpression::Literal(_)
-            | LogicalExpression::Parameter(_) => true,
-            LogicalExpression::Property { variable, .. } => matches!(
-                self.column_entity(variable),
-                Some(EntityValue::Node | EntityValue::Edge)
-            ),
-            call => string_call(call)
-                .is_some_and(|args| args.iter().all(|arg| self.raises_on_no_row(arg))),
-        }
-    }
-
-    /// Whether `ret`, which `sort` sorts by keys that read no column of it, can be made of the
-    /// sorted rows, so a LIMIT reads its properties for the rows it keeps: every key is a property
-    /// of a variable of its input, whose `columns` are given, and no item can raise, as an error
-    /// must not go with a row the LIMIT drops. Not in a statement that writes: a write after NEXT
-    /// runs while the sorted rows come out, and would change what they still read. Only for a key
-    /// whose variable a column hides: the optimizer moves the others, without the store's answer
-    /// (`project_after_top_k`).
-    fn returns_what_the_sort_keeps(
-        &self,
-        sort: &SortOp,
-        ret: &ReturnOp,
-        columns: &[String],
-    ) -> bool {
-        // PROFILE shows the RETURN below the sort.
-        !self.profiling.get()
-            && !ret.distinct
-            && (self.statement_writes.get()).is_some_and(|statement| !statement.writes)
-            && sort.keys.iter().all(|key| {
-                matches!(&key.expression, LogicalExpression::Property { variable, .. }
-                    if columns.contains(variable))
-            })
-            && sort.keys.iter().any(|key| {
-                matches!(&key.expression, LogicalExpression::Property { variable, .. }
-                    if gives_anew(&ret.items, variable))
-            })
-            && (ret.items.iter()).any(|item| {
-                matches!(
-                    item.expression,
-                    LogicalExpression::Property { .. } | LogicalExpression::FunctionCall { .. }
-                )
-            })
-            && (ret.items.iter()).all(|item| self.raises_on_no_row(&item.expression))
-    }
-
-    /// Whether `value` is certain to be a node, an edge or a map with `property` (or null instead
-    /// of one). Of several results (`CASE`, `coalesce`) each is. A node or an edge counts without
-    /// the property too: null is what it has.
-    fn has_property(&self, value: &LogicalExpression, property: &str) -> bool {
-        use crate::query::plan::MapProjectionEntry as Entry;
-        let each = |results: &mut dyn Iterator<Item = &LogicalExpression>| {
-            let null = |result: &&LogicalExpression| {
-                matches!(result, LogicalExpression::Literal(Value::Null))
-            };
-            let mut results = results.filter(|result| !null(result)).peekable();
-            results.peek().is_some() && results.all(|result| self.has_property(result, property))
-        };
-        match value {
-            LogicalExpression::Map(pairs) => pairs.iter().any(|(key, _)| key == property),
-            LogicalExpression::MapProjection { entries, .. } => {
-                entries.iter().any(|entry| match entry {
-                    Entry::PropertySelector(key) | Entry::LiteralEntry(key, _) => key == property,
-                    Entry::AllProperties => true,
-                })
-            }
-            LogicalExpression::Case {
-                when_clauses,
-                else_clause,
-                ..
-            } => each(
-                &mut when_clauses
-                    .iter()
-                    .map(|(_, result)| result)
-                    .chain(else_clause.as_deref()),
-            ),
-            LogicalExpression::FunctionCall {
-                callee: Callee::Builtin(BuiltinFunction::Coalesce | BuiltinFunction::Properties),
-                args,
-                ..
-            } => each(&mut args.iter()),
-            other => match self.held_entity(other) {
-                Some(EntityValue::Node | EntityValue::Edge) => true,
-                Some(EntityValue::Nested(LogicalType::Struct(fields))) => {
-                    fields.iter().any(|(key, _)| key == property)
-                }
-                _ => false,
-            },
         }
     }
 
@@ -1405,19 +1316,6 @@ impl super::Planner {
         self.sort_over(sort, top_k, input_op, input_columns)
     }
 
-    /// Whether `items` give a node or an edge the new name `name` (`b AS a` or
-    /// `coalesce(b, null) AS a` for `a`).
-    fn gives_element_anew(&self, items: &[ReturnItem], name: &str) -> bool {
-        items.iter().any(|item| {
-            item.alias.as_deref() == Some(name)
-                && !matches!(&item.expression, LogicalExpression::Variable(v) if v == name)
-                && matches!(
-                    self.held_entity(&item.expression),
-                    Some(EntityValue::Node | EntityValue::Edge)
-                )
-        })
-    }
-
     /// The operators of `sort` over `inner_op`, which is [`sort_input`]'s plan: the RETURN's
     /// input when it sorts a RETURN, the sort's input otherwise.
     ///
@@ -1434,63 +1332,20 @@ impl super::Planner {
         inner_op: Box<dyn Operator>,
         inner_columns: Vec<String>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // Asked before the Return is planned: its columns take the names of its input's.
+        let (hiding, keys) = match sort.input.as_ref() {
+            LogicalOperator::Return(ret) => {
+                let is_plain = |item: &LogicalExpression| self.is_plain(item);
+                let given = Some(&*inner_columns);
+                read_returned_columns(ret, &sort.keys, sort.passes_on, given, &is_plain)
+            }
+            _ => (Vec::new(), sort.keys.clone()),
+        };
+        let hides = |name: &str| hiding.contains(&name);
         // Check if we need pre-Return property/entity projections. This is
         // necessary when ORDER BY references a variable (e.g. p.age, labels(n))
         // that is not included in the RETURN clause.
-        let needs_pre_return = sort_needs_augmenting_projection(sort);
-        // The plain keys `a.p` that read a column `a` alone, not the variable of that name. Asked
-        // before the Return is planned: its columns take the names of its input's.
-        let of_a_column: Vec<(&str, &str)> = match sort.input.as_ref() {
-            LogicalOperator::Return(ret) => sort
-                .keys
-                .iter()
-                .filter_map(|key| match &key.expression {
-                    LogicalExpression::Property { variable, property }
-                        if self.a_column_has(&ret.items, variable, property) =>
-                    {
-                        Some((variable.as_str(), property.as_str()))
-                    }
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        // Whether a plain key `a.p` reads a column `a` first, and then the variable that it hides:
-        // where the column may have no `p`, all its keys tie and the variable sorts the rows. After
-        // DISTINCT a key that repeats an item is that item. A column of texts or of numbers alone
-        // has no `p` in any row, and the second key costs a copy of every row.
-        let by_column_first = |key: &LogicalExpression| match (key, sort.input.as_ref()) {
-            (LogicalExpression::Property { variable, property }, LogicalOperator::Return(ret)) => {
-                inner_columns.contains(variable)
-                    && gives_anew(&ret.items, variable)
-                    && !of_a_column.contains(&(variable.as_str(), property.as_str()))
-                    && !(ret.distinct && repeats_an_item(key, &ret.items))
-                    && (sort.input.has_mutations()
-                        || !self.holds_plain_values(&ret.items, variable))
-            }
-            _ => false,
-        };
-        let by_column_first: Vec<bool> = (sort.keys.iter())
-            .map(|key| by_column_first(&key.expression))
-            .collect();
-
-        if let LogicalOperator::Return(ret) = sort.input.as_ref()
-            && top_k.is_some()
-            && of_a_column.is_empty()
-            && !by_column_first.contains(&true)
-            && self.returns_what_the_sort_keeps(sort, ret, &inner_columns)
-        {
-            let of_the_input = SortOp {
-                keys: sort.keys.clone(),
-                input: Box::new(LogicalOperator::Empty),
-                passes_on: false,
-            };
-            let (sorted, columns) =
-                self.sort_over(&of_the_input, top_k, inner_op, inner_columns)?;
-            // A query around it reads the nodes and edges themselves.
-            let mut records = sort.passes_on.then(Vec::new);
-            return self.plan_return_over(ret, sorted, columns, records.as_mut());
-        }
+        let needs_pre_return = sort_needs_augmenting_projection(&keys, &sort.input);
 
         // Number of extra sort-key columns appended after Return items
         let mut sort_extra_count: usize = 0;
@@ -1526,17 +1381,13 @@ impl super::Planner {
                     .unwrap_or_else(|| ret.items.clone());
             // A result has one value of what is computed from a node or an edge it returns, and of
             // no other variable: DISTINCT takes 1 and 1.0 as one, and `toString` does not.
-            let fixed = |name: &str| {
-                returns(&return_items, name)
-                    && matches!(
-                        self.column_entity(name),
-                        Some(EntityValue::Node | EntityValue::Edge)
-                    )
-            };
+            let fixed =
+                |name: &str| returns(&return_items, name) && is_element(self.column_entity(name));
+            let of_the_row = |name: &str| !inner_vars.contains_key(name) || fixed(name);
             let mut augmented_items = return_items.clone();
             let mut extra_columns = Vec::new();
             let mut seen: GrafeoSet<String> = GrafeoSet::default();
-            for key in &sort.keys {
+            for key in &keys {
                 match &key.expression {
                     LogicalExpression::Variable(variable) => {
                         // ORDER BY referencing a WITH-clause alias that the
@@ -1562,9 +1413,7 @@ impl super::Planner {
                     LogicalExpression::Property { variable, property } => {
                         // A column of that name with the property is read after the Return,
                         // not the variable it hides (`RETURN b AS a ORDER BY a.name`).
-                        if !inner_vars.contains_key(variable)
-                            || of_a_column.contains(&(variable.as_str(), property.as_str()))
-                        {
+                        if !inner_vars.contains_key(variable) || hides(variable) {
                             continue;
                         }
                         // Skip if the Return already materializes this exact
@@ -1597,21 +1446,21 @@ impl super::Planner {
                         // A key that reads a column the Return makes is computed
                         // after it, and the variables it reads beside that column
                         // are carried there (`RETURN 1 AS k ORDER BY x + k`).
-                        // A subquery's pattern reads a node or edge under a
-                        // new name, and its expressions any column.
                         let mut read = Vec::new();
                         collect_vars(expr, &mut read);
-                        let names = subquery_reads(expr).unwrap_or_default();
-                        let outside = names_in_subqueries(expr, &unbound_reads).unwrap_or_default();
-                        if read
-                            .iter()
-                            .chain(&outside)
-                            .any(|name| gives_anew(&return_items, name))
-                            || names
-                                .iter()
-                                .any(|name| self.gives_element_anew(&return_items, name))
+                        // An item without an alias has its text as the name
+                        let is_unnamed = |name: &String| {
+                            !inner_vars.contains_key(name)
+                                && (return_items.iter())
+                                    .any(|item| output_column_name(None, &item.expression) == *name)
+                        };
+                        // A subquery's pattern reads a node or edge under a
+                        // new name, and its expressions any column.
+                        if (read.iter())
+                            .any(|name| gives_anew(&return_items, name) || is_unnamed(name))
+                            || !self.subquery_columns(&return_items, expr, hides).is_empty()
                         {
-                            read.extend(names);
+                            read.extend(subquery_reads(expr).unwrap_or_default());
                             grafeo_common::utils::sorting::sort_rarely_by(&mut read, Ord::cmp);
                             for name in read {
                                 if inner_vars.contains_key(&name)
@@ -1630,9 +1479,7 @@ impl super::Planner {
                         }
                         let col_name = resolved_column_name(expr);
                         if seen.insert(col_name.clone()) {
-                            repeats_results |= varies_beside(expr, &return_items, |name| {
-                                !inner_vars.contains_key(name) || fixed(name)
-                            });
+                            repeats_results |= varies_beside(expr, &return_items, of_the_row);
                             augmented_items.push(ReturnItem {
                                 expression: expr.clone(),
                                 alias: Some(col_name.clone()),
@@ -1688,8 +1535,8 @@ impl super::Planner {
         // `subquery.rs`); the key reads their columns.
         let writes = sort.input.has_mutations();
         let mut steps = Steps::over(input_op);
-        let mut lifted_keys = Vec::with_capacity(sort.keys.len());
-        for key in &sort.keys {
+        let mut lifted_keys = Vec::with_capacity(keys.len());
+        for key in &keys {
             if input_columns.contains(&resolved_column_name(&key.expression)) {
                 lifted_keys.push(None);
                 continue;
@@ -1727,15 +1574,12 @@ impl super::Planner {
             .map(|(i, name)| (name.clone(), i))
             .collect();
 
-        // A key `a.p` of a column `a` is that column's property and not the item `a.p AS x`,
-        // except after DISTINCT.
-        let distinct = matches!(sort.input.as_ref(), LogicalOperator::Return(ret) if ret.distinct);
+        // A key `a.p` of a column `a` is that column's property and not the item `a.p AS x`, nor
+        // an item `a.p` but at the end of a statement.
         register_return_properties(
             sort.input.as_ref(),
             &mut variable_columns,
-            |item, variable, property| {
-                item.alias.is_some() && !distinct && of_a_column.contains(&(variable, property))
-            },
+            |item, variable, _| (sort.passes_on || item.alias.is_some()) && hides(variable),
         );
 
         // Collect extra projections in a single ordered list so that column
@@ -1754,20 +1598,7 @@ impl super::Planner {
         let mut extra_projections: Vec<SortExtraProjection> = Vec::new();
         let mut next_col_idx = input_columns.len();
 
-        for ((key, lifted), &by_column_first) in
-            sort.keys.iter().zip(&lifted_keys).zip(&by_column_first)
-        {
-            if by_column_first {
-                let col_name = column_key_name(&key.expression);
-                if !variable_columns.contains_key(&col_name) {
-                    extra_projections.push(SortExtraProjection::Expression {
-                        filter_expr: self.convert_expression(&key.expression)?,
-                        col_name: col_name.clone(),
-                    });
-                    variable_columns.insert(col_name, next_col_idx);
-                    next_col_idx += 1;
-                }
-            }
+        for (key, lifted) in keys.iter().zip(&lifted_keys) {
             match &key.expression {
                 LogicalExpression::Property { variable, property } if lifted.is_none() => {
                     let col_name = resolved_column_name(&key.expression);
@@ -1804,8 +1635,9 @@ impl super::Planner {
                             variable_columns.insert(col_name, index);
                         }
                     } else if !variable_columns.contains_key(&col_name) {
-                        let filter_expr =
-                            self.convert_expression(lifted.as_ref().unwrap_or(&key.expression))?;
+                        let expression = lifted.as_ref().unwrap_or(&key.expression);
+                        self.check_names_beside_calls(expression, &input_columns)?;
+                        let filter_expr = self.convert_expression(expression)?;
                         extra_projections.push(SortExtraProjection::Expression {
                             filter_expr,
                             col_name: col_name.clone(),
@@ -1884,24 +1716,17 @@ impl super::Planner {
         }
 
         // Convert logical sort keys to physical sort keys
-        let mut physical_keys = Vec::with_capacity(sort.keys.len());
-        for (key, &by_column_first) in sort.keys.iter().zip(&by_column_first) {
-            let of_the_column = by_column_first
-                .then(|| variable_columns.get(&column_key_name(&key.expression)))
-                .flatten()
-                .copied();
-            let col_idx =
-                self.resolve_sort_expression_with_properties(&key.expression, &variable_columns)?;
-            for column in of_the_column.into_iter().chain([col_idx]) {
-                physical_keys.push(PhysicalSortKey {
-                    column,
-                    direction: match key.order {
-                        SortOrder::Ascending => SortDirection::Ascending,
-                        SortOrder::Descending => SortDirection::Descending,
-                    },
-                    null_order: common::physical_null_order(key),
-                });
-            }
+        let mut physical_keys = Vec::with_capacity(keys.len());
+        for key in &keys {
+            physical_keys.push(PhysicalSortKey {
+                column: self
+                    .resolve_sort_expression_with_properties(&key.expression, &variable_columns)?,
+                direction: match key.order {
+                    SortOrder::Ascending => SortDirection::Ascending,
+                    SortOrder::Descending => SortDirection::Descending,
+                },
+                null_order: common::physical_null_order(key),
+            });
         }
 
         // The sort drops the columns added for ORDER BY, which come last: the
@@ -2500,18 +2325,6 @@ pub(super) fn sort_input(sort: &SortOp) -> &LogicalOperator {
     }
 }
 
-/// The arguments of the string function that `expression` calls.
-fn string_call(expression: &LogicalExpression) -> Option<&[LogicalExpression]> {
-    match expression {
-        LogicalExpression::FunctionCall {
-            callee: Callee::Builtin(function),
-            args,
-            ..
-        } if function.group() == FunctionGroup::String => Some(args),
-        _ => None,
-    }
-}
-
 /// Whether `projections` give the first columns of their input as they are.
 fn passes_through(projections: &[ProjectExpr]) -> bool {
     projections
@@ -2623,16 +2436,14 @@ fn gives_anew(items: &[ReturnItem], name: &str) -> bool {
     })
 }
 
+fn is_element(kind: Option<EntityValue>) -> bool {
+    matches!(kind, Some(EntityValue::Node | EntityValue::Edge))
+}
+
 /// Whether `items` have the expression `key`, under any name.
 fn repeats_an_item(key: &LogicalExpression, items: &[ReturnItem]) -> bool {
     let column = resolved_column_name(key);
     (items.iter()).any(|item| resolved_column_name(&item.expression) == column)
-}
-
-/// The name of what the plain key `a.p` reads of a column `a`, beside [`resolved_column_name`]'s of
-/// the variable's `p`.
-fn column_key_name(key: &LogicalExpression) -> String {
-    format!("{}\0of the column", resolved_column_name(key))
 }
 
 /// Whether a row of `items` can have more than one value of `key`, a sort key computed beside them
@@ -2678,11 +2489,11 @@ fn returns(items: &[ReturnItem], name: &str) -> bool {
 ///   `[x IN n.s | x * 2]`.
 ///
 /// Used by `plan_sort`, which then injects the augmenting projection.
-pub(super) fn sort_needs_augmenting_projection(sort: &SortOp) -> bool {
-    let LogicalOperator::Return(ret) = sort.input.as_ref() else {
+pub(super) fn sort_needs_augmenting_projection(keys: &[SortKey], input: &LogicalOperator) -> bool {
+    let LogicalOperator::Return(ret) = input else {
         return false;
     };
-    sort.keys.iter().any(|key| match &key.expression {
+    keys.iter().any(|key| match &key.expression {
         LogicalExpression::Property { variable, property } => {
             // Sort key is v.p. Return satisfies it only if it explicitly
             // projects Property{v,p}. Returning Variable(v) as a full node
@@ -2751,7 +2562,7 @@ pub(super) fn text_score_column_name(
 #[cfg(all(test, feature = "vector-index"))]
 mod tests {
     use super::super::{Arc, GraphStore, LogicalExpression, Planner, Value};
-    use crate::query::plan::{BinaryOp, Callee, ReturnItem, UnaryOp};
+    use crate::query::plan::{BinaryOp, Callee, UnaryOp};
     use grafeo_common::types::Date;
     use grafeo_core::graph::rowgroup::RowGroupStore;
 
@@ -2792,14 +2603,7 @@ mod tests {
             property: property.to_string(),
         };
         let plain = |expressions: Vec<LogicalExpression>| {
-            let items: Vec<ReturnItem> = expressions
-                .into_iter()
-                .map(|expression| ReturnItem {
-                    expression,
-                    alias: Some("p".to_string()),
-                })
-                .collect();
-            planner.holds_plain_values(&items, "p")
+            expressions.iter().all(|value| planner.is_plain(value))
         };
         for (name, expected) in [
             ("text", true),

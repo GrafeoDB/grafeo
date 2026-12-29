@@ -250,6 +250,8 @@ ON CREATE SET p.name = person.name, p.created = timestamp()
 ON MATCH SET p.lastSeen = timestamp()
 ```
 
+A null in the pattern is an error (`GRAFEO-Q002`), and the statement writes nothing. In `MERGE (t:T {id: r.id, nick: r.nick})`, take a property that may be null out of the pattern and set it after (`MERGE (t:T {id: r.id}) SET t.nick = r.nick`), and leave out rows without a key first (`WITH r WHERE r.id IS NOT NULL`). An empty field of a CSV file is null.
+
 A node bound earlier in the query cannot be merged again: `MATCH (a) MERGE (a)` and `MERGE (m) MERGE (m)` are refused, with or without labels or properties. Merge a pattern around the bound node instead, as `MERGE (a)-[r:KNOWS]->(b)` does. In that pattern a bound node is written by its name alone: a label or a property on it is refused, and so is a bound name for the relationship.
 
 When the pattern matches more than one existing node or relationship, `MERGE` binds each of them, one row per

@@ -11,11 +11,13 @@ use super::GqlTranslator;
 use super::aggregate::contains_aggregate;
 use crate::query::functions::resolve_call;
 use crate::query::plan::{LogicalExpression, LogicalOperator, SortKey};
+use crate::query::sort_by_column::read_columns_first;
 use crate::query::translators::common::{
-    check_sort_reads_projection, collect_expression_variables, is_aggregate_function,
-    subquery_reads, variables_at_sort,
+    ProjectedColumn, check_sort_reads_projection, collect_expression_variables,
+    is_aggregate_function, subquery_reads, variables_at_sort,
 };
 use grafeo_adapters::query::gql::ast;
+use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use std::collections::HashSet;
 
@@ -27,16 +29,6 @@ pub(super) struct SortScope {
     pub(super) distinct: bool,
     /// The items it projects, after its horizontal aggregates are taken out.
     pub(super) items: Vec<ast::ReturnItem>,
-}
-
-/// The column of a projected item and the text an ORDER BY key that repeats
-/// the item's expression has (the aggregate's own name for an aggregate).
-struct ProjectedColumn {
-    /// What tells its expression from another one.
-    identity: String,
-    name: String,
-    /// Whether the item has an alias, which names its column.
-    aliased: bool,
 }
 
 impl GqlTranslator {
@@ -130,7 +122,7 @@ impl GqlTranslator {
         aggregating: bool,
         plan: Option<&LogicalOperator>,
     ) -> Result<Vec<SortKey>> {
-        let columns = items
+        let mut columns = items
             .iter()
             .map(|item| {
                 let (text, identity) = self.projection_text(&item.expression)?;
@@ -142,6 +134,16 @@ impl GqlTranslator {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let read = |item: &ast::ReturnItem| {
+            if contains_aggregate(&item.expression) {
+                return Ok(LogicalExpression::Literal(Value::Null));
+            }
+            self.translate_expression(&item.expression)
+        };
+        read_columns_first(
+            &mut columns,
+            &items.iter().map(read).collect::<Result<Vec<_>>>()?,
+        );
         let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
         order_by
             .items

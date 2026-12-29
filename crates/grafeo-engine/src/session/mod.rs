@@ -2464,7 +2464,7 @@ impl SessionInner {
         // The replaced graph type's own element types this one does not
         // declare again.
         for key in replaced.0.iter().filter(|key| !node_types.contains(key)) {
-            change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(key.clone())));
+            self.drop_node_type(key.clone(), &mut change)?;
         }
         for key in replaced.1.iter().filter(|key| !edge_types.contains(key)) {
             change.push(StandaloneOp::DropCatalog(CatalogKey::EdgeType(key.clone())));
@@ -2506,8 +2506,8 @@ impl SessionInner {
     /// # Errors
     ///
     /// No graph or graph type of that name (without `IF EXISTS`); a graph
-    /// type another graph has; open writes to the graph; the user may not
-    /// run DDL; a read-only transaction.
+    /// type another graph has; a named constraint on a node type that goes; open
+    /// writes to the graph; the user may not run DDL; a read-only transaction.
     #[cfg(feature = "sql-pgq")]
     fn drop_property_graph(
         &self,
@@ -2559,7 +2559,7 @@ impl SessionInner {
             let (node_types, edge_types) = self.element_types_only_of(def);
             change.push(StandaloneOp::DropCatalog(CatalogKey::GraphType(type_key)));
             for key in node_types {
-                change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(key)));
+                self.drop_node_type(key, &mut change)?;
             }
             for key in edge_types {
                 change.push(StandaloneOp::DropCatalog(CatalogKey::EdgeType(key)));
@@ -2815,24 +2815,26 @@ impl SessionInner {
         else {
             return Ok(());
         };
-        let graphs = self.graphs_a_rule_needs_an_index_in(change, &stmt.label, key)?;
+        let on = self.effective_type_key(&stmt.label);
+        let label = crate::catalog::unqualified(&on);
+        let graphs = self.graphs_a_rule_needs_an_index_in(change, &on, key)?;
         if graphs.is_empty() {
             return Ok(());
         }
         for graph in &graphs {
             change.push(crate::database::index::put_label_index(
                 graph.as_deref(),
-                &stmt.label,
+                label,
                 key,
             ));
         }
         if let Some(name) = &stmt.name {
             let property = std::slice::from_ref(key);
-            if !self.index_name_in_use(name, &stmt.label, property, IndexKind::Property) {
+            if !self.index_name_in_use(name, label, property, IndexKind::Property) {
                 change.push(StandaloneOp::PutCatalog(CatalogRecord::IndexName(
                     IndexNameRecord {
                         name: name.clone(),
-                        label: stmt.label.clone(),
+                        label: label.to_string(),
                         property: key.clone(),
                         kind: IndexNameKindRecord::Hash,
                     },
@@ -2850,18 +2852,19 @@ impl SessionInner {
 
         let catalog = self.effective_catalog();
         let Some(def) = catalog
-            .constraint(name)
+            .constraint(&self.effective_type_key(name))
             .filter(|def| matches!(def.kind, ConstraintType::Unique | ConstraintType::NodeKey))
         else {
             return String::new();
         };
+        let on = crate::catalog::unqualified(&def.label);
         let Some(key) = def.properties.first() else {
             return String::new();
         };
         let named_for_it = catalog.indexes_named(name).iter().any(|index| {
             catalog
                 .get_label_name(index.label)
-                .is_some_and(|label| *label == *def.label)
+                .is_some_and(|label| *label == *on)
                 && catalog
                     .get_property_key_name(index.property_key)
                     .is_some_and(|property| *property == **key)
@@ -2870,12 +2873,43 @@ impl SessionInner {
             format!("; index '{name}' stays, DROP INDEX {name} removes it")
         } else if self
             .active_lpg_store()
-            .is_some_and(|store| store.index_serves(&[&*def.label], key))
+            .is_some_and(|store| store.index_serves(&[on], key))
         {
             format!("; the index on property {key} stays")
         } else {
             String::new()
         }
+    }
+
+    /// Adds the drop of the node type `key` to `change`.
+    ///
+    /// # Errors
+    ///
+    /// A named constraint on it, to drop first: it would stay listed and check nothing.
+    #[cfg(feature = "gql")]
+    fn drop_node_type(
+        &self,
+        key: String,
+        change: &mut crate::transaction::StandaloneChange,
+    ) -> Result<()> {
+        use grafeo_common::change::StandaloneOp;
+        use grafeo_common::storage::catalog_record::CatalogKey;
+        use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind};
+
+        let constraints = self.effective_catalog().constraints();
+        if let Some(constraint) = constraints.iter().find(|on| on.label == key) {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!(
+                    "node type '{}' would go, and constraint '{}' is on it: drop the constraint \
+                     first",
+                    crate::catalog::unqualified(&key),
+                    crate::catalog::unqualified(&constraint.name)
+                ),
+            )));
+        }
+        change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(key)));
+        Ok(())
     }
 
     /// Adds the drop of each of `nodes` and `edges`, types the graph type `graph_type`
@@ -2897,7 +2931,6 @@ impl SessionInner {
     ) -> Result<Vec<String>> {
         use grafeo_common::change::StandaloneOp;
         use grafeo_common::storage::catalog_record::CatalogKey;
-        use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind};
 
         let catalog = self.effective_catalog();
         if crate::catalog::is_current_graph_type(graph_type) {
@@ -2918,21 +2951,8 @@ impl SessionInner {
             {
                 continue;
             }
-            let label = short(name);
-            if let Some(constraint) = catalog.constraints().iter().find(|c| c.label == label) {
-                return Err(Error::from(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    format!(
-                        "node type '{label}' goes with its graph type, and constraint '{}' is \
-                         on it: drop the constraint first",
-                        constraint.name
-                    ),
-                )));
-            }
-            change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(
-                name.clone(),
-            )));
-            gone.push(label);
+            self.drop_node_type(name.clone(), change)?;
+            gone.push(short(name));
         }
         for name in edges {
             if catalog
@@ -3110,9 +3130,7 @@ impl SessionInner {
                     ));
                 }
                 self.refuse_drop_of_a_listed_type(&effective_name, &name, false)?;
-                change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(
-                    effective_name,
-                )));
+                self.drop_node_type(effective_name, change)?;
                 done(QueryResult::status(format!("Dropped node type '{name}'")))
             }
             SchemaStatement::DropEdgeType { name, if_exists } => {
@@ -3284,6 +3302,20 @@ impl SessionInner {
                     ConstraintKind::NotNull => ConstraintType::NotNull,
                     ConstraintKind::Exists => ConstraintType::Exists,
                 };
+                // A constraint belongs to the schema it is made in, as a type does: its name
+                // and its label are stored as `schema/name`.
+                let label = self.effective_type_key(&stmt.label);
+                let in_schema = self.current_schema.lock().is_some();
+                for (what, given) in [
+                    ("Constraint name", stmt.name.as_ref()),
+                    ("Label", in_schema.then_some(&stmt.label)),
+                ] {
+                    if let Some(given) = given.filter(|given| given.contains('/')) {
+                        return Err(semantic(format!(
+                            "{what} '{given}' must not contain '/' (reserved as schema/graph separator)"
+                        )));
+                    }
+                }
                 let name = match &stmt.name {
                     Some(name) => name.clone(),
                     None => {
@@ -3297,11 +3329,14 @@ impl SessionInner {
                             stmt.label,
                             stmt.properties.join("_"),
                             kind.name_suffix()
-                        );
+                        )
+                        .replace('/', "_");
                         let mut name = base.clone();
                         let mut suffix = 2;
-                        while let Some(other) = self.effective_catalog().constraint(&name) {
-                            if other.label == stmt.label
+                        while let Some(other) =
+                            (self.effective_catalog()).constraint(&self.effective_type_key(&name))
+                        {
+                            if other.label == label
                                 && other.properties == stmt.properties
                                 && other.kind == kind
                             {
@@ -3313,7 +3348,8 @@ impl SessionInner {
                         name
                     }
                 };
-                if self.effective_catalog().constraint(&name).is_some() {
+                let key = self.effective_type_key(&name);
+                if self.effective_catalog().constraint(&key).is_some() {
                     if stmt.if_not_exists {
                         return done(QueryResult::status(format!(
                             "Constraint '{name}' already exists"
@@ -3322,8 +3358,8 @@ impl SessionInner {
                     return Err(semantic(format!("constraint '{name}' already exists")));
                 }
                 let def = ConstraintDefinition {
-                    name: name.clone(),
-                    label: stmt.label.clone(),
+                    name: key,
+                    label,
                     properties: stmt.properties.clone(),
                     kind,
                 };
@@ -3337,7 +3373,8 @@ impl SessionInner {
                 )))
             }
             SchemaStatement::DropConstraint { name, if_exists } => {
-                if self.effective_catalog().constraint(&name).is_none() {
+                let key = self.effective_type_key(&name);
+                if self.effective_catalog().constraint(&key).is_none() {
                     if if_exists {
                         return done(QueryResult::status(format!(
                             "No constraint '{name}' to drop"
@@ -3348,9 +3385,7 @@ impl SessionInner {
                     )));
                 }
                 let stays = self.index_that_stays(&name);
-                change.push(StandaloneOp::DropCatalog(CatalogKey::Constraint(
-                    name.clone(),
-                )));
+                change.push(StandaloneOp::DropCatalog(CatalogKey::Constraint(key)));
                 done(QueryResult::status(format!(
                     "Dropped constraint '{name}'{stays}"
                 )))
@@ -4246,15 +4281,21 @@ impl SessionInner {
     /// Returns a table of all constraints (currently metadata-only).
     #[cfg(feature = "gql")]
     fn execute_show_constraints(&self) -> Result<QueryResult> {
+        let schema = self.current_schema.lock().clone();
+        let short = |name: &str| match &schema {
+            Some(_) => Value::from(crate::catalog::unqualified(name)),
+            None => Value::from(name),
+        };
         let rows = self
             .effective_catalog()
             .constraints()
             .into_iter()
+            .filter(|def| def.schema() == schema.as_deref())
             .map(|def| {
                 vec![
-                    Value::from(def.name),
+                    short(&def.name),
                     Value::from(def.kind.display_name()),
-                    Value::from(def.label),
+                    short(&def.label),
                     Value::from(def.properties.join(", ")),
                 ]
             })

@@ -1553,6 +1553,19 @@ pub(crate) fn has_subquery(expr: &LogicalExpression) -> bool {
 /// cannot hold a path.
 pub(crate) const JOINED_PATH: &str = "_joined_path_";
 
+/// The `p` of such a filter's `condition`.
+pub(crate) fn joined_path(condition: &LogicalExpression) -> Option<&str> {
+    let LogicalExpression::Binary { left, op, right } = condition else {
+        return None;
+    };
+    match (&**left, op, &**right) {
+        (LogicalExpression::Variable(name), BinaryOp::Eq, LogicalExpression::Variable(path)) => {
+            path.starts_with(JOINED_PATH).then_some(name.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// Adds `more` to `bound`, with room for all of it first: a set that grows on
 /// the way allocates by the random order of `more`, and Work per Query counts
 /// allocations.
@@ -3539,7 +3552,7 @@ pub(crate) fn is_spelled(name: &str, written: &BTreeSet<String>) -> bool {
 /// it apart from any name a person writes, as do the ones in the marks in
 /// a `CALL (*)` body: `\u{2}` for all such columns, `\u{1}n` for no longer `n`. A projection of
 /// `\u{3}7\u{3}` notes the names of the rows below a `WITH`; `\u{3}7\u{3}n` in a bare pattern above
-/// it is an error where they have `n`.
+/// it is an error where they have `n`, and `\u{2}\u{3}n` one where no column is `n`.
 pub(crate) const HIDDEN_COLUMN: &str = "_hidden\u{1}";
 
 /// The name a result gives `column`, one of `columns`: its own, also for a
@@ -5464,7 +5477,11 @@ impl LogicalExpression {
     /// (see [`crate::query::limits`]).
     #[must_use]
     pub fn balanced(op: BinaryOp, operands: impl IntoIterator<Item = Self>) -> Option<Self> {
-        let mut layer: Vec<Self> = operands.into_iter().collect();
+        Self::join_balanced(op, operands.into_iter().collect())
+    }
+
+    /// [`Self::balanced`] over a list, so that it is compiled once.
+    fn join_balanced(op: BinaryOp, mut layer: Vec<Self>) -> Option<Self> {
         while layer.len() > 1 {
             let mut joined = Vec::with_capacity(layer.len().div_ceil(2));
             let mut operands = layer.into_iter();
@@ -5591,8 +5608,8 @@ pub enum UnaryOp {
     /// Whether a variable holds a node: false for a null, a value and an edge, and never an
     /// error. No language writes it.
     IsNode,
-    /// The check that the names of two lists, of nodes and of edges, hold these or nulls: any
-    /// other row is an error. No language writes it.
+    /// The check that the names of three lists, of nodes, of edges and of lists of edges, hold
+    /// these or nulls: any other row is an error. No language writes it.
     HoldsElements,
 }
 

@@ -19,6 +19,16 @@ pub struct PatternElements {
     pub nodes: Vec<String>,
     /// The names used as edges.
     pub edges: Vec<String>,
+    /// The names used as the list of edges of a longer edge.
+    pub edge_lists: Vec<String>,
+}
+
+/// What a pattern uses a name as: one of the lists of [`PatternElements`].
+#[derive(Clone, Copy)]
+enum Use {
+    Node,
+    Edge,
+    EdgeList,
 }
 
 impl PatternElements {
@@ -33,7 +43,14 @@ impl PatternElements {
     /// Whether the patterns use no name.
     #[cfg(any(feature = "gql", feature = "cypher"))]
     pub(crate) fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.edges.is_empty()
+        self.nodes.is_empty() && self.edges.is_empty() && self.edge_lists.is_empty()
+    }
+
+    /// Whether the patterns use `name`.
+    pub(crate) fn uses_name(&self, name: &String) -> bool {
+        [&self.nodes, &self.edges, &self.edge_lists]
+            .iter()
+            .any(|names| names.contains(name))
     }
 
     /// The ones of `names` that the patterns of `outer` have matched, each as what it is.
@@ -43,7 +60,11 @@ impl PatternElements {
             (names.iter().cloned()).partition(|name| binds_a_node(outer, name));
         let is_edge = |name: &String| binding_kind(outer, name) == Some(BindingKind::Edge);
         let edges = others.into_iter().filter(is_edge).collect();
-        Self { nodes, edges }
+        Self {
+            nodes,
+            edges,
+            ..Self::default()
+        }
     }
 
     /// Without the names that a pattern of `input` has matched as what they are used as, and
@@ -62,11 +83,11 @@ impl PatternElements {
         self.nodes.retain(|name| {
             !(binds_a_node(input, name) || is_row && matched.nodes.contains(name)) && has(name)
         });
-        self.edges.retain(|name| {
-            binding_kind(input, name) != Some(BindingKind::Edge)
-                && !(is_row && matched.edges.contains(name))
-                && has(name)
-        });
+        let is_edge = |name: &String| binding_kind(input, name) == Some(BindingKind::Edge);
+        self.edges
+            .retain(|name| !(is_edge(name) || is_row && matched.edges.contains(name)) && has(name));
+        // One edge is no list of edges, whatever has matched it.
+        self.edge_lists.retain(has);
         self
     }
 
@@ -88,6 +109,7 @@ impl PatternElements {
                 operand: Box::new(LogicalExpression::List(vec![
                     list(&self.nodes),
                     list(&self.edges),
+                    list(&self.edge_lists),
                 ])),
             },
             input: Box::new(rows),
@@ -119,6 +141,7 @@ impl PatternElements {
         Some(Self {
             nodes: names(0),
             edges: names(1),
+            edge_lists: names(2),
         })
     }
 
@@ -141,23 +164,34 @@ impl PatternElements {
             self.read(child);
         }
         match op {
-            LogicalOperator::NodeScan(scan) => self.add(&scan.variable, false),
-            LogicalOperator::EdgeScan(scan) => self.add(&scan.variable, true),
+            LogicalOperator::NodeScan(scan) => self.add(&scan.variable, Use::Node),
+            LogicalOperator::EdgeScan(scan) => self.add(&scan.variable, Use::Edge),
             LogicalOperator::Expand(expand) => {
-                self.add(&expand.from_variable, false);
-                self.add(&expand.to_variable, false);
-                // A longer one binds a list of edges.
-                if expand.binds_one_edge()
-                    && let Some(edge) = &expand.edge_variable
-                {
-                    self.add(edge, true);
-                }
+                self.add(&expand.from_variable, Use::Node);
+                self.add(&expand.to_variable, Use::Node);
+                self.add_edge(expand.edge_variable.as_ref(), !expand.binds_one_edge());
             }
             LogicalOperator::ShortestPath(path) => {
-                self.add(&path.source_var, false);
-                self.add(&path.target_var, false);
+                self.add(&path.source_var, Use::Node);
+                self.add(&path.target_var, Use::Node);
+                self.add_edge(path.edge_variable.as_ref(), path.quantified);
+                if let Some(condition) = &path.edge_condition {
+                    self.read_checks(&condition.predicate, Some(Use::Edge));
+                }
+                for step in &path.steps {
+                    if let Some(node) = &step.node_variable {
+                        self.add(node, Use::Node);
+                    }
+                    if let Some(condition) = &step.node_condition {
+                        self.read_checks(&condition.predicate, Some(Use::Node));
+                    }
+                    self.add_edge(step.edge_variable.as_ref(), step.quantified);
+                    if let Some(condition) = &step.edge_condition {
+                        self.read_checks(&condition.predicate, Some(Use::Edge));
+                    }
+                }
             }
-            LogicalOperator::Filter(filter) => self.read_checks(&filter.predicate),
+            LogicalOperator::Filter(filter) => self.read_checks(&filter.predicate, None),
             _ => {}
         }
     }
@@ -168,36 +202,46 @@ impl PatternElements {
             || plan.each_child().into_iter().any(Self::has_check)
     }
 
-    fn add(&mut self, name: &str, edge: bool) {
-        let names = if edge {
-            &mut self.edges
-        } else {
-            &mut self.nodes
+    fn add(&mut self, name: &str, as_a: Use) {
+        let names = match as_a {
+            Use::Node => &mut self.nodes,
+            Use::Edge => &mut self.edges,
+            Use::EdgeList => &mut self.edge_lists,
         };
         if !names.iter().any(|known| known == name) {
             names.push(name.to_string());
         }
     }
 
+    /// Adds the name of an edge pattern, when it has one: a list of edges when `is_a_list`.
+    fn add_edge(&mut self, name: Option<&String>, is_a_list: bool) {
+        if let Some(name) = name {
+            self.add(name, if is_a_list { Use::EdgeList } else { Use::Edge });
+        }
+    }
+
     /// Adds the names that `predicate` checks to be the element a pattern has found (see
-    /// `optimizer::cycles`): the pattern has a name of its own there.
-    fn read_checks(&mut self, predicate: &LogicalExpression) {
+    /// `optimizer::cycles`): the pattern has a name of its own there, which finds what `found_a`
+    /// says, or what the pattern uses that name as.
+    fn read_checks(&mut self, predicate: &LogicalExpression, found_a: Option<Use>) {
         let LogicalExpression::Binary { left, op, right } = predicate else {
             return;
         };
         match (op, left.as_ref(), right.as_ref()) {
             (BinaryOp::And, left, right) => {
-                self.read_checks(left);
-                self.read_checks(right);
+                self.read_checks(left, found_a);
+                self.read_checks(right, found_a);
             }
             (
                 BinaryOp::SameElement,
                 LogicalExpression::Variable(found),
                 LogicalExpression::Variable(name),
             ) => {
-                let edge = self.edges.contains(found);
-                if edge || self.nodes.contains(found) {
-                    self.add(name, edge);
+                let used_as = found_a
+                    .or_else(|| self.edges.contains(found).then_some(Use::Edge))
+                    .or_else(|| self.nodes.contains(found).then_some(Use::Node));
+                if let Some(used_as) = used_as {
+                    self.add(name, used_as);
                 }
             }
             _ => {}
@@ -220,6 +264,7 @@ mod tests {
         let used = |nodes: &[&str], edges: &[&str]| PatternElements {
             nodes: nodes.iter().map(ToString::to_string).collect(),
             edges: edges.iter().map(ToString::to_string).collect(),
+            ..PatternElements::default()
         };
         let matched = used(&["n"], &["e"]);
         let unproven = |elements: PatternElements, input: &LogicalOperator| {

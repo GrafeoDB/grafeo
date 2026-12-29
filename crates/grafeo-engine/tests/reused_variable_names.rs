@@ -457,3 +457,244 @@ fn a_set_goes_to_the_kind_its_variable_holds() {
         }
     }
 }
+
+/// A name may be a node in one body and an edge in another, or in the row
+/// around a body once its scope has ended: each is a variable of its own.
+#[test]
+fn a_name_may_be_of_another_kind_in_another_scope() {
+    for (languages, statement) in [
+        (
+            "gql cypher",
+            "MATCH (s) WHERE NOT EXISTS { MATCH ({old})-[:KNOWS]->(s) } \
+             AND NOT EXISTS { MATCH (s)-[x:HOSTS]->() } DETACH DELETE s",
+        ),
+        (
+            "gql cypher",
+            "MATCH (s) WHERE EXISTS { MATCH (s)-[{old}:KNOWS]->() } \
+             MATCH (x:City) DETACH DELETE x",
+        ),
+        (
+            "gql cypher",
+            "MATCH ()-[{old}:HOSTS]->(s) WITH s MATCH (s) \
+             WHERE EXISTS { MATCH (s)-[:KNOWS]->(x) } DETACH DELETE s",
+        ),
+        (
+            "gql cypher",
+            "MATCH (s) RETURN s.name AS n, COUNT { MATCH (s)-[{old}]->() } AS o, \
+             COUNT { MATCH (x)-[]->(s) } AS i",
+        ),
+        (
+            "gql cypher",
+            "MATCH (s) WHERE EXISTS { MATCH (s)-[]->(a) \
+             WHERE EXISTS { MATCH (a)-[{old}:LIVES_IN]->() } AND EXISTS { MATCH (a)-[]->(x) } } \
+             DETACH DELETE s",
+        ),
+        (
+            "cypher",
+            "MATCH (s) RETURN s.name AS n, size([(s)-[{old}]->() | 1]) AS o, \
+             size([(x)-->(s) | 1]) AS i",
+        ),
+    ] {
+        for language in languages.split(' ') {
+            let rows = assert_as_with_a_fresh_name(language, statement);
+            assert!(rows.is_ok(), "{language}: {statement}: {rows:?}");
+        }
+    }
+}
+
+/// A path search and a repeated part give a name one kind too, also with what another pattern
+/// of the statement gives it.
+#[test]
+fn a_search_and_a_repeated_part_give_a_name_one_kind() {
+    for (statement, wanted) in [
+        (
+            "MATCH ANY SHORTEST (a)-[:KNOWS]->(k)-[:KNOWS]->(b), ()-[k:KNOWS]->() RETURN id(k)",
+            Err(["is a node", "is an edge"]),
+        ),
+        (
+            "MATCH ()-[k:KNOWS]->() MATCH ANY SHORTEST (a)-[:KNOWS]->(k)-[:KNOWS]->(b) RETURN id(k)",
+            Err(["is an edge, so it cannot also be a node"; 2]),
+        ),
+        (
+            "MATCH (k:Person) MATCH ANY SHORTEST (a)-[k:KNOWS]->(b) RETURN id(k)",
+            Err(["is a node, so it cannot also be an edge"; 2]),
+        ),
+        (
+            "MATCH p = (a) ((x)-[:KNOWS]->(p)){1,2} (b) RETURN p",
+            Err(["is a path, so it cannot also be a node"; 2]),
+        ),
+        (
+            "MATCH p = (a) ((x)-[p:KNOWS]->(y)){1,2} (b) RETURN p",
+            Err(["is a path, so it cannot also be an edge"; 2]),
+        ),
+        (
+            "MATCH (a)-[k:KNOWS]->(b) MATCH ANY SHORTEST (a)-[k:KNOWS]->(b) RETURN DISTINCT 1",
+            Ok(()),
+        ),
+        (
+            "MATCH (k:Person)-[:KNOWS]->() MATCH ANY SHORTEST (a)-[f:KNOWS WHERE id(f) = id(k)]->(b) \
+             RETURN count(*)",
+            Ok(()),
+        ),
+    ] {
+        let found = people()
+            .execute(statement)
+            .map_err(|error| error.to_string());
+        match (&found, wanted) {
+            (Ok(result), Ok(())) => assert_eq!(result.rows().len(), 1, "{statement}"),
+            (Err(error), Err(messages)) => assert!(
+                messages.iter().any(|message| error.contains(message)),
+                "{statement}: {error}"
+            ),
+            (found, _) => panic!(
+                "{statement}: {:?}",
+                found.as_ref().map(|result| result.rows())
+            ),
+        }
+    }
+}
+
+/// A path search whose relationship is bound before finds the path of that relationship. A null and
+/// an empty list have none, and a list, a value or a node is no relationship of it.
+#[test]
+fn a_path_search_takes_one_bound_edge() {
+    let alix = "MATCH (a:Person {name: 'Alix'})";
+    let search = |edge: &str| format!("MATCH p = shortestPath((a)-[{edge}]->(b)) RETURN length(p)");
+    for (rows, edge, wanted) in [
+        ("MATCH (a)-[r]->(b)", "r", vec!["Int64(1)"]),
+        ("MATCH (a)-[r]->(b)", "r*", vec!["Int64(1)"]),
+        ("WITH a, null AS r", "r", vec![]),
+        ("WITH a, null AS r", "r*", vec![]),
+        ("WITH a, [] AS r", "r*", vec![]),
+        ("WITH a, [x IN [a] WHERE x.name = 'Gus'] AS r", "r*", vec![]),
+    ] {
+        let query = format!("{alix} {rows} {}", search(edge));
+        let wanted: Vec<_> = wanted
+            .into_iter()
+            .map(|length| vec![length.to_string()])
+            .collect();
+        assert_eq!(outcome(&people(), "cypher", &query), Ok(wanted), "{query}");
+    }
+    for (rows, edge, message) in [
+        ("MATCH (a)-[r*2]->(b)", "r*", "matches a list of edges"),
+        ("WITH a, 5 AS r", "r*", "so it cannot be an edge"),
+        ("WITH a, 5 AS r", "r", "so it cannot be an edge"),
+        ("UNWIND [a] AS r", "r", "an edge"),
+    ] {
+        let query = format!("{alix} {rows} {}", search(edge));
+        let error = people().execute_cypher(&query).unwrap_err().to_string();
+        assert!(error.contains(message), "{query}: {error}");
+    }
+}
+
+/// The relationships a path search binds with `*` are a list, which a later pattern may match.
+#[test]
+fn the_edges_a_path_search_binds_are_a_list() {
+    let query = "MATCH p = shortestPath((a:Person {name: 'Alix'})-[r*1..2]->(b:City)) \
+                 OPTIONAL MATCH q = (a)-[r*]->(b) RETURN length(q)";
+    let found = outcome(&people(), "cypher", query);
+    assert_eq!(found, Ok(vec![vec!["Int64(2)".to_string()]]));
+}
+
+/// A pattern comprehension in a sort key keeps its names to itself: the next key may give one to
+/// another kind, so the error is the one of any comprehension there.
+#[test]
+fn a_comprehension_in_a_sort_key_keeps_its_names() {
+    for name in ["b", "z"] {
+        let query = format!(
+            "MATCH (p:Person) RETURN p.name AS c \
+             ORDER BY size([(p)-->({name}) | 1]), COUNT {{ MATCH ()-[b]->() }}, c"
+        );
+        let error = people().execute_cypher(&query).unwrap_err().to_string();
+        assert!(error.contains("not supported here yet"), "{query}: {error}");
+    }
+}
+
+/// The patterns of a sort key may give the name of a returned value to a variable of their own:
+/// each subquery to another kind, but one subquery to one kind.
+#[test]
+fn a_sort_key_gives_the_name_of_a_returned_value_one_kind() {
+    let sorted = |keys: &str| format!("MATCH (a:Person) RETURN 1 AS b ORDER BY {keys}");
+    for keys in [
+        "COUNT { MATCH (a)-->(b) }, COUNT { MATCH (a)-[b]->() }",
+        "COUNT { MATCH b = (a)-->() }, COUNT { MATCH (a)-->(b) }",
+        "COUNT { MATCH (a)-->(b) WHERE EXISTS { MATCH (b)-->() } }",
+    ] {
+        for language in ["gql", "cypher"] {
+            let found = outcome(&people(), language, &sorted(keys));
+            let wanted = vec![vec!["Int64(1)".to_string()]; 2];
+            assert_eq!(found, Ok(wanted), "{language}: {keys}");
+        }
+    }
+    for (keys, message) in [
+        ("COUNT { MATCH (a)-[b]->(b) }", "so it cannot also be"),
+        (
+            "COUNT { MATCH b = (a)-->() WHERE EXISTS { MATCH (b)-->() } }",
+            "is a path, so it cannot also be a node",
+        ),
+    ] {
+        for language in ["gql", "cypher"] {
+            let query = sorted(keys);
+            let error = people().execute_language(&query, language, None);
+            let error = error
+                .map(|result| result.rows().len())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(message), "{language}: {keys}: {error}");
+        }
+    }
+}
+
+/// A path may not take the name of a repeated part's list, whichever stands first: compared with
+/// the list the path is never the same, so the MATCH had no rows and a `NOT EXISTS` held for all.
+#[test]
+fn a_path_may_not_have_the_name_of_a_list() {
+    let part = "MATCH (c) ((x)-[:KNOWS]->(p)){1,2} (d)";
+    let path = "p = (a)-[:KNOWS]->(b)";
+    for query in [
+        format!("{part} MATCH {path} RETURN p"),
+        format!("{part}, {path} RETURN p"),
+        format!("MATCH {path}, (c) ((x)-[:KNOWS]->(p)){{1,2}} (d) RETURN p"),
+        format!("{} MATCH {path} RETURN p", part.replace("{1,2}", "{1}")),
+        format!("{part} WITH p AS q MATCH q = (a)-[:KNOWS]->(b) RETURN q"),
+        format!("{part} RETURN p NEXT MATCH {path} RETURN p"),
+        format!("{part} MATCH ANY SHORTEST {path} RETURN p"),
+        format!("{part} OPTIONAL MATCH {path} RETURN p"),
+        format!("{part} CALL (p) {{ MATCH {path} RETURN 1 AS one }} RETURN one"),
+        format!("MATCH (v) WHERE NOT EXISTS {{ {part} MATCH p = (v)-->(b) }} DETACH DELETE v"),
+        format!("MATCH (v) WHERE NOT EXISTS {{ {part}, p = (v)-->(b) }} DETACH DELETE v"),
+    ] {
+        let db = people();
+        let before = graph(&db);
+        assert_eq!(
+            outcome(&db, "gql", &query),
+            Err("42000".to_string()),
+            "{query}"
+        );
+        assert_eq!(graph(&db), before, "{query}");
+    }
+    for (rest, wanted) in [
+        ("RETURN size(p)", "Int64(1)"),
+        ("RETURN p[0].name", "String(\"Gus\")"),
+        (
+            "FOR n IN p MATCH (n)-[:LIVES_IN]->(e) RETURN e.name",
+            "String(\"Amsterdam\")",
+        ),
+        (
+            "WITH p AS q MATCH r = (a)-[:KNOWS]->(b) RETURN size(q)",
+            "Int64(1)",
+        ),
+        ("WITH d MATCH p = (d)-->(b) RETURN length(p)", "Int64(1)"),
+        (
+            "WHERE EXISTS { MATCH p = (d)-->(b) } RETURN count(*)",
+            "Int64(1)",
+        ),
+        (
+            "CALL (d) { MATCH p = (d)-->(b) RETURN length(p) AS l } RETURN l",
+            "Int64(1)",
+        ),
+    ] {
+        let found = outcome(&people(), "gql", &format!("{part} {rest}"));
+        assert_eq!(found, Ok(vec![vec![wanted.to_string()]]), "{rest}");
+    }
+}

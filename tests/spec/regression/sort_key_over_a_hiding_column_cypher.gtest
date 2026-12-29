@@ -1,7 +1,7 @@
 # A sort key `p.k` beside a new column `p` reads the column. A text, a number or a list has no
 # properties: the rows stayed unsorted without an error, so a LIMIT and a DELETE after it took the
-# wrong node. Now the query fails, a key that repeats an item reads the item, and the plain key of a
-# RETURN reads the variable that the column hides.
+# wrong node. Now the query fails, after a RETURN as after a WITH, and a key that repeats an item
+# reads the item.
 
 meta:
   language: cypher
@@ -391,22 +391,14 @@ tests:
       - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
     query: "MATCH (p:P) RETURN p.name AS p ORDER BY p.k"
     expect:
-      ordered: true
-      columns: [p]
-      rows:
-        - [Mia]
-        - [Gus]
-        - [Alix]
+      error: "reads the column p, which hides the variable p"
 
   - name: return_another_property_with_limit
     setup:
       - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
     query: "MATCH (p:P) RETURN p.name AS p ORDER BY p.k DESC LIMIT 1"
     expect:
-      ordered: true
-      columns: [p]
-      rows:
-        - [Alix]
+      error: "reads the column p, which hides the variable p"
 
   - name: return_a_map_with_the_key
     setup:
@@ -423,14 +415,14 @@ tests:
   - name: return_a_map_without_the_key
     setup:
       - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
-    query: "MATCH (p:P) RETURN p.name AS n, {x: 1} AS p ORDER BY p.k"
+    query: "MATCH (p:P) RETURN p.name AS n, {x: 1} AS p ORDER BY p.k, n"
     expect:
       ordered: true
       columns: [n, p]
       rows:
-        - [Mia, {x: 1}]
-        - [Gus, {x: 1}]
         - [Alix, {x: 1}]
+        - [Gus, {x: 1}]
+        - [Mia, {x: 1}]
 
   - name: return_a_map_or_nothing
     setup:
@@ -483,12 +475,7 @@ tests:
       - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
     query: "MATCH (p:P) RETURN p.name AS n, CASE WHEN p.k > 2 THEN p.name END AS p ORDER BY p.k"
     expect:
-      ordered: true
-      columns: [n, p]
-      rows:
-        - [Mia, null]
-        - [Gus, null]
-        - [Alix, Alix]
+      error: "reads the column p, which hides the variable p"
 
   - name: return_the_property_itself
     setup:
@@ -505,58 +492,35 @@ tests:
       - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
     query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k"
     expect:
-      ordered: true
-      columns: [p]
-      rows:
-        - [Mia]
-        - [Gus]
-        - [Alix]
+      error: "reads the column p, which hides the variable p"
 
   - name: return_distinct_a_name_twice
     setup:
       - "CREATE (:P {name: 'Mia', k: 4}), (:P {name: 'Butch', k: 2}), (:P {name: 'Mia', k: 1}), (:P {name: 'Jules', k: 3})"
     query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k"
     expect:
-      ordered: true
-      columns: [p]
-      rows:
-        - [Mia]
-        - [Butch]
-        - [Jules]
+      error: "reads the column p, which hides the variable p"
 
   - name: return_distinct_a_name_twice_descending
     setup:
       - "CREATE (:P {name: 'Mia', k: 4}), (:P {name: 'Butch', k: 2}), (:P {name: 'Mia', k: 1}), (:P {name: 'Jules', k: 3})"
     query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k DESC"
     expect:
-      ordered: true
-      columns: [p]
-      rows:
-        - [Mia]
-        - [Jules]
-        - [Butch]
+      error: "reads the column p, which hides the variable p"
 
   - name: return_distinct_a_name_twice_and_limit
     setup:
       - "CREATE (:P {name: 'Mia', k: 2}), (:P {name: 'Butch', k: 3}), (:P {name: 'Mia', k: 1}), (:P {name: 'Jules', k: 4})"
     query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k LIMIT 2"
     expect:
-      ordered: true
-      columns: [p]
-      rows:
-        - [Mia]
-        - [Butch]
+      error: "reads the column p, which hides the variable p"
 
   - name: return_distinct_a_name_twice_skip_and_limit
     setup:
       - "CREATE (:P {name: 'Mia', k: 2}), (:P {name: 'Butch', k: 3}), (:P {name: 'Mia', k: 1}), (:P {name: 'Jules', k: 4})"
     query: "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k SKIP 1 LIMIT 2"
     expect:
-      ordered: true
-      columns: [p]
-      rows:
-        - [Butch]
-        - [Jules]
+      error: "reads the column p, which hides the variable p"
 
   - name: with_a_map_projection
     setup:
@@ -743,6 +707,81 @@ tests:
       rows:
         - [Alix]
 
+  - name: delete_after_call_body_a_node_beside_the_key_without_an_alias
+    setup:
+      - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "CALL { MATCH (p:P), (q:P) WHERE q.name = p.o RETURN q AS p, p.k ORDER BY p.k LIMIT 1 } DETACH DELETE p"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: delete_after_call_body_a_node_beside_the_key_without_an_alias_and_distinct
+    setup:
+      - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "CALL { MATCH (p:P), (q:P) WHERE q.name = p.o RETURN DISTINCT q AS p, p.k ORDER BY p.k LIMIT 1 } DETACH DELETE p"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: delete_after_call_body_a_node_beside_the_key_without_an_alias_and_a_count
+    setup:
+      - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    statements:
+      - "CALL { MATCH (p:P), (q:P) WHERE q.name = p.o RETURN q AS p, p.k, count(*) AS c ORDER BY p.k LIMIT 1 } DETACH DELETE p"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: call_body_a_group_in_a_part_of_the_key
+    setup:
+      - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
+    query: "CALL { MATCH (p:P) RETURN p.name AS t, p.k > 2 AS p, count(*) AS c ORDER BY CASE WHEN p.k > 2 THEN 1 ELSE 0 END, t } RETURN t"
+    expect:
+      ordered: true
+      columns: [t]
+      rows:
+        - [Gus]
+        - [Mia]
+        - [Alix]
+
+  - name: call_body_a_group_that_two_columns_name
+    setup:
+      - "CREATE (:P {name: 'Gus', k: 2}), (:P {name: 'Alix', k: 3}), (:P {name: 'Mia', k: 1})"
+    query: "CALL { MATCH (p:P) RETURN p AS q, p.k AS p, count(*) AS c ORDER BY p } RETURN q.name AS t"
+    expect:
+      ordered: true
+      columns: [t]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
+  - name: call_body_a_group_that_two_columns_name_computed
+    setup:
+      - "CREATE (:P {name: 'Gus', k: 2}), (:P {name: 'Alix', k: 3}), (:P {name: 'Mia', k: 1})"
+    query: "CALL { MATCH (p:P) RETURN p AS q, p.k AS p, count(*) AS c ORDER BY p + 0 } RETURN q.name AS t"
+    expect:
+      ordered: true
+      columns: [t]
+      rows:
+        - [Mia]
+        - [Gus]
+        - [Alix]
+
   - name: a_count_named_like_the_variable
     setup:
       - "CREATE (:P {name: 'Gus', k: 2, o: 'Gus'}), (:P {name: 'Alix', k: 3, o: 'Mia'}), (:P {name: 'Mia', k: 1, o: 'Alix'})"
@@ -828,33 +867,21 @@ tests:
       - "CREATE (:P {name: 'Alix', text: 'a'})-[:R]->(:Q {age: 30}), (:P {name: 'Gus', text: 'g'})-[:R]->(:Q {age: 10}), (:P {name: 'Mia', text: 'm'})-[:R]->(:Q {age: 20})"
     query: "MATCH (q:P)-[:R]->(p:Q) RETURN q.name AS p, q.text AS t ORDER BY p.age"
     expect:
-      ordered: true
-      columns: [p, t]
-      rows:
-        - [Gus, g]
-        - [Mia, m]
-        - [Alix, a]
+      error: "reads the column p, which hides the variable p"
 
   - name: return_a_column_named_like_another_node_and_limit
     setup:
       - "CREATE (:P {name: 'Alix', text: 'a'})-[:R]->(:Q {age: 30}), (:P {name: 'Gus', text: 'g'})-[:R]->(:Q {age: 10}), (:P {name: 'Mia', text: 'm'})-[:R]->(:Q {age: 20})"
     query: "MATCH (q:P)-[:R]->(p:Q) RETURN q.name AS p, q.text AS t ORDER BY p.age LIMIT 1"
     expect:
-      ordered: true
-      columns: [p, t]
-      rows:
-        - [Gus, g]
+      error: "reads the column p, which hides the variable p"
 
   - name: return_a_column_named_like_another_node_descending_and_limit
     setup:
       - "CREATE (:P {name: 'Alix', text: 'a'})-[:R]->(:Q {age: 30}), (:P {name: 'Gus', text: 'g'})-[:R]->(:Q {age: 10}), (:P {name: 'Mia', text: 'm'})-[:R]->(:Q {age: 20})"
     query: "MATCH (q:P)-[:R]->(p:Q) RETURN q.name AS p, q.text AS t ORDER BY p.age DESC LIMIT 2"
     expect:
-      ordered: true
-      columns: [p, t]
-      rows:
-        - [Alix, a]
-        - [Mia, m]
+      error: "reads the column p, which hides the variable p"
 
   - name: with_a_variable_quoted_like_the_key
     setup:
@@ -930,3 +957,29 @@ tests:
     query: "UNWIND [1] AS z CALL (z) { MATCH (p:P) WITH p.name AS n, p.name AS p, count(*) AS c ORDER BY p.k LIMIT 1 RETURN n } WITH n MATCH (x:P {name: n}) DETACH DELETE x"
     expect:
       error: "reads the column p, which hides the variable p"
+
+  - name: a_text_score_of_a_number
+    requires: [text-index]
+    setup:
+      - "CREATE (:P {name: 'Alix', s: 'garden'})-[:R]->(:Q {s: 'garden'}), (:P {name: 'Gus', s: 'harbour'})-[:R]->(:Q {s: 'garden'}), (:P {name: 'Mia', s: 'garden'})-[:R]->(:Q {s: 'harbour'})"
+      - "CREATE INDEX p_s FOR (n:P) ON (n.s) USING TEXT"
+      - "CREATE INDEX q_s FOR (n:Q) ON (n.s) USING TEXT"
+    query: "MATCH (p:P)-[:R]->(q:Q) RETURN p.name AS name, 1 AS p ORDER BY text_score(p.s, 'harbour') DESC, name"
+    expect:
+      error: "reads the column p, which hides the variable p"
+
+  - name: delete_after_a_text_score_of_a_node_column
+    requires: [text-index]
+    setup:
+      - "CREATE (:P {name: 'Alix', s: 'garden'})-[:R]->(:Q {s: 'garden'}), (:P {name: 'Gus', s: 'harbour'})-[:R]->(:Q {s: 'garden'}), (:P {name: 'Mia', s: 'garden'})-[:R]->(:Q {s: 'harbour'})"
+      - "CREATE INDEX p_s FOR (n:P) ON (n.s) USING TEXT"
+      - "CREATE INDEX q_s FOR (n:Q) ON (n.s) USING TEXT"
+    statements:
+      - "MATCH (p:P)-[:R]->(q:Q) WITH p AS n, q AS p ORDER BY text_score(p.s, 'harbour') DESC LIMIT 1 DETACH DELETE n"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]

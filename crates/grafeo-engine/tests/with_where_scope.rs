@@ -319,6 +319,161 @@ fn a_subquery_after_the_sort_or_limit_of_a_with_reads_the_names_in_scope() {
         }
     }
 }
+/// [`triangle`], with a procedure `one()` that gives one row.
+#[cfg(feature = "gql")]
+fn triangle_and_procedure() -> GrafeoDB {
+    let db = triangle();
+    db.execute("CREATE PROCEDURE one() RETURNS (v INT64) AS { RETURN 1 AS v }")
+        .unwrap();
+    db
+}
+
+/// GQL refuses a subquery that names what the WITH before it leaves out as Cypher does, after the
+/// ORDER BY, SKIP or LIMIT of the WITH and in a second WHERE, also behind a procedure called
+/// without YIELD: the name was a new variable, so the DELETE removed every node.
+#[cfg(feature = "gql")]
+#[test]
+fn a_where_after_the_sort_or_limit_of_a_with_names_nothing_it_leaves_out_in_gql_and_cypher() {
+    let mut wrong = Vec::new();
+    let mut ran = 0;
+    for language in ["gql", "cypher"] {
+        for before in ["MATCH (p:P)", "CALL one() MATCH (p:P)"] {
+            for with in [
+                "WITH p AS x",
+                "WITH DISTINCT p AS x",
+                "WITH p AS x, 1 AS o",
+                "WITH p AS x WHERE p.k > 0",
+                "WITH DISTINCT p AS x WHERE x.k > 0",
+                "WITH DISTINCT p AS x WHERE p.k > 0",
+            ] {
+                for between in [
+                    "",
+                    "LIMIT 9",
+                    "SKIP 0",
+                    "ORDER BY x.k",
+                    "ORDER BY x.k SKIP 0 LIMIT 9",
+                    "LIMIT 9 WHERE x.k > 0 LIMIT 8",
+                ] {
+                    // The WHERE of the WITH itself: it reads `p`
+                    if between.is_empty() && !with.contains("WHERE") {
+                        continue;
+                    }
+                    for condition in [
+                        "EXISTS { MATCH (p)-[:R]->() }",
+                        "EXISTS { (p)-[:R]->() }",
+                        "NOT EXISTS { MATCH (p)-[:R]->() }",
+                        "COUNT { MATCH (p)-[:R]->() } > 0",
+                        "x.k > 0 AND EXISTS { MATCH (p)-[:R]->() }",
+                        "EXISTS { MATCH (z:P)-[:R]->() WHERE z.k = p.k }",
+                    ] {
+                        for end in ["DETACH DELETE x", "RETURN x.k"] {
+                            let query =
+                                format!("{before} {with} {between} WHERE {condition} {end}");
+                            let db = triangle_and_procedure();
+                            let refused = db
+                                .execute_language(&query, language, None)
+                                .err()
+                                .map(|error| error.to_string());
+                            let named = refused
+                                .as_ref()
+                                .is_some_and(|error| error.contains("Undefined variable 'p'"));
+                            if !named || keys(&db) != numbers(&[1, 2, 3]) {
+                                wrong.push(format!("{language} `{query}`: {refused:?}"));
+                            }
+                            ran += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    assert!(ran > 1000, "{ran}");
+}
+
+/// The same for a column of the procedure itself, with and without YIELD.
+#[cfg(feature = "gql")]
+#[test]
+fn a_where_after_the_sort_or_limit_of_a_with_names_no_column_of_a_call_it_leaves_out() {
+    for language in ["gql", "cypher"] {
+        for call in ["CALL nod()", "CALL nod() YIELD n"] {
+            for with in ["WITH n AS x LIMIT 9", "WITH DISTINCT n AS x ORDER BY x.k"] {
+                for condition in [
+                    "EXISTS { MATCH (n)-[:F]->() }",
+                    "NOT EXISTS { MATCH (n)<-[:F]-() }",
+                    "COUNT { MATCH (n)-[:F]->() } > 0",
+                    "EXISTS { MATCH (x)-[:F]->(m) WHERE m.k > n.k }",
+                ] {
+                    let db = chain();
+                    let query = format!("{call} {with} WHERE {condition} DETACH DELETE x");
+                    let error = db
+                        .execute_language(&query, language, None)
+                        .expect_err(&query)
+                        .to_string();
+                    assert!(
+                        error.contains("Undefined variable 'n'"),
+                        "{language} `{query}`: {error}"
+                    );
+                    assert_eq!(keys(&db), numbers(&[1, 2, 3, 4]), "{language} `{query}`");
+                }
+            }
+        }
+    }
+}
+
+/// What such a WHERE may still name: what the WITH passes on, a name nobody has, an import of a
+/// CALL body, and a new variable where the WITH aggregates, an earlier WITH dropped the name, or
+/// another clause stands between. GQL's FILTER reads only the rows it gets.
+#[cfg(feature = "gql")]
+#[test]
+fn a_where_after_the_sort_or_limit_of_a_with_reads_the_same_in_gql_and_cypher() {
+    let of_p = "WHERE EXISTS { MATCH (p)-[:R]->() }";
+    let both: &[(String, &[i64])] = &[
+        (format!("WITH p AS x {of_p}"), &[3]),
+        (format!("WITH DISTINCT p AS x {of_p}"), &[3]),
+        (format!("WITH p AS x, p LIMIT 9 {of_p}"), &[3]),
+        (format!("WITH p, p AS x ORDER BY x.k {of_p}"), &[3]),
+        (
+            format!("CALL (p) {{ WITH p AS x LIMIT 9 {of_p} RETURN x }}"),
+            &[3],
+        ),
+        (
+            "WITH p AS x LIMIT 9 WHERE EXISTS { MATCH (zz)-[:R]->(x) }".to_string(),
+            &[1],
+        ),
+        (format!("WITH p AS x, count(*) AS c LIMIT 9 {of_p}"), &[]),
+        (format!("WITH p AS q WITH q AS x LIMIT 9 {of_p}"), &[]),
+        (format!("WITH p AS x WITH * LIMIT 9 {of_p}"), &[]),
+        (format!("WITH p AS x WITH DISTINCT * LIMIT 9 {of_p}"), &[]),
+        (
+            format!("WITH p AS x LIMIT 9 MATCH (p:P {{k: 1}}) {of_p}"),
+            &[],
+        ),
+    ];
+    let of_gql: &[(String, &[i64])] = &[
+        (format!("LET x = p LIMIT 9 {of_p}"), &[3]),
+        (format!("WITH p AS x LIMIT 9 FILTER {of_p}"), &[]),
+        (
+            "WITH p AS x LIMIT 9 FILTER EXISTS { MATCH (p)-[:R]->() }".to_string(),
+            &[],
+        ),
+        (format!("WITH p AS x LIMIT 9 LET y = 1 {of_p}"), &[]),
+        (
+            format!("WITH DISTINCT p AS x LET y = 1 LIMIT 9 {of_p}"),
+            &[],
+        ),
+        (format!("RETURN p AS x LIMIT 9 NEXT FILTER {of_p}"), &[]),
+    ];
+    for (language, queries) in [("gql", both), ("cypher", both), ("gql", of_gql)] {
+        for (query, left) in queries {
+            let query = format!("MATCH (p:P) {query} DETACH DELETE x");
+            let db = triangle_and_procedure();
+            db.execute_language(&query, language, None)
+                .unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
+            assert_eq!(keys(&db), numbers(left), "{language} `{query}`");
+        }
+    }
+}
 
 /// The variable of a list expression is its own, in the subquery or beside it,
 /// also when the WITH dropped a variable of that name.
@@ -425,9 +580,9 @@ fn a_bare_pattern_reads_every_other_name_as_before() {
     let call = "CALL nod() WITH 1 AS a MATCH (x:P)";
     let body = "CALL { CALL nod() RETURN count(*) AS c } MATCH (x:P)";
     for query in [
-        format!("{call} WHERE (x)-[:F]->(n)"),
-        format!("{call} WITH x ORDER BY x.k WHERE (x)-[:F]->(n)"),
-        format!("{call} WITH x, count(*) AS d WHERE (x)-[:F]->(n)"),
+        format!("{call} WHERE (x)-[:F]->(zz)"),
+        format!("{call} WITH x ORDER BY x.k WHERE (x)-[:F]->(zz)"),
+        format!("{call} WITH x, count(*) AS d WHERE (x)-[:F]->(zz)"),
         format!("{body} WHERE (x)-[:F]->(n)"),
         format!("{body} WITH x ORDER BY x.k WHERE (x)-[:F]->(n)"),
         "CALL nod() MATCH (x:P) WITH x LIMIT 9 WHERE (x)-[:F]->(zz)".to_string(),
@@ -575,16 +730,15 @@ fn a_with_where_reads_the_same_in_gql_and_cypher() {
 }
 
 /// The name of a procedure's column in a subquery's pattern means the same in the WHERE of a WITH
-/// as in a plain WHERE: the row's node after a YIELD, a new variable without one.
+/// as in a plain WHERE: the row's node after a YIELD, an error without one.
 #[cfg(feature = "gql")]
 #[test]
 fn a_column_named_in_a_with_where_reads_as_in_a_plain_where() {
     let condition = "EXISTS { MATCH (p)-[:F]->(n) }";
     for (call, wanted) in [
-        ("CALL nod()", vec![1, 2, 3]),
-        ("CALL nod() YIELD n", vec![2]),
+        ("CALL nod()", Err("GRAFEO-Q002")),
+        ("CALL nod() YIELD n", Ok(vec![Value::Int64(2)])),
     ] {
-        let wanted: Vec<_> = wanted.into_iter().map(Value::Int64).collect();
         for (with, key) in [
             ("", "p.k"),
             ("WITH p", "p.k"),
@@ -595,9 +749,11 @@ fn a_column_named_in_a_with_where_reads_as_in_a_plain_where() {
                 let query = format!(
                     "{call} MATCH (p:P) {with} WHERE {condition} RETURN {key} AS n ORDER BY n"
                 );
+                let found = found(language, &query);
+                let found = found.as_ref().map_err(|error| &error[..11]);
                 assert_eq!(
-                    found(language, &query),
-                    Ok(wanted.clone()),
+                    found,
+                    wanted.as_ref().map_err(|e| *e),
                     "{language} `{query}`"
                 );
             }

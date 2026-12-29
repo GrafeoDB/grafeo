@@ -10,7 +10,6 @@ use crate::query::plan::{
     DelimScanOp, DistinctColumns, HIDDEN_COLUMN, LimitOp, ParameterScanOp, ProjectOp, Projection,
     ReturnOp, SkipOp, SortOp, SubqueryJoinOp, SubquerySide, SubqueryTest,
 };
-use crate::query::sort_by_column::read_new_column_in_a_call;
 use grafeo_common::types::{LogicalType, STAR};
 use grafeo_core::execution::operators::{DelimBuffer, DelimReplayOperator, Steps};
 
@@ -380,6 +379,11 @@ impl super::Planner {
         // operator's own.
         let listed = join.sides.len() > 1 && self.profiling.get();
         for side in &join.sides {
+            if self.names_beside_calls.borrow().is_some() {
+                let mut names = std::collections::HashSet::new();
+                super::subquery::names_given(&side.plan, &mut names);
+                Self::check_pattern_names(names, &columns)?;
+            }
             steps.add(true, |rows| {
                 let step = self.plan_subquery_side(side, rows, &mut columns)?;
                 Ok::<_, Error>(if listed {
@@ -540,7 +544,7 @@ impl super::Planner {
         };
         // After a write the subquery reads the store as the write left it.
         let after_a_write = super::after_write::subquery_runs_after_a_write(apply);
-        let output = subquery_output(&apply.subplan, true);
+        let output = subquery_output(&apply.subplan);
         let subplan = output.as_ref().unwrap_or(&apply.subplan);
         // A call of a procedure that returns nothing keeps each row once.
         let unit = apply.unit || self.calls_a_void_procedure(subplan);
@@ -637,56 +641,44 @@ impl super::Planner {
 /// compare them and take their ids, and resolves them when it returns them.
 /// An `ORDER BY`, `SKIP`, `LIMIT` or `DISTINCT` after the `RETURN` stays on
 /// top; an `ORDER BY` may read what the `RETURN` leaves out, so the sort plans
-/// the `RETURN` itself (see [`SortOp::passes_on`]). `of_a_call` says that it is the
-/// body of a `CALL { }` (see [`read_new_column_in_a_call`]). `None` when no `RETURN` ends the
-/// subquery.
-pub(super) fn subquery_output(
-    subplan: &LogicalOperator,
-    of_a_call: bool,
-) -> Option<LogicalOperator> {
+/// the `RETURN` itself (see [`SortOp::passes_on`]). `None` when no `RETURN` ends the subquery.
+pub(super) fn subquery_output(subplan: &LogicalOperator) -> Option<LogicalOperator> {
     match subplan {
         LogicalOperator::Return(ret) => Some(return_as_projection(ret)),
         LogicalOperator::Sort(sort) => Some(LogicalOperator::Sort(SortOp {
-            keys: match sort.input.as_ref() {
-                ret @ LogicalOperator::Return(_) if of_a_call => sort
-                    .keys
-                    .iter()
-                    .map(|key| read_new_column_in_a_call(ret, key))
-                    .collect(),
-                _ => sort.keys.clone(),
-            },
+            keys: sort.keys.clone(),
             input: if matches!(sort.input.as_ref(), LogicalOperator::Return(_)) {
                 sort.input.clone()
             } else {
-                Box::new(subquery_output(&sort.input, of_a_call)?)
+                Box::new(subquery_output(&sort.input)?)
             },
             passes_on: true,
         })),
         LogicalOperator::Limit(limit) => Some(LogicalOperator::Limit(LimitOp {
             count: limit.count.clone(),
-            input: Box::new(subquery_output(&limit.input, of_a_call)?),
+            input: Box::new(subquery_output(&limit.input)?),
         })),
         LogicalOperator::Skip(skip) => Some(LogicalOperator::Skip(SkipOp {
             count: skip.count.clone(),
-            input: Box::new(subquery_output(&skip.input, of_a_call)?),
+            input: Box::new(subquery_output(&skip.input)?),
         })),
         LogicalOperator::Distinct(distinct) => Some(LogicalOperator::Distinct(DistinctOp {
-            input: Box::new(subquery_output(&distinct.input, of_a_call)?),
+            input: Box::new(subquery_output(&distinct.input)?),
             columns: distinct.columns.clone(),
         })),
         // A UNION of such subqueries passes on what each branch returns.
         LogicalOperator::Union(union) => Some(LogicalOperator::Union(UnionOp {
-            inputs: branch_outputs(&union.inputs, of_a_call)?,
+            inputs: branch_outputs(&union.inputs)?,
         })),
         // So does an OTHERWISE (a MERGE's match, or else its create).
         LogicalOperator::Otherwise(otherwise) => {
-            let (left, right) = side_outputs(&otherwise.left, &otherwise.right, of_a_call)?;
+            let (left, right) = side_outputs(&otherwise.left, &otherwise.right)?;
             Some(LogicalOperator::Otherwise(OtherwiseOp { left, right }))
         }
         // An EXCEPT or INTERSECT of such subqueries passes on what its left branch returns,
         // comparing the elements themselves.
         LogicalOperator::Except(except) => {
-            let (left, right) = side_outputs(&except.left, &except.right, of_a_call)?;
+            let (left, right) = side_outputs(&except.left, &except.right)?;
             Some(LogicalOperator::Except(ExceptOp {
                 left,
                 right,
@@ -694,7 +686,7 @@ pub(super) fn subquery_output(
             }))
         }
         LogicalOperator::Intersect(intersect) => {
-            let (left, right) = side_outputs(&intersect.left, &intersect.right, of_a_call)?;
+            let (left, right) = side_outputs(&intersect.left, &intersect.right)?;
             Some(LogicalOperator::Intersect(IntersectOp {
                 left,
                 right,
@@ -709,13 +701,12 @@ pub(super) fn subquery_output(
 /// without a `RETURN` (the call of a procedure) as it is. `None` when no branch has one.
 fn branch_outputs<'a>(
     branches: impl IntoIterator<Item = &'a LogicalOperator>,
-    of_a_call: bool,
 ) -> Option<Vec<LogicalOperator>> {
     let mut found = false;
     let outputs = branches
         .into_iter()
         .map(|branch| {
-            let output = subquery_output(branch, of_a_call);
+            let output = subquery_output(branch);
             found |= output.is_some();
             output.unwrap_or_else(|| branch.clone())
         })
@@ -727,11 +718,8 @@ fn branch_outputs<'a>(
 fn side_outputs(
     left: &LogicalOperator,
     right: &LogicalOperator,
-    of_a_call: bool,
 ) -> Option<(Box<LogicalOperator>, Box<LogicalOperator>)> {
-    let mut sides = branch_outputs([left, right], of_a_call)?
-        .into_iter()
-        .map(Box::new);
+    let mut sides = branch_outputs([left, right])?.into_iter().map(Box::new);
     Some((sides.next()?, sides.next()?))
 }
 

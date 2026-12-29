@@ -1,7 +1,7 @@
 //! A sort key `p.k` where a new column `p` hides the variable `p` (`WITH p.name AS p ORDER BY
 //! p.k`): the key reads the column, by the value in each row. Until 0.6.4 a text, a number or a
 //! list there left the rows unsorted without a word, and a `LIMIT` with a `DELETE` behind it took
-//! any row. Now the query fails, and the plain key of a `RETURN` falls back on the variable.
+//! any row. Now the query fails, after a `RETURN` as after a `WITH`.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main sort_by_column::
@@ -103,11 +103,6 @@ fn a_key_with_nothing_to_read_is_an_error() {
                     ANOTHER_NAME,
                 );
             }
-            // Only the plain key of a RETURN has the variable to fall back on
-            if !["p.k", "p.k DESC", "n, p.k"].contains(&key) {
-                let query = format!("MATCH (p:P) RETURN p.name AS n, 1 AS p ORDER BY {key}");
-                fails(language, &query, ANOTHER_NAME);
-            }
         }
     }
     for key in ["p {.k}", "p {.*}", "p {.name, x: p.k}"] {
@@ -131,8 +126,6 @@ fn the_error_after_distinct_and_an_aggregate_names_another_way_out() {
             "MATCH (p:P) RETURN p.name AS p, count(*) AS c ORDER BY p.k",
             "MATCH (p:P) RETURN p.name AS p, count(*) AS c ORDER BY p.k + 0",
             "MATCH (p:P) RETURN DISTINCT p.name AS p ORDER BY p.k + 0",
-            // The item has no name that the key can read
-            "MATCH (p:P) RETURN DISTINCT p.k, p.name AS p ORDER BY p.k + 0",
         ] {
             fails(language, query, ITS_OWN_COLUMN);
         }
@@ -298,17 +291,17 @@ fn a_quoted_name_is_not_the_property_it_reads_like() {
             "WITH DISTINCT p AS n, p.name AS p, `p.k` AS z ORDER BY p.k LIMIT 1 DETACH DELETE n",
             "WITH p AS n, p.name AS p, `p.k` AS z, count(*) AS c ORDER BY p.k LIMIT 1 \
              DETACH DELETE n",
-            "RETURN p.name AS p, `p.k` AS z ORDER BY p.k + 0",
             "RETURN DISTINCT p.name AS p, `p.k` AS z ORDER BY p.k + 0",
             "RETURN p.name AS p, `p.k` AS z, count(*) AS c ORDER BY p.k",
         ] {
             fails(language, &format!("{quoted} {clause}"), "a value in it");
         }
         for item in ["`p.k` AS z", "`p.k`"] {
-            for distinct in ["", "DISTINCT "] {
-                let body = format!("RETURN {distinct}p.name AS p, {item} ORDER BY p.k");
-                let query = format!("CALL {{ {quoted} {body} }} RETURN p");
-                fails(language, &query, "a value in it");
+            for (distinct, key) in [("", "p.k"), ("", "p.k + 0"), ("DISTINCT ", "p.k")] {
+                let body = format!("{quoted} RETURN {distinct}p.name AS p, {item} ORDER BY {key}");
+                for query in [body.clone(), format!("CALL {{ {body} }} RETURN p")] {
+                    fails(language, &query, "a value in it");
+                }
             }
         }
         // The key repeats the item that is the property, beside the one that reads like it
@@ -335,163 +328,109 @@ fn a_quoted_name_is_not_the_property_it_reads_like() {
     }
 }
 
-/// The plain key of a RETURN: the column's, and the variable's where that ties.
+/// The plain key of a RETURN is the column's: null where a null, a map or a node has none, and an
+/// error over a value.
 #[test]
-fn the_plain_key_of_a_return_reads_the_column_and_then_the_variable() {
+fn the_plain_key_of_a_return_reads_the_column() {
     let one = "MATCH (p:P) RETURN p.name AS n,";
     let two = "MATCH (p:P), (q:P) WHERE q.name = p.o RETURN p.name AS n,";
-    for (language, start, items, expected) in [
-        ("both", one, "p.m AS p ORDER BY p.k", BY_COLUMN),
-        ("both", one, "1 AS p ORDER BY p.k", BY_KEY),
-        ("both", one, "{x: 1} AS p ORDER BY p.k", BY_KEY),
-        ("both", one, "null AS p ORDER BY p.k", BY_KEY),
-        // Alix has a map; the others have none and sort by the variable, after it
+    // Alix alone has a key; the others come after it, by name from the back
+    let alix: &[&str] = &["Alix", "Mia", "Gus"];
+    let none: &[&str] = &["Mia", "Gus", "Alix"];
+    for (language, start, column, expected) in [
+        ("both", one, "p.m", &BY_COLUMN[..]),
+        ("both", one, "{x: 1}", none),
+        ("both", one, "null", none),
+        ("both", one, "{k: null}", none),
+        ("both", one, "CASE WHEN p.k > 100 THEN {k: 0} END", none),
+        ("both", one, "coalesce({x: 1}, {k: -p.k})", none),
+        ("both", one, "CASE WHEN p.k > 40 THEN p.m END", alix),
+        ("both", one, "CASE WHEN p.k > 40 THEN {k: 0} END", alix),
+        ("both", one, "{k: CASE WHEN p.k > 40 THEN 0 END}", alix),
         (
             "both",
             one,
-            "CASE WHEN p.k > 40 THEN p.m END AS p ORDER BY p.k",
-            ["Alix", "Mia", "Gus"],
-        ),
-        (
-            "both",
-            one,
-            "CASE WHEN p.k > 28 THEN p.name END AS p ORDER BY p.k",
-            BY_KEY,
-        ),
-        // Certain to be a map with the key, or null: the column alone, so the next key sorts the rest
-        (
-            "both",
-            one,
-            "CASE WHEN p.k > 40 THEN {k: 0} END AS p ORDER BY p.k, n",
-            BY_COLUMN,
+            "CASE WHEN p.k > 40 THEN CASE WHEN true THEN {k: 0} END END",
+            alix,
         ),
         (
             "both",
             "MATCH (p:P) WITH p, CASE WHEN p.k > 40 THEN {k: 0, who: p} END AS x \
              RETURN p.name AS n,",
-            "x AS p ORDER BY p.k, n",
-            BY_COLUMN,
+            "x",
+            alix,
         ),
-        // A branch without the key: the variable sorts its rows
-        (
-            "both",
-            one,
-            "CASE WHEN p.k > 40 THEN {k: 0} ELSE [1] END AS p ORDER BY p.k",
-            ["Alix", "Mia", "Gus"],
-        ),
-        (
-            "both",
-            one,
-            "CASE WHEN p.k > 40 THEN {k: 0} ELSE 1 END AS p ORDER BY p.k",
-            ["Alix", "Mia", "Gus"],
-        ),
-        // Each branch has the key, or is null
         (
             "both",
             two,
-            "CASE WHEN p.k > 40 THEN {k: 0} ELSE q END AS p ORDER BY p.k, n",
-            BY_COLUMN,
+            "CASE WHEN p.k > 40 THEN {k: 0} ELSE q END",
+            &BY_COLUMN,
         ),
-        (
-            "both",
-            one,
-            "CASE WHEN p.k > 40 THEN {k: 0} ELSE null END AS p ORDER BY p.k, n",
-            BY_COLUMN,
-        ),
-        (
-            "both",
-            one,
-            "CASE WHEN p.k > 40 THEN CASE WHEN true THEN {k: 0} END END AS p ORDER BY p.k, n",
-            BY_COLUMN,
-        ),
-        (
-            "both",
-            one,
-            "CASE WHEN p.k > 100 THEN {k: 0} END AS p ORDER BY p.k, n",
-            BY_COLUMN,
-        ),
-        (
-            "both",
-            one,
-            "coalesce({k: 0 - p.k}, null) AS p ORDER BY p.k",
-            BY_COLUMN,
-        ),
-        (
-            "both",
-            one,
-            "coalesce(null, {k: 0 - p.k}) AS p ORDER BY p.k",
-            BY_COLUMN,
-        ),
+        ("both", one, "coalesce({k: 0 - p.k}, null)", &BY_COLUMN),
+        ("both", one, "coalesce(null, {k: 0 - p.k})", &BY_COLUMN),
+        // Mia has Alix
         (
             "both",
             "MATCH (p:P) OPTIONAL MATCH (q:P {name: p.o, k: 41}) RETURN p.name AS n,",
-            "q AS p ORDER BY p.k, n",
-            ["Mia", "Alix", "Gus"],
+            "q",
+            &["Mia", "Gus", "Alix"],
+        ),
+        ("cypher", two, "[q {.k, me: q}][0]", &BY_COLUMN),
+        ("cypher", two, "[q {.*, me: q}][0]", &BY_COLUMN),
+        (
+            "cypher",
+            "MATCH (p:P), (q:P) WHERE q.name = p.o WITH p, q {.k, me: q} AS x RETURN p.name AS n,",
+            "x",
+            &BY_COLUMN,
+        ),
+        ("both", one, "1", &[]),
+        ("both", one, "CASE WHEN p.k > 28 THEN p.name END", &[]),
+        (
+            "both",
+            one,
+            "CASE WHEN p.k > 40 THEN {k: 0} ELSE [1] END",
+            &[],
         ),
         (
             "both",
             one,
-            "coalesce({x: 1}, {k: -p.k}) AS p ORDER BY p.k",
-            BY_KEY,
-        ),
-        // The kind of the column does not name the `k` that a projection takes over
-        (
-            "cypher",
-            two,
-            "[q {.k, me: q}][0] AS p ORDER BY p.k",
-            BY_COLUMN,
-        ),
-        (
-            "cypher",
-            two,
-            "[q {.*, me: q}][0] AS p ORDER BY p.k",
-            BY_COLUMN,
-        ),
-        (
-            "cypher",
-            "MATCH (p:P), (q:P) WHERE q.name = p.o WITH p, q {.k, me: q} AS x RETURN p.name AS n,",
-            "x AS p ORDER BY p.k",
-            BY_COLUMN,
+            "CASE WHEN p.k > 40 THEN {k: 0} ELSE 1 END",
+            &[],
         ),
     ] {
         for each in LANGUAGES {
             if language != "both" && language != each {
                 continue;
             }
-            sorts(each, &format!("{start} {items}"), &expected);
-            sorts(each, &format!("{start} {items} LIMIT 1"), &expected[..1]);
+            let query = format!("{start} {column} AS p ORDER BY p.k, n DESC");
+            if expected.is_empty() {
+                fails(each, &query, ANOTHER_NAME);
+                fails(each, &format!("{query} LIMIT 1"), ANOTHER_NAME);
+            } else {
+                sorts(each, &query, expected);
+                sorts(each, &format!("{query} LIMIT 1"), &expected[..1]);
+            }
         }
     }
-    let query = "MATCH (p:P) RETURN p.name AS p ORDER BY p.k LIMIT 1 \
-                 NEXT MATCH (x:P {name: p}) DETACH DELETE x";
-    let db = people();
-    db.execute(query).unwrap();
-    let left = first_column(&db, "gql", "MATCH (x:P) RETURN x.name AS n ORDER BY n");
-    assert_eq!(left, ["Alix", "Gus"].map(Value::from));
 }
 
-/// The keys of a RETURN that sorted before still do, with a LIMIT too: they read the column itself,
-/// or a variable that no new column hides. A computed key that found nothing to read is the error.
+/// The keys of a RETURN that read the column itself, or repeat an item, with a LIMIT too.
 #[test]
 fn a_return_keeps_the_keys_that_sorted() {
     for language in LANGUAGES {
         for (clause, expected) in [
             ("p.name AS p ORDER BY toLower(p)", BY_COLUMN),
-            ("p.name AS p ORDER BY p.k", BY_KEY),
             ("p.name AS n, p AS p ORDER BY -p.k", BY_COLUMN),
             ("p.name AS n, p.k AS p ORDER BY -p", BY_COLUMN),
-            // The key has the item in it, which it did not find before
+            // The key has an item in it
             ("p.name AS p ORDER BY toLower(p.name)", BY_COLUMN),
+            ("p.name AS p, p.k AS k ORDER BY p.k", BY_KEY),
+            ("p.name AS p, p.k AS k ORDER BY -p.k", BY_COLUMN),
+            ("p.name AS p, p.k AS k ORDER BY coalesce(p.k, 0)", BY_KEY),
         ] {
             let query = format!("MATCH (p:P) RETURN {clause}");
             sorts(language, &query, &expected);
             sorts(language, &format!("{query} LIMIT 2"), &expected[..2]);
-        }
-        for key in ["-p.k", "p.k + 1", "coalesce(p.k, 0)"] {
-            for limit in ["", " LIMIT 1"] {
-                let query = format!("MATCH (p:P) RETURN p.name AS p ORDER BY {key}{limit}");
-                fails(language, &query, ANOTHER_NAME);
-            }
         }
         for limit in ["", " LIMIT 3"] {
             let db = people();
@@ -507,6 +446,538 @@ fn a_return_keeps_the_keys_that_sorted() {
             let found: Vec<String> = found.iter().map(|node| format!("{node:?}")).collect();
             for (node, name) in found.iter().zip(BY_COLUMN) {
                 assert!(node.contains(name), "{language} `{nodes}`: {found:?}");
+            }
+        }
+    }
+}
+
+/// Four `P` whose names come as d, a, c, b, and by age as a, b, d, c; `q`, which `T` leads to, sorts
+/// them as b, c, d, a by its `k`, and as c, a, b, d by its `age`.
+fn hidden_people() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (d:P {k: 1, name: 'd', age: 30, m: {name: 'd'}}), \
+         (a:P {k: 2, name: 'a', age: 10, m: {name: 'a'}}), \
+         (c:P {k: 3, name: 'c', age: 40, m: {name: 'c'}}), \
+         (b:P {k: 4, name: 'b', age: 20, m: {name: 'b'}}), \
+         (d)-[:T]->(c), (a)-[:T]->(b), (c)-[:T]->(a), (b)-[:T]->(d)",
+    )
+    .unwrap();
+    db
+}
+
+/// `query`, which gives the names of [`hidden_people`] in its first column, in one text.
+#[track_caller]
+fn order(db: &GrafeoDB, language: &str, query: &str) -> String {
+    let names = first_column(db, language, query);
+    names.iter().filter_map(Value::as_str).collect()
+}
+
+/// Six `P` from a to f, whose `k` goes up and whose `h` goes down. Each has a `T` with the same `k`
+/// and `h` to one of two `Q`: c and e to the one with an `h`. The `U` between those has none.
+fn some_without_the_property() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:Q {k: 7})-[:U {k: 7}]->(:Q {k: 8, h: 9})")
+        .unwrap();
+    for (k, name, to) in [
+        (1, "a", 7),
+        (2, "b", 7),
+        (3, "c", 8),
+        (4, "d", 7),
+        (5, "e", 8),
+        (6, "f", 7),
+    ] {
+        let both = format!("k: {k}, h: {}", 7 - k);
+        db.execute(&format!(
+            "MATCH (q:Q {{k: {to}}}) INSERT (:P {{name: '{name}', {both}}})-[:T {{{both}}}]->(q)"
+        ))
+        .unwrap();
+    }
+    db
+}
+
+/// A returned node, edge or map whose property is null or missing gives the key a null, in a
+/// subquery beside it too.
+#[test]
+fn a_returned_node_or_map_without_the_property_is_null_in_the_key() {
+    let db = some_without_the_property();
+    let start = "MATCH (p:P)-[e:T]->(q:Q) MATCH ()-[u:U]->() RETURN p.name AS t,";
+    let count = "COUNT { MATCH (p)-[:U]->() }";
+    for (only, columns, key, expected) in [
+        ("", "q AS p", "p.h, t", "ceabdf"),
+        ("", "q AS p", "p.h + 0, t", "ceabdf"),
+        ("", "q AS p", "-p.h, t DESC", "ecfdba"),
+        ("", "q AS p", "p['h'], t", "ceabdf"),
+        ("", "q AS p", "coalesce(p.h, 20), t", "ceabdf"),
+        ("gql", "q AS p", "p.h DESC, t", "ceabdf"),
+        // A null is the largest value there
+        ("cypher", "q AS p", "p.h DESC, t", "abdfce"),
+        ("", "coalesce(q, null) AS p", "p.h, t", "ceabdf"),
+        ("", "head([q]) AS p", "p.h, t", "ceabdf"),
+        ("", "properties(q) AS p", "p.h, t", "ceabdf"),
+        ("", "{h: q.h} AS p", "p.h, t", "ceabdf"),
+        ("", "{h: q.h} AS p", "-p.h, t DESC", "ecfdba"),
+        ("", "u AS e", "e.h, t DESC", "fedcba"),
+        ("", "u AS e", "e.h + 0, t DESC", "fedcba"),
+        ("", "{h: null} AS p", "p.h, t DESC", "fedcba"),
+        ("", "{h: null} AS p", "coalesce(p.h, 20), t DESC", "fedcba"),
+        ("", "q AS p, q.k AS q", "coalesce(p.h, q), t", "abdfce"),
+        ("", "q AS p", &format!("{count} + p.h, t"), "ceabdf"),
+        (
+            "",
+            "q AS p",
+            &format!("coalesce(p.h, {count} * 10), t"),
+            "ceabdf",
+        ),
+        ("", "q AS p", &format!("{count} * 0 + p.k, t"), "abdfce"),
+    ] {
+        for language in LANGUAGES {
+            if !only.is_empty() && only != language {
+                continue;
+            }
+            let query = format!("{start} {columns} ORDER BY {key}");
+            let found = everywhere(&db, language, &query);
+            let names: String = found.iter().filter_map(Value::as_str).collect();
+            assert_eq!(names, expected, "{language} `{query}`");
+            let four = order(&db, language, &format!("{query} LIMIT 4"));
+            assert_eq!(four, expected[..4], "{language} `{query} LIMIT 4`");
+        }
+    }
+}
+
+/// A label, an element id and an end of an edge are read as a property is: of a returned node or
+/// edge, and an error over a value.
+#[test]
+fn a_key_reads_a_label_or_an_end_of_the_returned_element() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (d:P {k: 1, name: 'd'}), (a:P:M {k: 2, name: 'a'}), (c:P:M {k: 3, name: 'c'}), \
+         (b:P {k: 4, name: 'b'}), (d)-[:T {w: 3}]->(c), (a)-[:T {w: 1}]->(b), \
+         (c)-[:T {w: 4}]->(a), (b)-[:T {w: 2}]->(d)",
+    )
+    .unwrap();
+    let of_a_node = [
+        ("p:M, t", "abcd"),
+        ("p:M, q.k", "bacd"),
+        ("elementId(p)", "bcda"),
+        ("elementId(p) DESC, t", "adcb"),
+        ("elementId(p) DESC, q.k", "adcb"),
+    ];
+    let of_an_edge = [
+        ("startNode(e).k", "bcda"),
+        ("startNode(e).k DESC, t", "adcb"),
+        ("startNode(e).k DESC, q.k", "adcb"),
+        ("id(startNode(e)) DESC, q.k", "adcb"),
+        ("endNode(e).k, t", "adbc"),
+        ("endNode(e).k, q.k", "adbc"),
+        ("id(endNode(e)), q.k", "adbc"),
+    ];
+    let start = "MATCH (p:P)-[e:T]->(q:P)-[f:T]->(:P) RETURN p.name AS t,";
+    let cases = (of_a_node.iter().map(|case| ("p", "q", case)))
+        .chain(of_an_edge.iter().map(|case| ("e", "f", case)));
+    for (name, element, &(key, returned)) in cases {
+        for (column, expected) in [
+            ("p.name", "GRAFEO-V001"),
+            ("p.k", "GRAFEO-V001"),
+            ("[p.k]", "GRAFEO-V001"),
+            (element, returned),
+        ] {
+            for language in LANGUAGES {
+                let mut keys = vec![key.to_string()];
+                if language == "gql" && key.starts_with("p:M") {
+                    keys.push(key.replace("p:M", "p IS LABELED M"));
+                }
+                for key in keys {
+                    let sorted = format!("{start} {column} AS {name} ORDER BY {key}");
+                    for query in [sorted.clone(), format!("CALL {{ {sorted} }} RETURN t")] {
+                        let found = order_or_code(&db, language, &query);
+                        assert_eq!(found, expected, "{language} `{query}`");
+                    }
+                    if column == element {
+                        let query = format!("{sorted} LIMIT 2");
+                        let found = order(&db, language, &query);
+                        assert_eq!(found, expected[..2], "{language} `{query}`");
+                    }
+                }
+            }
+        }
+    }
+    for language in LANGUAGES {
+        for key in ["p:M", "elementId(p)", "startNode(p).k", "endNode(p).k"] {
+            let query = format!("MATCH (p:P) WITH p.name AS p ORDER BY {key} RETURN p");
+            fails(language, &query, "a value in it");
+        }
+    }
+}
+
+/// By `k` d, a, c, b. The stored maps `m` have two values of `k` for four nodes, and `x` is on two.
+fn a_ring() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (d:P:M {k: 0, name: 'd', m: {k: 1}, x: 1}), (a:P {k: 1, name: 'a', m: {k: 1}}), \
+         (c:P:M {k: 3, name: 'c', m: {k: 2}, x: 1}), (b:P {k: 4, name: 'b', m: {k: 2}, y: 7}), \
+         (d)-[:T {k: 2}]->(c), (a)-[:U {k: 4}]->(b), (c)-[:U {k: 1}]->(a), (b)-[:T {k: 3}]->(d)",
+    )
+    .unwrap();
+    db
+}
+
+/// The rows of `query` at the end of a statement, which are the same in a CALL body and before a
+/// NEXT, and the first of which a `LIMIT 1` keeps.
+#[track_caller]
+fn everywhere(db: &GrafeoDB, language: &str, query: &str) -> Vec<Value> {
+    let found = first_column(db, language, query);
+    let one = first_column(db, language, &format!("{query} LIMIT 1"));
+    assert_eq!(one, found[..1], "{language} `{query} LIMIT 1`");
+    let mut around = vec![format!("CALL {{ {query} }} RETURN t")];
+    if language == "gql" {
+        around.push(format!("{query} NEXT RETURN t"));
+    }
+    for query in around {
+        assert_eq!(
+            first_column(db, language, &query),
+            found,
+            "{language} `{query}`"
+        );
+    }
+    found
+}
+
+/// What takes a node, an edge or a path alone, or two of them, reads the column as `labels(p)`
+/// does: an error over a text, and else what it is after a WITH.
+#[test]
+fn a_function_of_an_element_reads_the_column() {
+    let db = a_ring();
+    let node = "MATCH (p:P)-[e]->(q:P) MATCH (r:P {name: 'c'})-[f]->()";
+    let paths = [
+        "MATCH w = (p:P)-[e]->{1,2}(q:P)",
+        "MATCH w = (p:P)-[*1..2]->(q:P)",
+    ];
+    for (language, path) in LANGUAGES.into_iter().zip(paths) {
+        // The name that the column hides, and a key
+        for (name, key) in [
+            ("p", "property_exists(p, 'x')"),
+            ("p", "NOT property_exists(p, 'x')"),
+            ("p", "size(property_values(p))"),
+            ("e", "property_values(e)"),
+            ("e", "type(e)"),
+            ("w", "path_length(w)"),
+            ("w", "size(nodes(w))"),
+            ("w", "nodes(w)[0].k"),
+            ("w", "size(relationships(w))"),
+            ("p", "isSource(p, f)"),
+            ("p", "isSource(p, g)"),
+            ("p", "isDestination(p, f)"),
+            ("p", "same(p, r)"),
+            ("p", "same(r, p)"),
+            ("p", "all_different(p, r)"),
+            ("e", "isSource(r, e)"),
+            ("e", "same(e, f)"),
+            ("p", "any(x IN [r] WHERE same(p, x))"),
+            ("p", "size([x IN [r] WHERE same(x, p)])"),
+            (
+                "p",
+                "EXISTS { MATCH ()-[x:U]->({k: 4}) WHERE isSource(p, x) }",
+            ),
+            ("p", "COUNT { MATCH (x:P {k: 1}) WHERE same(p, x) }"),
+        ] {
+            let (start, beside) = if name == "w" {
+                (path, "")
+            } else {
+                (node, "r AS r, f AS f, f AS g, ")
+            };
+            for column in ["q.name", "q.k", "null", "[q.k]", "{x: 1}", "q"] {
+                let items = format!("p.name + q.name AS t, {beside}{column} AS {name}");
+                let with = format!("{start} WITH {items} ORDER BY {key}, t RETURN t");
+                let expected = order_or_code(&db, language, &with);
+                if column == "q.name" {
+                    assert_eq!(expected, "GRAFEO-V001", "{language} `{with}`");
+                }
+                let query = format!("{start} RETURN {items} ORDER BY {key}, t");
+                for query in [query.clone(), format!("CALL {{ {query} }} RETURN t")] {
+                    let found = order_or_code(&db, language, &query);
+                    assert_eq!(found, expected, "{language} `{query}` and `{with}`");
+                }
+            }
+        }
+        // The name of a property is a value, and that of the column
+        for columns in ["'y' AS n", "1 AS z, 'y' AS n"] {
+            let query = format!(
+                "MATCH (p:P) WITH p, 'x' AS n RETURN p.name AS t, {columns} \
+                 ORDER BY CASE WHEN property_exists(p, n) THEN 2 ELSE 1 END, t"
+            );
+            let found = order(&db, language, &query);
+            assert_eq!(found, "acdb", "{language} `{query}`");
+        }
+    }
+    for key in [
+        "p IS SOURCE OF f",
+        "p IS DESTINATION OF f",
+        "ALL_DIFFERENT(p, r)",
+    ] {
+        let query = format!("{node} RETURN p.name AS t, q.name AS p ORDER BY {key}, q.k DESC");
+        assert_eq!(
+            order_or_code(&db, "gql", &query),
+            "GRAFEO-V001",
+            "`{query}`"
+        );
+    }
+}
+
+/// `isSource(p, f)` is null for a null `f` too, which says nothing about the node in `p`, and a
+/// pattern of a subquery can have the `f`. A `#` is the name of the column.
+#[test]
+fn a_function_of_two_names_is_no_error_after_a_with() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (d:P {k: 1, name: 'd'}), (a:P {k: 2, name: 'a'}), (c:P {k: 3, name: 'c'}), \
+         (b:P {k: 4, name: 'b'}), (d)-[:T]->(c), (a)-[:T]->(b), (c)-[:T]->(a), (a)-[:S]->(d)",
+    )
+    .unwrap();
+    for language in LANGUAGES {
+        for (rest, expected) in [
+            (
+                "OPTIONAL MATCH (q)-[f:S]->() WITH p.name AS t, q AS #, f ORDER BY isSource(#, f), t",
+                "cad",
+            ),
+            (
+                "OPTIONAL MATCH (q)-[:S]->(r) WITH p.name AS t, q AS #, r ORDER BY same(#, r), t",
+                "cad",
+            ),
+            (
+                "WITH p.name AS t, q AS # \
+                 ORDER BY COUNT { MATCH (x:P)-[e]->(y) WHERE isSource(#, e) }, t",
+                "adc",
+            ),
+        ] {
+            for name in ["p", "z"] {
+                let rest = rest.replace('#', name);
+                let query = format!("MATCH (p:P)-[:T]->(q:P) {rest} RETURN t");
+                assert_eq!(
+                    order(&db, language, &query),
+                    expected,
+                    "{language} `{query}`"
+                );
+            }
+        }
+    }
+}
+
+/// After a WITH only the columns are left: a node and a text are an error, whichever comes first, and
+/// a null is null.
+#[test]
+fn a_function_of_two_hidden_names_after_a_with_needs_a_node_in_both() {
+    let start = "MATCH (p:P) MATCH (r:P) MATCH (q:P) WITH";
+    for language in LANGUAGES {
+        for key in ["same(p, r)", "all_different(p, r)"] {
+            for columns in ["q.name AS p, q AS r", "q AS p, q.name AS r"] {
+                let query = format!("{start} {columns} ORDER BY {key} RETURN r");
+                fails(language, &query, "a value in it");
+            }
+            for columns in ["q AS p, null AS r", "null AS p, q AS r"] {
+                let query =
+                    format!("{start} DISTINCT {columns}, q.name AS t ORDER BY {key}, t RETURN t");
+                let found = order(&a_ring(), language, &query);
+                assert_eq!(found, "abcd", "{language} `{query}`");
+            }
+        }
+    }
+}
+
+/// What the variable held says nothing about the column of its name: a pattern and a condition of a
+/// subquery read the returned node, beside a number, a map or a path that it hides. A `#` is
+/// `FOR p IN` with a list.
+#[test]
+fn a_subquery_reads_the_returned_node_whatever_it_hides() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (a:P {k: 1, t: 'a', g: 5}), (b:P {k: 2, t: 'b'}), (c:P {k: 3, t: 'c', g: 1}), \
+         (a)-[:S]->(b), (a)-[:S]->(c), (c)-[:S]->(a)",
+    )
+    .unwrap();
+    let count = "COUNT { MATCH (p)-[:S]->() }";
+    let above = "COUNT { MATCH (y:P) WHERE y.k > p.k }";
+    for language in LANGUAGES {
+        for start in [
+            "#[3, 1, 2] MATCH (q:P {k: p})",
+            "#[{k: 1, g: 5, m: 2}, {k: 2, g: 4, m: 1}, {k: 3, g: 6, m: 3}] MATCH (q:P {k: p.k})",
+            "MATCH p = (:P)-[:S]->(q:P)",
+            "MATCH (q:P) MATCH (p:P {k: 2})",
+        ] {
+            for (key, expected) in [
+                (format!("{count}, t"), "bca"),
+                (format!("{count} - p.k, t"), "bca"),
+                (format!("{count} - p.g, t"), "acb"),
+                (format!("{above}, t"), "cba"),
+                (format!("{above} * 0 + p.z, p.g, t"), "cab"),
+                (format!("{above} * 0 + p.g, t"), "cab"),
+                (format!("{above} * 0 + p.m, t DESC"), "cba"),
+            ] {
+                let query = format!("{start} RETURN q.t AS t, q AS p ORDER BY {key}");
+                let query = match language {
+                    "gql" => query.replace('#', "FOR p IN "),
+                    _ => query
+                        .replace("] MATCH", "] AS p MATCH")
+                        .replace('#', "UNWIND "),
+                };
+                let found = order(&db, language, &query);
+                assert_eq!(found, expected, "{language} `{query}`");
+            }
+        }
+    }
+}
+
+/// A map under the name of a variable sorts as under a name of its own, and what the variable would
+/// fail with (`10 / 0`) is not computed. A `#` is the name of the column.
+#[test]
+fn a_map_sorts_as_under_another_name() {
+    let db = a_ring();
+    let start = "MATCH (p:P)-[e]->(q:P) RETURN p.name AS t,";
+    for language in LANGUAGES {
+        for key in [
+            "#.k, t",
+            "#.k, t DESC",
+            "#.k + 0, t",
+            "-#.k, q.name",
+            "#['k'], t DESC",
+            "10 / #.k, t",
+            "#.k IS NULL, t",
+            "size(keys(#)), t",
+            "properties(#).k, q.name",
+        ] {
+            for map in ["q.m", "CASE WHEN q.k >= 0 THEN q.m END", "{k: 1}"] {
+                let of = |name: &str| {
+                    let query = format!("{start} {map} AS # ORDER BY {key}").replace('#', name);
+                    everywhere(&db, language, &query)
+                };
+                assert_eq!(of("p"), of("z"), "{language} {map} by `{key}`");
+            }
+        }
+        // d and a have maps, c and b have a text
+        for key in ["p.k, t", "p.k + 0, t DESC"] {
+            let query =
+                format!("{start} CASE WHEN q.k > 2 THEN q.m ELSE q.name END AS p ORDER BY {key}");
+            let found = order_or_code(&db, language, &query);
+            assert_eq!(found, "GRAFEO-V001", "{language} `{query}`");
+        }
+    }
+}
+
+/// The length of a path under the path's own name: a text and a list have one of their own, a key
+/// that repeats an item is that item, and a number or a boolean is an error.
+#[test]
+fn a_length_over_a_path_that_a_value_hides_is_an_error() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (b:P {k: 2, n: 'bbbb'})-[:T]->(c:P {k: 3, n: 'cc'}), \
+         (d:P {k: 9, n: 'd'})-[:T]->(a:P {k: 1, n: 'aaa'}), (a)-[:T]->(b)",
+    )
+    .unwrap();
+    let paths = [
+        "MATCH w = (p:P {k: 9})-[:T]->{1,3}(q:P)",
+        "MATCH w = (p:P {k: 9})-[:T*1..3]->(q:P)",
+    ];
+    let error = "GRAFEO-V001";
+    for (language, start) in LANGUAGES.into_iter().zip(paths) {
+        for (column, key, expected) in [
+            ("1 AS z", "length(w)", "ccbbbbaaa"),
+            ("length(w) AS w", "length(w)", "ccbbbbaaa"),
+            ("length(w) AS w", "size(w)", error),
+            ("1 AS w", "length(w)", error),
+            ("true AS w", "size(w)", error),
+            ("q.k * 10 AS w", "size(w) + 0", error),
+            ("null AS w", "length(w)", "aaabbbbcc"),
+            ("q.n AS w", "length(w)", "bbbbaaacc"),
+            ("q.n AS w", "size(w)", "bbbbaaacc"),
+            ("[q.k] AS w", "size(w)", "aaabbbbcc"),
+        ] {
+            for clause in ["RETURN", "RETURN DISTINCT", "WITH"] {
+                // DISTINCT leaves nothing but the columns
+                if clause.ends_with("DISTINCT") && column.ends_with('z') {
+                    continue;
+                }
+                let end = if clause == "WITH" { " RETURN t" } else { "" };
+                let query = format!(
+                    "{start} {clause} q.n AS t, {column}, q.k AS k ORDER BY {key} DESC, k{end}"
+                );
+                let found = order_or_code(&db, language, &query);
+                assert_eq!(found, expected, "{language} `{query}`");
+            }
+        }
+    }
+}
+
+/// Over a node that a column hides a value without a length is null, as under another name.
+#[test]
+fn a_length_over_a_hidden_node_is_no_error() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:P {k: 1, tags: [1, 2]}), (:P {k: 2, tags: 7}), (:P {k: 3, tags: [1, 2, 3]}), \
+         (:P {k: 4, tags: 'four'})",
+    )
+    .unwrap();
+    for language in LANGUAGES {
+        for key in ["size(#)", "length(#)", "size(#) + 0"] {
+            for query in [
+                "WITH q.k AS k, q.tags AS # ORDER BY {key} RETURN k",
+                "WITH DISTINCT q.k AS k, q.tags AS # ORDER BY {key} RETURN k",
+                "WITH q.k AS k, q.tags AS #, count(*) AS c ORDER BY {key} RETURN k",
+                "RETURN DISTINCT q.k AS k, q.tags AS # ORDER BY {key}",
+                "RETURN q.k AS k, q.tags AS #, count(*) AS c ORDER BY {key}",
+            ] {
+                let query = format!("MATCH (q:P) {}", query.replace("{key}", key));
+                let found = first_column(&db, language, &query.replace('#', "q"));
+                assert_eq!(found, [1, 3, 4, 2].map(Value::from), "{language} `{query}`");
+                let renamed = first_column(&db, language, &query.replace('#', "tags"));
+                assert_eq!(found, renamed, "{language} `{query}` under another name");
+            }
+        }
+    }
+}
+
+/// A node has no type and no ends, and an edge no labels: an error over a returned one of the other
+/// kind.
+#[test]
+fn a_key_of_the_other_kind_of_element_is_an_error() {
+    let db = a_ring();
+    for language in LANGUAGES {
+        for (column, key) in [
+            ("q AS e", "type(e)"),
+            ("q AS e", "startNode(e).k"),
+            ("q AS e", "endNode(e).name"),
+            ("q AS e", "id(startNode(e))"),
+            ("e AS p", "size(labels(p))"),
+        ] {
+            let items = format!("p.name AS t, {column} ORDER BY {key} DESC");
+            for clause in [
+                format!("RETURN {items}"),
+                format!("RETURN DISTINCT {items}"),
+                format!("WITH {items} RETURN t"),
+            ] {
+                let query = format!("MATCH (p:P)-[e]->(q:P) {clause}");
+                let found = order_or_code(&db, language, &query);
+                assert_eq!(found, "GRAFEO-V001", "{language} `{query}`");
+            }
+        }
+    }
+}
+
+/// DISTINCT and an aggregate leave a key nothing but their columns, as a WITH does: every read is an
+/// error over a text.
+#[test]
+fn a_key_after_distinct_or_an_aggregate_reads_no_variable() {
+    for language in LANGUAGES {
+        for items in ["DISTINCT p.name AS p", "p AS o, p.name AS p, count(*) AS c"] {
+            for key in ["p.k", "p.k + 0", "p['k']", "id(p)", "keys(p)"] {
+                for limit in ["", " LIMIT 1"] {
+                    let query = format!("MATCH (p:P) RETURN {items} ORDER BY {key}{limit}");
+                    fails(language, &query, ITS_OWN_COLUMN);
+                    fails(
+                        language,
+                        &format!("CALL {{ {query} }} RETURN p"),
+                        ITS_OWN_COLUMN,
+                    );
+                }
             }
         }
     }
@@ -544,22 +1015,28 @@ fn a_limit_keeps_the_first_rows_of_the_same_order() {
     let limits: Vec<(&str, i64)> = limits.collect();
     for language in LANGUAGES {
         for (value, key, expected) in [
-            // The plain key falls back on the friend where the column has no `age`
-            ("q.name", "p.age", ["a", "g", "m"]),
-            ("q.name", "p.age DESC", ["m", "g", "a"]),
-            ("{x: 1}", "p.age", ["a", "g", "m"]),
-            ("null", "p.age", ["a", "g", "m"]),
             // The column has an `age`
             ("q", "p.age", ["g", "m", "a"]),
             ("q", "-p.age", ["a", "m", "g"]),
             ("q.m", "p.age DESC", ["m", "g", "a"]),
             ("q.m", "-p.age", ["m", "g", "a"]),
-            // A column of null has none, and is no error
+            ("q", "p {.age}", ["g", "m", "a"]),
+            ("q.m", "p {.*} DESC", ["m", "g", "a"]),
+            // It has none
+            ("null", "p.age, t DESC", ["m", "g", "a"]),
             ("null", "-p.age, t", ["a", "g", "m"]),
+            ("{x: 1}", "p.age, t DESC", ["m", "g", "a"]),
+            // The key repeats the item
+            ("p.age", "p.age DESC", ["m", "g", "a"]),
+            ("p.age", "-p.age", ["m", "g", "a"]),
             // The column itself
             ("q.age", "p", ["g", "m", "a"]),
             ("q.name", "toLower(p) DESC", ["m", "g", "a"]),
         ] {
+            // GQL has no map projection
+            if language == "gql" && key.contains('{') {
+                continue;
+            }
             let query = format!("{start} {value} AS p, q.text AS t ORDER BY {key}");
             let expected = expected.map(Value::from);
             assert_eq!(rows(language, &query, 0), expected, "{language} `{query}`");
@@ -568,18 +1045,6 @@ fn a_limit_keeps_the_first_rows_of_the_same_order() {
                 let query = format!("{query}{limit}");
                 let found = rows(language, &query, count);
                 assert_eq!(found, expected[..kept], "{language} `{query}` {count}");
-            }
-        }
-        // A computed key has nothing to read in a text or a number, with a LIMIT as without
-        for value in ["q.name", "q.age"] {
-            for limit in ["", " LIMIT 1", " LIMIT 9"] {
-                let query = format!("{start} {value} AS p, q.text AS t ORDER BY -p.age{limit}");
-                let error = db.execute_language(&query, language, None).unwrap_err();
-                let error = error.to_string();
-                assert!(
-                    error.contains("reads the column p"),
-                    "{language} `{query}`: {error}"
-                );
             }
         }
     }
@@ -605,17 +1070,18 @@ fn insert(db: &GrafeoDB, rows: &Stored) {
     }
 }
 
-/// The names by the key of `v`, those without one last, and then by the key of the variable: what
-/// `RETURN p.v AS p ORDER BY p.k` sorts by, whatever the plan knows of `v`.
-fn by_v_and_then_k(rows: &Stored) -> Vec<Value> {
+/// The names by the key of `v`, by the item `p.k` where `v` is no map, and last where it is a map
+/// without the key: what `RETURN p.v AS p, p.k AS k ORDER BY p.k` sorts by, whatever the plan knows
+/// of `v`.
+fn by_v_or_k(rows: &Stored) -> Vec<Value> {
     let mut rows: Vec<_> = rows.to_vec();
-    rows.sort_by_key(|(_, k, _, of_v)| (of_v.is_none(), *of_v, *k));
+    rows.sort_by_key(|(_, k, v, of_v)| of_v.unwrap_or(if v.starts_with('{') { 99 } else { *k }));
     rows.iter().map(|(name, ..)| Value::from(*name)).collect()
 }
 
 const OVER_V: [&str; 2] = [
-    "MATCH (p:P) RETURN p.name AS n, p.v AS p ORDER BY p.k",
-    "MATCH ()-[p:R]->() RETURN p.name AS n, p.v AS p ORDER BY p.k",
+    "MATCH (p:P) RETURN p.name AS n, p.v AS p, p.k AS k ORDER BY p.k",
+    "MATCH ()-[p:R]->() RETURN p.name AS n, p.v AS p, p.k AS k ORDER BY p.k",
 ];
 
 /// Gives every `v` another type: each value goes before the first new one comes, so the column
@@ -666,8 +1132,8 @@ const MAPS: &Stored = &[
     ("Mia", 2, "{k: 8}", Some(8)),
 ];
 
-/// The variable sorts the rows whose returned property has no key of its own, whichever kinds of
-/// value the property has in the graph: the plan asks the store for them.
+/// The item that the key repeats sorts the rows whose returned property is a value, whichever kinds
+/// of value the property has in the graph: the plan asks the store for them.
 #[test]
 fn a_returned_property_of_any_kind_sorts_by_the_same_keys() {
     let kinds: [(&str, &Stored); 12] = [
@@ -758,7 +1224,7 @@ fn a_returned_property_of_any_kind_sorts_by_the_same_keys() {
     ];
     let dir = tempfile::tempdir().unwrap();
     for (index, (what, rows)) in kinds.into_iter().enumerate() {
-        let expected = by_v_and_then_k(rows);
+        let expected = by_v_or_k(rows);
         let path = dir.path().join(format!("{index}.grafeo"));
         let db = GrafeoDB::open(&path).unwrap();
         insert(&db, rows);
@@ -772,10 +1238,10 @@ fn a_returned_property_of_any_kind_sorts_by_the_same_keys() {
     }
 }
 
-/// What an expression makes of the variable's own values sorts by the variable, unless it may be a
-/// map with the key: `x` is `{k: 10 - p.k}` for all but Mia.
+/// What an expression makes of the variable's own values leaves the key to the item it repeats,
+/// unless it is a map with the key: `x` is `{k: 10 - p.k}` for all but Mia.
 #[test]
-fn a_computed_column_sorts_by_the_variable_unless_it_is_a_map() {
+fn a_computed_column_sorts_by_the_repeated_item_unless_it_is_a_map() {
     let db = people();
     db.execute("MATCH (p:P) WHERE p.name <> 'Mia' SET p.x = {k: 10 - p.k}")
         .unwrap();
@@ -790,7 +1256,7 @@ fn a_computed_column_sorts_by_the_variable_unless_it_is_a_map() {
         ("p.x IS NULL", "k", BY_KEY),
         ("coalesce(p.none, p.name)", "k", BY_KEY),
         ("CASE WHEN p.k > 26 THEN p.name END", "k", BY_KEY),
-        // By the map first: Alix has the least k, and Mia's is null
+        // Alix's map has the least k, and Mia has none
         ("coalesce(p.x, p.name)", "k", ["Alix", "Gus", "Mia"]),
         (
             "CASE WHEN p.k > 26 THEN p.x ELSE p.name END",
@@ -806,8 +1272,9 @@ fn a_computed_column_sorts_by_the_variable_unless_it_is_a_map() {
     ] {
         for language in LANGUAGES {
             for cut in ["", " LIMIT 3", " LIMIT 1"] {
-                let query =
-                    format!("MATCH (p:P) RETURN p.name AS n, {item} AS p ORDER BY p.{key}{cut}");
+                let query = format!(
+                    "MATCH (p:P) RETURN p.name AS n, {item} AS p, p.{key} AS x ORDER BY p.{key}{cut}"
+                );
                 let found = first_column(&db, language, &query);
                 let count = if cut == " LIMIT 1" { 1 } else { 3 };
                 assert_eq!(
@@ -840,7 +1307,7 @@ fn the_kinds_of_the_nodes_and_of_the_edges_are_apart() {
         }
         for language in LANGUAGES {
             for (query, rows) in OVER_V.into_iter().zip([nodes, edges]) {
-                let expected = by_v_and_then_k(rows);
+                let expected = by_v_or_k(rows);
                 assert_eq!(first_column(&db, language, query), expected, "{query}");
                 let first = format!("{query} LIMIT 2");
                 let kept = first_column(&db, language, &first);
@@ -859,11 +1326,11 @@ fn a_returned_text_beside_other_columns_and_keys() {
     for language in LANGUAGES {
         for (query, expected) in [
             (
-                "RETURN DISTINCT p.v AS p ORDER BY p.k, p",
+                "RETURN DISTINCT p.v AS p, p.k AS k ORDER BY p.k, p",
                 &["c", "d", "b", "a"][..],
             ),
             (
-                "RETURN DISTINCT p.v AS p ORDER BY p.k DESC, p DESC LIMIT 3",
+                "RETURN DISTINCT p.v AS p, p.k AS k ORDER BY p.k DESC, p DESC LIMIT 3",
                 &["a", "b", "d"],
             ),
             (
@@ -871,11 +1338,11 @@ fn a_returned_text_beside_other_columns_and_keys() {
                 &["d", "c", "b", "a"],
             ),
             (
-                "RETURN p.v AS p, p AS q ORDER BY p.k, p",
+                "RETURN p.v AS p, p AS q, p.k AS k ORDER BY p.k, p",
                 &["c", "d", "b", "a"],
             ),
             (
-                "RETURN p.v AS p ORDER BY p.k, p.name DESC",
+                "RETURN p.v AS p, p.k AS k, p.name AS m ORDER BY p.k, p.name DESC",
                 &["d", "c", "b", "a"],
             ),
         ] {
@@ -901,7 +1368,7 @@ fn maps_written_later_sort_the_same_statement() {
     const EDGES_TO_MAPS: &str = "MATCH ()-[p:R]->() SET p.v = {k: 10 - p.k}";
     let db = GrafeoDB::new_in_memory();
     insert(&db, TEXTS);
-    let (texts, maps) = (by_v_and_then_k(TEXTS), by_v_and_then_k(MAPS));
+    let (texts, maps) = (by_v_or_k(TEXTS), by_v_or_k(MAPS));
     let main = |l: &str, q: &str| first_column(&db, l, q);
     gives_over_v("texts", &texts, main);
 
@@ -954,7 +1421,7 @@ fn a_map_of_an_older_version_sorts_a_read_as_of_then() {
         )
         .unwrap()
     };
-    let (texts, maps) = (by_v_and_then_k(TEXTS), by_v_and_then_k(MAPS));
+    let (texts, maps) = (by_v_or_k(TEXTS), by_v_or_k(MAPS));
     let check = |db: &GrafeoDB, then| {
         gives_over_v("now", &texts, |l, q| first_column(db, l, q));
         for query in OVER_V {
@@ -987,7 +1454,7 @@ fn a_map_of_an_older_version_sorts_a_read_as_of_then() {
 fn a_property_of_a_map_is_not_the_nodes_property_of_that_name() {
     let db = GrafeoDB::new_in_memory();
     insert(&db, TEXTS);
-    let two = "[{v: {k: 2}, name: 'Hans'}, {v: {k: 1}, name: 'Jules'}]";
+    let two = "[{v: {k: -1}, name: 'Hans'}, {v: {k: -2}, name: 'Jules'}]";
     for language in LANGUAGES {
         for (start, expected) in [
             (format!("UNWIND {two} AS p"), &["Jules", "Hans"][..]),
@@ -1009,7 +1476,7 @@ fn a_property_of_a_map_is_not_the_nodes_property_of_that_name() {
                 &["Alix", "Mia", "Gus"],
             ),
         ] {
-            let query = format!("{start} RETURN p.name AS n, p.v AS p ORDER BY p.k");
+            let query = format!("{start} RETURN p.name AS n, p.v AS p, p.k AS k ORDER BY p.k");
             assert_eq!(
                 first_column(&db, language, &query),
                 expected
@@ -1083,31 +1550,31 @@ fn a_map_written_by_the_statement_sorts_its_rows() {
             let query = format!("{before} RETURN p.name AS n, p.v AS p ORDER BY p.k");
             assert_eq!(
                 first_column(&db, language, &query),
-                by_v_and_then_k(MAPS),
+                by_v_or_k(MAPS),
                 "{language}: {query}"
             );
         }
     }
 }
 
-/// The body of a `CALL` passes its rows on as a WITH does, so its plain key reads the column.
+/// The body of a `CALL` sorts as a statement does, so a delete takes the row that comes first.
 #[test]
-fn a_call_body_reads_the_column() {
+fn a_call_body_sorts_as_a_statement() {
     for language in LANGUAGES {
-        for body in [
-            "MATCH (p:P) RETURN p.name AS p ORDER BY p.k LIMIT 1",
-            "MATCH (p:P) RETURN p.name AS p ORDER BY p.k + 0 LIMIT 1",
+        for (key, left) in [
+            // The key repeats an item
+            ("p.k", ["Alix", "Gus"]),
+            ("p.k + 0", ["Alix", "Gus"]),
+            ("-p.k", ["Gus", "Mia"]),
+            ("p.name", ["Gus", "Mia"]),
         ] {
+            let db = people();
+            let body = format!("MATCH (p:P) RETURN p.name AS p, p.k AS k ORDER BY {key} LIMIT 1");
             let query = format!("CALL {{ {body} }} MATCH (x:P {{name: p}}) DETACH DELETE x");
-            fails(language, &query, ANOTHER_NAME);
+            db.execute_language(&query, language, None).unwrap();
+            let found = first_column(&db, "gql", "MATCH (x:P) RETURN x.name AS n ORDER BY n");
+            assert_eq!(found, left.map(Value::from), "{language} `{query}`");
         }
-        // The key is the item
-        let db = people();
-        let body = "MATCH (p:P) RETURN p.name AS p ORDER BY p.name LIMIT 1";
-        let query = format!("CALL {{ {body} }} MATCH (x:P {{name: p}}) DETACH DELETE x");
-        db.execute_language(&query, language, None).unwrap();
-        let left = first_column(&db, "gql", "MATCH (x:P) RETURN x.name AS n ORDER BY n");
-        assert_eq!(left, ["Gus", "Mia"].map(Value::from), "{language}");
     }
 }
 
@@ -1242,9 +1709,8 @@ fn names(db: &GrafeoDB, language: &str, query: &str) -> Result<Vec<Value>, Strin
     }
 }
 
-/// An ORDER BY before NEXT sorts as at the end of a statement, whatever its key reads, and a
-/// DELETE after it takes the row that the LIMIT keeps. Only a subquery after a DISTINCT reads
-/// nothing but the columns there, so a pattern from one that is a value is an error.
+/// An ORDER BY before NEXT sorts as at the end of a statement, and a DELETE after it takes the row
+/// that the LIMIT keeps.
 #[test]
 fn a_sort_before_next_reads_as_at_the_end() {
     let start = "MATCH (p:P), (q:P) WHERE q.name = p.o RETURN";
@@ -1290,15 +1756,6 @@ fn a_sort_before_next_reads_as_at_the_end() {
                     let query =
                         format!("{start} {distinct}p.name AS n, {column} ORDER BY {key}{limit}");
                     let at_the_end = names(&db, "gql", &query);
-                    let of_a_value = !distinct.is_empty()
-                        && key.starts_with("COUNT")
-                        && (column.starts_with("p.") || column.starts_with('{'));
-                    if of_a_value {
-                        let before = names(&db, "gql", &format!("{query} NEXT RETURN n"));
-                        let error = before.expect_err(&query);
-                        assert!(error.contains("a node"), "`{query}`: {error}");
-                        continue;
-                    }
                     for next in ["NEXT RETURN n", "NEXT RETURN n NEXT RETURN n"] {
                         let before = names(&db, "gql", &format!("{query} {next}"));
                         assert_eq!(before, at_the_end, "`{query} {next}`");
@@ -1318,21 +1775,18 @@ fn a_sort_before_next_reads_as_at_the_end() {
     }
 }
 
-/// The columns before a NEXT, by hand: a text falls back on the variable for the plain key only.
+/// The columns before a NEXT, by hand.
 #[test]
 fn a_column_before_next_hides_the_variable() {
     let start = "MATCH (p:P) RETURN p.name AS n,";
     for (items, expected) in [
-        ("p.name AS p ORDER BY p.k", BY_KEY),
+        ("p.name AS p, p.k AS k ORDER BY p.k", BY_KEY),
         ("p.m AS p ORDER BY p.k", BY_COLUMN),
+        ("p.name AS p, p.k AS k ORDER BY p.k + 0", BY_KEY),
         ("p.m AS p ORDER BY p.k + 0", BY_COLUMN),
         ("p.m AS q ORDER BY p.k + 0", BY_KEY),
     ] {
         sorts("gql", &format!("{start} {items} NEXT RETURN n"), &expected);
-    }
-    for tail in ["RETURN n", "MATCH (x:P {name: n}) DETACH DELETE x"] {
-        let query = format!("{start} p.name AS p ORDER BY p.k + 0 LIMIT 1 NEXT {tail}");
-        fails("gql", &query, ANOTHER_NAME);
     }
     // A sorted side of a set operation keeps the row it gives alone
     let side = format!("{start} p.m AS p ORDER BY p.k + 0 LIMIT 1");
@@ -1496,11 +1950,11 @@ fn the_items_of_the_kept_rows_are_those_of_every_row() {
         "upper(p.k)",
     ] {
         for (key, (limit, count)) in keys.iter().flat_map(|key| limits.map(|l| (key, l))) {
-            for next in ["", " NEXT RETURN p, e, q.name, one"] {
+            for next in ["", " NEXT RETURN n, w, q.name, one"] {
                 let query = |one: &str| {
                     format!(
                         "MATCH (p:P) OPTIONAL MATCH (p)-[e:R]->(q) \
-                         RETURN {item} AS p, e.k AS e, q AS q, {one} AS one \
+                         RETURN {item} AS n, e.k AS w, q AS q, {one} AS one \
                          ORDER BY {key}{limit}{next}"
                     )
                 };
@@ -1514,7 +1968,7 @@ fn the_items_of_the_kept_rows_are_those_of_every_row() {
     // Alix comes last and its item raises, which the LIMIT does not hide
     for next in ["", " NEXT RETURN one"] {
         let query = format!(
-            "MATCH (p:P) RETURN p.name AS p, 1 / (p.k - 41) AS one ORDER BY p.k LIMIT 1{next}"
+            "MATCH (p:P) RETURN p.name AS n, 1 / (p.k - 41) AS one ORDER BY p.k LIMIT 1{next}"
         );
         assert!(db.execute(&query).is_err(), "`{query}`");
     }
@@ -1535,7 +1989,7 @@ fn a_write_after_next_takes_the_rows_as_they_were() {
         )
         .unwrap();
         let query = format!(
-            "MATCH (p:P) FOR i IN RANGE(1, 1500) RETURN p AS q, p.name AS {column}, i AS i \
+            "MATCH (p:P) FOR i IN RANGE(1, 1500) RETURN p AS q, p.name AS {column}, p.k AS k, i AS i \
              ORDER BY p.k{limit} NEXT {}",
             write.replace("$p", column)
         );
@@ -1578,17 +2032,17 @@ fn a_write_after_next_takes_the_rows_as_they_were() {
 fn a_node_beside_a_hiding_text_before_next_is_the_one_that_is_deleted() {
     for (item, left, count) in [
         (
-            "p AS q, p.name AS p ORDER BY p.k LIMIT 1 NEXT DETACH DELETE q",
+            "p AS q, p.name AS p, p.k AS k ORDER BY p.k LIMIT 1 NEXT DETACH DELETE q",
             "(x:P)",
             2,
         ),
         (
-            "p AS q, upper(p.name) AS p ORDER BY p.k LIMIT 2 NEXT DETACH DELETE q",
+            "p AS q, upper(p.name) AS p, p.k AS k ORDER BY p.k LIMIT 2 NEXT DETACH DELETE q",
             "(x:P)",
             1,
         ),
         (
-            "e AS q, p.name AS p ORDER BY p.k LIMIT 1 NEXT DELETE q",
+            "e AS q, p.name AS p, p.k AS k ORDER BY p.k LIMIT 1 NEXT DELETE q",
             "()-[x:R]->()",
             2,
         ),
@@ -1672,5 +2126,976 @@ fn an_aggregate_beside_an_import_hides_the_variable() {
                 .replace("ORDER BY p.k", "ORDER BY p.name");
             sorts(language, &query, &BY_COLUMN);
         }
+    }
+}
+
+/// A text function looks up the property itself, so a key keeps the node that it reads and not the
+/// property's value: `ORDER BY text_score(n.s, 'harbour')` sorted nothing, and a LIMIT with a DELETE
+/// behind it took another node. `#` stands for the name of the column, which `n` hides.
+#[cfg(feature = "text-index")]
+#[test]
+fn a_text_function_reads_the_property_of_the_node() {
+    let garden = || {
+        let db = GrafeoDB::new_in_memory();
+        for statement in [
+            "INSERT (:D {k: 1, s: 'garden', w: 'harbour'})-[:R]->(:X {k: 9, s: 'garden'}), \
+             (:D {k: 2, s: 'harbour', w: 'harbour'})-[:R]->(:X {k: 8, s: 'garden'}), \
+             (:D {k: 3, s: 'garden', w: 'harbour'})-[:R]->(:X {k: 7, s: 'harbour'})",
+            "CREATE INDEX d_s FOR (n:D) ON (n.s) USING TEXT",
+            "CREATE INDEX x_s FOR (n:X) ON (n.s) USING TEXT",
+        ] {
+            db.execute(statement).unwrap();
+        }
+        db
+    };
+    let db = garden();
+    // The 2 has the word itself, the 3 in the node that it leads to
+    let of_the_variable = [
+        "RETURN n.k AS t, m.k AS # ORDER BY {n}, t",
+        "RETURN n.k AS t, 'a' AS # ORDER BY {n}, t",
+        "RETURN n.k AS t, n.s AS s, m.k AS # ORDER BY {n}, t",
+        "RETURN n.k AS t, 'harbour' AS w, m.k AS # ORDER BY {w}, t",
+    ];
+    let of_the_column = [
+        "RETURN n.k AS t, m AS # ORDER BY {#}, t",
+        "RETURN DISTINCT n.k AS t, m AS # ORDER BY {#}, t",
+        "RETURN n.k AS t, m AS #, count(*) AS c ORDER BY {#}, t",
+        "WITH n.k AS t, m AS # ORDER BY {#}, t LIMIT 3 RETURN t",
+        "WITH n.k AS t, m AS #, m.s AS s ORDER BY {#}, t LIMIT 3 RETURN t",
+        "WITH n.k AS t, m AS #, count(*) AS c ORDER BY {#}, t LIMIT 3 RETURN t",
+        "WITH n.k AS t, m AS #, 'harbour' AS w ORDER BY {#w}, t LIMIT 3 RETURN t",
+        "LET t = n.k LET # = m ORDER BY {#}, t LIMIT 3 RETURN t",
+    ];
+    let keys = [
+        "text_score(#.s, 'harbour') DESC",
+        "text_match(#.s, 'harbour') DESC",
+        "CASE WHEN text_match(#.s, 'harbour') THEN 0 ELSE 1 END",
+        "coalesce(text_score(#.s, 'harbour'), 0) DESC",
+        "[x IN ['harbour'] | text_score(#.s, x)][0] DESC",
+    ];
+    let forms = (of_the_variable.iter().map(|form| (form, [2, 1, 3])))
+        .chain(of_the_column.iter().map(|form| (form, [3, 1, 2])));
+    for (form, expected) in forms {
+        for language in LANGUAGES {
+            if language == "cypher" && form.starts_with("LET") {
+                continue;
+            }
+            for key in keys {
+                for column in ["j", "n"] {
+                    // A value in `n` hides the node of the key
+                    let of_a_value = column == "n" && expected == [2, 1, 3];
+                    let query = format!("MATCH (n:D)-[:R]->(m:X) {form}")
+                        .replace("{n}", &key.replace('#', "n"))
+                        .replace("{w}", &key.replace('#', "n").replace("'harbour'", "w"))
+                        .replace("{#}", key)
+                        .replace("{#w}", &key.replace("'harbour'", "w"))
+                        .replace('#', column);
+                    if of_a_value {
+                        let found = order_or_code(&db, language, &query);
+                        assert_eq!(found, "GRAFEO-V001", "{language} `{query}`");
+                        continue;
+                    }
+                    let found = if form.ends_with("RETURN t") {
+                        first_column(&db, language, &query)
+                    } else {
+                        everywhere(&db, language, &query)
+                    };
+                    assert_eq!(found, expected.map(Value::Int64), "{language} `{query}`");
+                }
+            }
+            let without = format!("MATCH (n:D)-[:R]->(m:X) {form}")
+                .replace("{n}", "text_score(n.k, 'a')")
+                .replace("{w}", "text_score(n.k, w)")
+                .replace("{#}", "text_score(n.k, 'a')")
+                .replace("{#w}", "text_score(n.k, w)")
+                .replace('#', "n");
+            let error = db.execute_language(&without, language, None).unwrap_err();
+            let error = error.to_string();
+            let hint = "text_score(n.k, ...) needs a text index on 'k'";
+            assert!(error.contains(hint), "{language} `{without}`: {error}");
+        }
+    }
+    // A value that is no node is an error, and null or a node without the index is not
+    db.execute("INSERT (:Y {s: 'harbour'})").unwrap();
+    let start = "MATCH (n:D), (y:Y) WITH n.k AS t,";
+    let end = "AS n ORDER BY text_score(n.s, 'harbour') DESC, t LIMIT 3 RETURN t";
+    for language in LANGUAGES {
+        for column in ["n.k", "'a'", "[1]", "{s: 'harbour'}"] {
+            let query = format!("{start} {column} {end}");
+            let error = db.execute_language(&query, language, None).unwrap_err();
+            let error = error.to_string();
+            assert!(
+                error.contains("GRAFEO-V001"),
+                "{language} `{query}`: {error}"
+            );
+        }
+        for column in ["y", "null"] {
+            let query = format!("{start} {column} {end}");
+            let found = first_column(&db, language, &query);
+            assert_eq!(found, [1, 2, 3].map(Value::Int64), "{language} `{query}`");
+        }
+        // In a RETURN too
+        for key in ["#", "coalesce(#, 0)"] {
+            let key = key.replace('#', "text_score(n.s, 'harbour')");
+            let query =
+                format!("MATCH (n:D), (y:Y) RETURN n.k AS t, y AS n ORDER BY {key} DESC, t");
+            let found = everywhere(&db, language, &query);
+            assert_eq!(found, [1, 2, 3].map(Value::Int64), "{language} `{query}`");
+        }
+        for (query, expected) in [
+            // A name alone is the column, also for the words
+            (
+                "MATCH (n:D) RETURN n.k AS t, 'harbour' AS w ORDER BY text_score(n.s, w) DESC, t",
+                "[Int64(2), Int64(1), Int64(3)]",
+            ),
+            (
+                "MATCH (n:D) RETURN n.k AS t, 'harbour' AS n ORDER BY text_score(n.s, n) DESC, t",
+                "GRAFEO-V001",
+            ),
+            (
+                "MATCH (n:D)-[:R]->(m:X) RETURN n.k AS t, 1 AS n, 2 AS m ORDER BY \
+                 text_score(n.s, 'harbour') + 2 * text_score(m.s, 'harbour') DESC, t",
+                "GRAFEO-V001",
+            ),
+        ] {
+            let found = match db.execute_language(query, language, None) {
+                Ok(_) => format!("{:?}", first_column(&db, language, query)),
+                Err(_) => order_or_code(&db, language, query),
+            };
+            assert_eq!(found, expected, "{language} `{query}`");
+        }
+    }
+    for (query, left) in [
+        ("m.k AS j ORDER BY text_score(n.s, 'harbour') DESC", [1, 3]),
+        ("m AS n ORDER BY text_score(n.s, 'harbour') DESC", [1, 2]),
+    ] {
+        for (language, start, end) in [
+            ("gql", "", "NEXT DETACH DELETE a"),
+            ("gql", "CALL {", "} DETACH DELETE a"),
+            ("cypher", "CALL {", "} DETACH DELETE a"),
+        ] {
+            let db = garden();
+            let query =
+                format!("{start} MATCH (n:D)-[:R]->(m:X) RETURN n AS a, {query} LIMIT 1 {end}");
+            db.execute_language(&query, language, None).unwrap();
+            let found = first_column(&db, "gql", "MATCH (n:D) RETURN n.k ORDER BY n.k");
+            assert_eq!(found, left.map(Value::Int64), "{language} `{query}`");
+        }
+    }
+}
+
+/// By `k` a, b, c, d; by `r` and by the `k` of the map `m` b, c, a, d. Of `F` edges a has one, b and
+/// c have two, and d has none. Only a and c have a `v`.
+fn four() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (a:P {name: 'a', k: 1, r: 3, m: {k: 3}, v: 5}), \
+         (b:P {name: 'b', k: 2, r: 1, m: {k: 1}}), \
+         (c:P {name: 'c', k: 3, r: 2, m: {k: 2}, v: 1}), (d:P {name: 'd', k: 4, r: 4, m: {k: 4}}), \
+         (a)-[:F]->(b), (b)-[:F]->(c), (b)-[:F]->(a), (c)-[:F]->(d), (c)-[:F]->(a)",
+    )
+    .unwrap();
+    db
+}
+
+/// The names that `query` gives in one text, or the code of its error.
+fn order_or_code(db: &GrafeoDB, language: &str, query: &str) -> String {
+    match db.execute_language(query, language, None) {
+        Ok(result) => (result.rows().iter())
+            .filter_map(|row| row[0].as_str())
+            .collect(),
+        Err(error) => {
+            let error = error.to_string();
+            let at = error.find("GRAFEO-").expect("an error has a code");
+            error[at..].chars().take("GRAFEO-V001".len()).collect()
+        }
+    }
+}
+
+/// `RETURN t, .. ORDER BY key` in every place a RETURN stands in, by `LANGUAGES`.
+fn returns_in_every_place(items: &str, key: &str) -> Vec<(&'static str, String)> {
+    let query = format!("MATCH (c:P), (o:P) WHERE o.k = 5 - c.k RETURN {items} ORDER BY {key}");
+    let mut places = Vec::new();
+    for language in LANGUAGES {
+        places.push((language, query.clone()));
+        places.push((language, format!("CALL {{ {query} }} RETURN t")));
+    }
+    places.push(("gql", format!("{query} NEXT RETURN t")));
+    places
+}
+
+/// A returned name is the column in a sort key, as it is after a WITH: by each kind of value the
+/// column can hold, each read of it, and in every place a RETURN stands in.
+#[test]
+fn a_key_of_a_return_reads_what_it_reads_after_a_with() {
+    let db = four();
+    let columns = [
+        "c.k",
+        "c.name",
+        "c.k > 2",
+        "[c.k]",
+        "c.m",
+        "{k: c.r}",
+        "{j: c.r}",
+        "c.v",
+        "c.nope",
+        "o",
+        "coalesce(o, null)",
+        "coalesce(c.v, o)",
+    ];
+    let keys = [
+        "c",
+        "c.k",
+        "c.k + 0",
+        "coalesce(c.k, 0)",
+        "c.k IS NULL",
+        "c['k']",
+        "id(c)",
+        "labels(c)",
+        "keys(c)",
+        "properties(c).k",
+        "size(c)",
+        "[x IN [1] | c.k][0]",
+        "c.k, t DESC",
+        "COUNT { MATCH (z:P) WHERE z.k > c }",
+        "COUNT { MATCH (z:P) WHERE z.k > c.k }",
+        "COUNT { MATCH (c)-[:F]->() }",
+        "COUNT { MATCH (z:P)-[:F]->() WHERE z = c }",
+        "COUNT { MATCH ()-[c]->(z) WHERE z.k < 3 }",
+        "COUNT { MATCH (y:P) WHERE EXISTS { MATCH (c)-[:F]->(y) } }",
+        "elementId(c)",
+        "c:P",
+        "CASE WHEN c.k > 2 THEN 0 ELSE 1 END",
+        "size(keys(c)) + c.k",
+        "c {.k}",
+        "c {.*}",
+        "c {.k, x: t}",
+        "c {.*, x: t}",
+        "[x IN [1] | c {.*, z: x}]",
+    ];
+    for (distinct, aggregate) in [("", ""), ("DISTINCT ", ""), ("", ", count(*) AS n")] {
+        for column in columns {
+            for key in keys {
+                let items = format!("{distinct}c.name AS t, {column} AS c{aggregate}");
+                let key = if key.contains("t DESC") {
+                    key.to_string()
+                } else {
+                    format!("{key}, t")
+                };
+                let paged = format!("{key} LIMIT 2");
+                let paged = returns_in_every_place(&items, &paged).into_iter();
+                for (language, query) in returns_in_every_place(&items, &key)
+                    .into_iter()
+                    .chain(paged)
+                {
+                    // GQL has no map projection
+                    if language == "gql" && key.contains("c {") {
+                        continue;
+                    }
+                    let key = if query.contains("LIMIT") {
+                        format!("{key} LIMIT 2")
+                    } else {
+                        key.clone()
+                    };
+                    let with = format!(
+                        "MATCH (c:P), (o:P) WHERE o.k = 5 - c.k WITH {items} ORDER BY {key} RETURN t"
+                    );
+                    assert_eq!(
+                        order_or_code(&db, language, &query),
+                        order_or_code(&db, language, &with),
+                        "{language} `{query}` and `{with}`"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// What the key finds in the column: a property where the value has one, null in a null, a map or a
+/// node without it, and an error in a text, a number, a truth value or a list.
+#[test]
+fn a_returned_name_is_the_column_in_a_sort_key() {
+    let db = four();
+    for distinct in ["", "DISTINCT "] {
+        for (column, expected) in [
+            ("c.r", "GRAFEO-V001"),
+            ("c.name", "GRAFEO-V001"),
+            ("c.k > 2", "GRAFEO-V001"),
+            ("[c.k]", "GRAFEO-V001"),
+            // a's v is a number, b's a null
+            ("c.v", "GRAFEO-V001"),
+            ("c.nope", "dcba"),
+            ("{j: c.r}", "dcba"),
+            ("c.m", "bcad"),
+            ("{k: c.r}", "bcad"),
+            ("o", "dcba"),
+        ] {
+            for key in ["c.k", "c.k + 0", "abs(c.k)"] {
+                let items = format!("{distinct}c.name AS t, {column} AS c");
+                for (language, query) in returns_in_every_place(&items, &format!("{key}, t DESC")) {
+                    let found = order_or_code(&db, language, &query);
+                    assert_eq!(found, expected, "{language} `{query}`");
+                }
+            }
+        }
+    }
+}
+
+/// A key that repeats an item is that item, also in the rows where the column of its name is null:
+/// a LIMIT behind it takes the same rows as under another name.
+#[test]
+fn a_repeated_item_sorts_where_the_column_is_null() {
+    for language in LANGUAGES {
+        for (page, left) in [
+            ("ORDER BY c.k LIMIT 1", "bcd"),
+            ("ORDER BY c.k SKIP 1 LIMIT 1", "acd"),
+            ("ORDER BY c.k SKIP 2 LIMIT 1", "abd"),
+            ("ORDER BY c.k DESC LIMIT 1", "abc"),
+            ("ORDER BY c.k + 0 DESC SKIP 1 LIMIT 1", "abd"),
+        ] {
+            for distinct in ["", "DISTINCT "] {
+                for column in ["c.v", "c.nope", "c.name"] {
+                    let items = format!("{distinct}c.name AS n, {column} AS c, c.k AS k");
+                    for sorted in [
+                        format!("MATCH (c:P) WITH {items} {page}"),
+                        format!("CALL {{ MATCH (c:P) RETURN {items} {page} }}"),
+                    ] {
+                        let db = four();
+                        let query = format!("{sorted} MATCH (x:P {{name: n}}) DETACH DELETE x");
+                        db.execute_language(&query, language, None)
+                            .unwrap_or_else(|error| panic!("{language} `{query}`: {error}"));
+                        let rest =
+                            order_or_code(&db, "gql", "MATCH (n:P) RETURN n.name ORDER BY n.name");
+                        assert_eq!(rest, left, "{language} `{query}`");
+                    }
+                }
+            }
+        }
+        // The name that some rows miss is the item itself (#218)
+        let db = four();
+        db.execute("MATCH (p:P {k: 2}) REMOVE p.name").unwrap();
+        let query = "MATCH (c:P) RETURN toString(c.k) AS t, c.name AS c ORDER BY c.name DESC, t";
+        let names = "MATCH (c:P) RETURN toString(c.k) AS t, c.name AS n ORDER BY n DESC, t";
+        assert_eq!(
+            order_or_code(&db, language, query),
+            order_or_code(&db, language, names),
+            "{language}"
+        );
+    }
+}
+
+/// A key that repeats an item is that item without an alias too.
+#[test]
+fn a_repeated_item_needs_no_alias() {
+    let db = four();
+    for language in LANGUAGES {
+        for items in [
+            "c.name AS c, c.r",
+            "DISTINCT c.name AS c, c.r",
+            "c.name AS c, c.r, count(*) AS n",
+        ] {
+            for (key, expected) in [("c.r", "bcad"), ("c.r + 0", "bcad"), ("c.r DESC", "dacb")] {
+                let query = format!("MATCH (c:P) RETURN {items} ORDER BY {key}");
+                assert_eq!(
+                    order_or_code(&db, language, &query),
+                    expected,
+                    "{language} `{query}`"
+                );
+                let query = query.replace("c.r", "abs(c.r)");
+                assert_eq!(
+                    order_or_code(&db, language, &query),
+                    expected,
+                    "{language} `{query}`"
+                );
+            }
+        }
+    }
+}
+
+/// In the body of a CALL and before a NEXT a key is the new column's also where an item without an
+/// alias has its text, and where the clause is DISTINCT or aggregates: a LIMIT with a DELETE behind
+/// it took another node. At the end of a statement such a key is the item.
+#[test]
+fn a_key_in_a_body_reads_the_column_beside_an_item_of_its_text() {
+    let pairs = || {
+        let db = GrafeoDB::new_in_memory();
+        for (k, other) in [(2, 30), (3, 10), (1, 40), (4, 20)] {
+            db.execute(&format!(
+                "INSERT (:P {{k: {k}}})-[:F]->(:Q {{k: {other}, m: {{k: {other}}}, t: 'n{other}'}})"
+            ))
+            .unwrap();
+        }
+        db
+    };
+    let left = |db: &GrafeoDB| {
+        let rows = db.execute("MATCH (n:Q) RETURN n.k ORDER BY n.k").unwrap();
+        rows.rows()
+            .iter()
+            .map(|row| row[0].as_int64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let start = "MATCH (p:P)-[:F]->(q:Q)";
+    for (distinct, aggregate) in [("", ""), ("DISTINCT ", ""), ("", ", count(*) AS c")] {
+        for item in ["p.k", "p.k AS x"] {
+            for key in ["p.k", "p.k + 0"] {
+                // Of the column the row (3, 10) is first, of the item (1, 40)
+                for (column, rest) in [
+                    ("q", [20, 30, 40]),
+                    ("q.m", [20, 30, 40]),
+                    // A text has no k of its own
+                    ("q.t", [10, 20, 30]),
+                ] {
+                    let sorted = format!(
+                        "{start} RETURN {distinct}{column} AS p, {item}, q AS o{aggregate} \
+                         ORDER BY {key} LIMIT 1"
+                    );
+                    for (language, query) in [
+                        ("gql", format!("CALL {{ {sorted} }} DETACH DELETE o")),
+                        ("cypher", format!("CALL {{ {sorted} }} DETACH DELETE o")),
+                        ("gql", format!("{sorted} NEXT DETACH DELETE o")),
+                    ] {
+                        let db = pairs();
+                        if let Err(error) = db.execute_language(&query, language, None) {
+                            panic!("{language} `{query}`: {error}");
+                        }
+                        assert_eq!(left(&db), rest, "{language} `{query}`");
+                    }
+                }
+            }
+        }
+    }
+    let db = pairs();
+    for language in LANGUAGES {
+        for (items, key) in [
+            ("q AS p, p.k", "p.k"),
+            ("q.m AS p, p.k", "p.k"),
+            ("DISTINCT q AS p, p.k", "p.k"),
+            ("DISTINCT q.m AS p, p.k", "p.k"),
+            ("q.m AS p, p.k, count(*) AS c", "p.k"),
+            ("q AS p, p.k, count(*) AS c", "p.k"),
+            ("q AS p, p.k, count(*) AS c", "p.k + 0"),
+        ] {
+            let query = format!("{start} RETURN {items} ORDER BY {key} LIMIT 1");
+            let rows = db.execute_language(&query, language, None).unwrap();
+            assert_eq!(rows.rows()[0][1], Value::Int64(1), "{language} `{query}`");
+        }
+    }
+}
+
+/// Before a NEXT the groups are sorted before the RETURN names its columns, and only a key that reads
+/// a column which hides a variable is sorted after it.
+#[test]
+fn groups_before_a_next_are_sorted_below_their_columns() {
+    let db = four();
+    for (items, key, below) in [
+        ("p.name AS n", "n", true),
+        ("p.name AS n", "c DESC", true),
+        ("p.name AS p", "c", true),
+        ("p.name AS p, p.k", "c + 1", true),
+        ("q AS p, p.k", "c", true),
+        ("q AS p, p.k", "p.k", false),
+        ("q AS p, p.k", "c, p.k + 0", false),
+    ] {
+        let query = format!(
+            "EXPLAIN MATCH (p:P)-[:F]->(q) RETURN {items}, count(*) AS c ORDER BY {key} LIMIT 10 \
+             NEXT RETURN c"
+        );
+        let plan = db.execute(&query).unwrap();
+        let plan = plan.rows()[0][0].as_str().unwrap();
+        let (_, sorted) = plan.split_once("Sort (").expect(plan);
+        assert_eq!(!sorted.contains("Return ("), below, "`{query}`:\n{plan}");
+    }
+}
+
+/// After DISTINCT or an aggregate a key that reads like an item is the column's too, where the
+/// column has something of its own: a LIMIT with a DELETE behind it took another node.
+#[test]
+fn a_repeated_item_after_distinct_or_an_aggregate_reads_the_column_first() {
+    // The node o has the k of 5 - c.k: a's is d, and its r and its map are the c.r and c.m of o
+    let start = "MATCH (c:P), (o:P) WHERE o.k = 5 - c.k";
+    for language in LANGUAGES {
+        for (items, key, left) in [
+            // The column is o: the least k is a's
+            ("o AS c, c.k AS x", "c.k", "bcd"),
+            ("o AS c, c.k AS x", "c.k + 0", "bcd"),
+            ("o AS c, c.k + 0 AS x", "c.k + 0", "bcd"),
+            ("o AS c, abs(c.k) AS x", "abs(c.k) DESC", "abc"),
+            (
+                "o AS c, COUNT { MATCH (c)-[:F]->() } AS x",
+                "COUNT { MATCH (c)-[:F]->() }",
+                "abc",
+            ),
+            // A map has its own k: that of b is the least
+            ("o AS q, o.m AS c, c.k AS x", "c.k", "acd"),
+            // A value has none, so the key is the item: d has the greatest
+            ("o AS q, c.name AS c, c.k AS x", "c.k DESC", "bcd"),
+            ("o AS q, c.v AS c, c.k AS x", "c.k DESC", "bcd"),
+            // The column is the variable itself
+            ("c AS c, c.k AS x", "c.k", "bcd"),
+        ] {
+            for (distinct, aggregate) in [("", ""), ("DISTINCT ", ""), ("", ", count(*) AS n")] {
+                let node = if items.contains(" AS q") { "q" } else { "c" };
+                let sorted = format!("{distinct}{items}{aggregate} ORDER BY {key} LIMIT 1");
+                for query in [
+                    format!("{start} WITH {sorted} DETACH DELETE {node}"),
+                    format!("CALL {{ {start} RETURN {sorted} }} DETACH DELETE {node}"),
+                ] {
+                    let db = four();
+                    if let Err(error) = db.execute_language(&query, language, None) {
+                        panic!("{language} `{query}`: {error}");
+                    }
+                    let rest =
+                        order_or_code(&db, "gql", "MATCH (n:P) RETURN n.name ORDER BY n.name");
+                    assert_eq!(rest, left, "{language} `{query}`");
+                }
+            }
+        }
+    }
+}
+
+/// Where the column is a node, a key that reads like an item is still the node's: null for no node.
+#[test]
+fn a_missing_node_has_no_value_of_a_repeated_item() {
+    let db = four();
+    let rows = "MATCH (c:P) OPTIONAL MATCH (c)-[:F]->(o:P {k: 1})";
+    for language in LANGUAGES {
+        for (clause, end) in [("RETURN", ""), ("WITH", " RETURN t")] {
+            let query =
+                format!("{rows} {clause} c.name AS t, o AS c, c.k AS k ORDER BY c.k, t DESC{end}");
+            assert_eq!(
+                order_or_code(&db, language, &query),
+                "cbda",
+                "{language} `{query}`"
+            );
+        }
+    }
+}
+
+/// In the pattern of a subquery a returned name is the column too: an error over a value. A name
+/// that no variable had is the pattern's own there, since it hides nothing.
+#[test]
+fn a_pattern_in_a_key_reads_the_column() {
+    let db = four();
+    for (language, query) in ["", "DISTINCT "].into_iter().flat_map(|distinct| {
+        // A value, and an edge
+        ["c.k AS c", "f AS c"].into_iter().flat_map(move |column| {
+            returns_in_every_place(
+                &format!("{distinct}c.name AS t, {column}"),
+                "COUNT { MATCH (c)-[:F]->() }, t",
+            )
+        })
+    }) {
+        let query = query.replace("(o:P) WHERE", "(o:P)-[f:F]->() WHERE");
+        let found = order_or_code(&db, language, &query);
+        assert!(
+            found.starts_with("GRAFEO-"),
+            "{language} `{query}` gave {found}"
+        );
+    }
+    for (language, query) in returns_in_every_place(
+        "c.name AS t, c.k AS c, count(*) AS n",
+        "COUNT { MATCH (c)-[:F]->() }, t",
+    ) {
+        let found = order_or_code(&db, language, &query);
+        assert!(
+            found.starts_with("GRAFEO-"),
+            "{language} `{query}` gave {found}"
+        );
+    }
+    for items in ["c.name AS t, 1 AS b", "c.name AS t, o AS z, 1 AS b"] {
+        for (language, query) in returns_in_every_place(items, "COUNT { MATCH (c)-[:F]->(b) }, t") {
+            let found = order_or_code(&db, language, &query);
+            assert_eq!(found, "dabc", "{language} `{query}`");
+        }
+    }
+}
+
+/// A returned value is no node of a subquery's pattern: `z = c` would be false in every row, and
+/// leave the rows unsorted without a word. With a value it compares as the column does.
+#[test]
+fn a_value_compared_with_a_node_in_a_key_is_an_error() {
+    let db = four();
+    for clause in ["RETURN", "RETURN DISTINCT", "WITH"] {
+        let end = if clause == "WITH" { " RETURN t" } else { "" };
+        for language in LANGUAGES {
+            for (condition, expected) in [
+                ("z = c", "GRAFEO-V001"),
+                ("c = z", "GRAFEO-V001"),
+                ("NOT z <> c", "GRAFEO-V001"),
+                ("c IN [z]", "GRAFEO-V001"),
+                ("z IN [c]", "GRAFEO-V001"),
+                ("e = c", "GRAFEO-V001"),
+                ("z.k > c", "cdba"),
+                ("z.k = c", "dabc"),
+                ("z.k IN [c, 9]", "dabc"),
+            ] {
+                let query = format!(
+                    "MATCH (c:P) {clause} c.name AS t, c.k AS c \
+                     ORDER BY COUNT {{ MATCH (z:P)-[e:F]->() WHERE {condition} }}, t{end}"
+                );
+                let found = order_or_code(&db, language, &query);
+                assert_eq!(found, expected, "{language} `{query}`");
+            }
+            // Over a node it compares nodes: o is d, c, b, a
+            let query = format!(
+                "MATCH (c:P), (o:P) WHERE o.k = 5 - c.k {clause} c.name AS t, o AS c \
+                 ORDER BY COUNT {{ MATCH (z:P)-[:F]->() WHERE z = c }}, t{end}"
+            );
+            assert_eq!(
+                order_or_code(&db, language, &query),
+                "adbc",
+                "{language} `{query}`"
+            );
+        }
+    }
+}
+
+/// A name that a subquery of a key reads as a value is the column, in each subquery by itself.
+#[test]
+fn a_subquery_of_a_key_reads_a_returned_value() {
+    let db = four();
+    for (column, key, expected) in [
+        ("c.k", "COUNT { MATCH (z:P) WHERE z.k > c }", "dcba"),
+        ("c.k", "COUNT { MATCH (z:P) WHERE z.k > c + 1 }", "cdba"),
+        ("c.k", "EXISTS { MATCH (z:P) WHERE z.k = c + 2 }", "cdab"),
+        ("c.k", "VALUE { MATCH (z:P {k: 1}) RETURN 0 - c }", "dcba"),
+        (
+            "c.k",
+            "COUNT { MATCH (z:P {k: c}) WHERE z.v = 1 } DESC",
+            "cabd",
+        ),
+        (
+            "c.k",
+            "COUNT { MATCH (z:P) WHERE z.k > c } * 10 - c",
+            "dcba",
+        ),
+        ("c.v", "COUNT { MATCH (z:P) WHERE c IS NULL }", "acbd"),
+        (
+            "c.k",
+            "COUNT { MATCH (z:P) WHERE z.k > c AND z.k > r }",
+            "dacb",
+        ),
+        ("c.name", "COUNT { MATCH (z:P) WHERE z.name > c }", "dcba"),
+    ] {
+        for distinct in ["", "DISTINCT "] {
+            let items = format!("{distinct}c.name AS t, c.r AS r, {column} AS c");
+            for (language, query) in returns_in_every_place(&items, &format!("{key}, t")) {
+                // Cypher has no VALUE
+                if language == "cypher" && key.contains("VALUE") {
+                    continue;
+                }
+                let found = order_or_code(&db, language, &query);
+                assert_eq!(found, expected, "{language} `{query}`");
+            }
+        }
+    }
+}
+
+/// No row leaves for a DELETE by an order that a key did not give.
+#[test]
+fn a_delete_behind_a_key_that_fails_takes_nothing() {
+    for key in [
+        "c.k",
+        "c.k + 0",
+        "COUNT { MATCH (c)-[:F]->() }",
+        "COUNT { MATCH (z:P)-[:F]->() WHERE z = c }",
+    ] {
+        for distinct in ["", "DISTINCT "] {
+            let sorted = format!(
+                "MATCH (c:P) RETURN {distinct}c.r AS t, c.name AS c ORDER BY {key} LIMIT 1"
+            );
+            for (language, sorted) in [
+                ("gql", format!("CALL {{ {sorted} }}")),
+                ("cypher", format!("CALL {{ {sorted} }}")),
+                ("gql", format!("{sorted} NEXT")),
+            ] {
+                let db = four();
+                let query = format!("{sorted} MATCH (x:P {{r: t}}) DETACH DELETE x");
+                let failed = db.execute_language(&query, language, None);
+                assert!(failed.is_err(), "{language} `{query}`");
+                assert_eq!(db.node_count().unwrap(), 4, "{language} `{query}`");
+            }
+        }
+    }
+}
+
+/// The columns of a `GRAPH_TABLE` hide its variables in the same way.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn a_key_over_a_graph_table_reads_its_columns() {
+    let db = four();
+    let sorted = |columns: &str, key: &str| {
+        let query = format!(
+            "SELECT * FROM GRAPH_TABLE (MATCH (c:P) COLUMNS (c.name AS t, {columns})) ORDER BY {key}"
+        );
+        order_or_code(&db, "sql-pgq", &query)
+    };
+    for (columns, key, expected) in [
+        ("c.name AS c", "c.k", "GRAFEO-V001"),
+        ("c.r AS c", "c.k + 0", "GRAFEO-V001"),
+        ("c.r AS c", "c.k LIMIT 1", "GRAFEO-V001"),
+        ("c.nope AS c", "c.k, t DESC", "dcba"),
+        ("c.m AS c", "c.k", "bcad"),
+        ("c.m AS c", "c.k LIMIT 2", "bc"),
+        // The key is the column, or the item that it repeats
+        ("c.r AS c", "c", "bcad"),
+        ("c.r AS c", "c.r DESC", "dacb"),
+        ("c.k AS k, c.name AS c", "c.k DESC", "dcba"),
+        // The column hides nothing
+        ("c.r AS q", "c.k DESC", "dcba"),
+        ("c.k AS k", "c.k DESC", "dcba"),
+    ] {
+        assert_eq!(sorted(columns, key), expected, "{columns} by {key}");
+    }
+    // The name of the table is no variable, with a WHERE too
+    for (rest, expected) in [
+        ("AS c ORDER BY c.k", "dcba"),
+        ("AS c ORDER BY k", "dcba"),
+        ("AS c WHERE c.k < -1 ORDER BY c.k", "dcb"),
+        ("AS g ORDER BY g.k", "dcba"),
+        ("AS g ORDER BY g.c DESC", "dacb"),
+        ("AS g ORDER BY c.k + 0", "GRAFEO-V001"),
+    ] {
+        for list in ["*", "t"] {
+            let query = format!(
+                "SELECT {list} FROM GRAPH_TABLE (MATCH (c:P) \
+                 COLUMNS (c.name AS t, c.r AS c, -c.k AS k)) {rest}"
+            );
+            let found = order_or_code(&db, "sql-pgq", &query);
+            assert_eq!(found, expected, "`{query}`");
+        }
+    }
+    // A node in a column goes on as one, and the list of the SELECT reads the columns
+    let query = "SELECT DISTINCT t, k + 1 AS more FROM GRAPH_TABLE (MATCH (c:P), (o:P) \
+                 WHERE o.k = 5 - c.k COLUMNS (c.name AS t, o AS c, c.k AS k)) ORDER BY c.k";
+    assert_eq!(order_or_code(&db, "sql-pgq", query), "dcba", "`{query}`");
+}
+
+/// A GraphQL alias hides nothing: a key of `orderBy` is a property of the root field's node.
+#[cfg(feature = "graphql")]
+#[test]
+fn an_alias_like_a_made_up_name_hides_no_node() {
+    let db = four();
+    for alias in ["_v0", "_v1", "t"] {
+        let query = format!("{{ p(orderBy: {{k: DESC}}) {{ {alias}: name }} }}");
+        assert_eq!(order_or_code(&db, "graphql", &query), "dcba", "`{query}`");
+    }
+}
+
+/// A node or an edge that an earlier clause deleted, under a name that hides a variable, has nothing
+/// to read and is no mistake: each such key is null, and the next one sorts.
+#[test]
+fn a_deleted_node_or_edge_sorts_as_null() {
+    let hop = "MATCH (a:P)-[e:T]->(c:P) WITH a, e, c, c.name AS n";
+    let both = [
+        "c.k",
+        "c['k']",
+        "c.k + 0",
+        "coalesce(c.k, 0)",
+        "keys(c)",
+        "size(keys(c))",
+        "properties(c)",
+        "c {.k}",
+        "c {.*}",
+    ];
+    let of_a_node = ["labels(c)", "size(labels(c))"];
+    let of_an_edge = ["type(c)", "startNode(c)", "id(endNode(c))"];
+    for (delete, column, own) in [
+        ("DETACH DELETE a", "a", &of_a_node[..]),
+        ("DETACH DELETE a", "[a][0]", &of_a_node[..]),
+        ("DELETE e", "e", &of_an_edge[..]),
+        ("DELETE e", "[e][0]", &of_an_edge[..]),
+    ] {
+        for key in both.iter().chain(own) {
+            // GQL has no map projection
+            let languages = if key.contains('{') {
+                &LANGUAGES[1..]
+            } else {
+                &LANGUAGES[..]
+            };
+            for language in languages {
+                for (limit, expected) in [("", "abcd"), (" LIMIT 2", "ab")] {
+                    let items = format!("n, {column} AS c ORDER BY {key}, n{limit}");
+                    for rest in [format!("WITH {items} RETURN n"), format!("RETURN {items}")] {
+                        let query = format!("{hop} {delete} {rest}");
+                        let found = order(&hidden_people(), language, &query);
+                        assert_eq!(found, expected, "{language} `{query}`");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Deleted and other values in one column: the key is null for the deleted node, and a number or a
+/// text beside it is still an error, as is the label of an edge that is there.
+#[test]
+fn a_value_beside_a_deleted_node_is_still_an_error() {
+    let hop = "MATCH (p:P) WITH p, p.name AS n DETACH DELETE p";
+    for language in LANGUAGES {
+        for key in ["p.k", "keys(p)", "labels(p)", "properties(p)"] {
+            let column = "CASE n WHEN 'Gus' THEN 1 ELSE p END";
+            let items = format!("{column} AS p, n ORDER BY {key}, n");
+            for rest in [format!("WITH {items} RETURN n"), format!("RETURN {items}")] {
+                let query = format!("{hop} {rest}");
+                let result = people().execute_language(&query, language, None);
+                let error = result.map(|result| result.rows().to_vec()).unwrap_err();
+                let error = error.to_string();
+                assert!(
+                    error.contains("reads the column p"),
+                    "{language} `{query}`: {error}"
+                );
+            }
+        }
+        fails(
+            language,
+            "MATCH (p:P)-[e:R]->() WITH e AS p ORDER BY labels(p) RETURN 1 AS x",
+            "",
+        );
+        fails(
+            language,
+            "MATCH (p:P) WITH p AS q, 1 AS p WITH q AS p, p AS r ORDER BY type(p) RETURN r",
+            "",
+        );
+    }
+}
+
+/// After a WITH a node or an edge without the property sorts as null, also one that a clause before
+/// deleted (an error only while 0.6.5 was made) and the null of an OPTIONAL MATCH.
+#[test]
+fn a_key_of_a_node_or_an_edge_after_a_with_is_never_an_error() {
+    let hop = "MATCH (a:P)-[e:T]->(c:P) WITH a, e, c, c.name AS n";
+    for language in LANGUAGES {
+        for (rest, expected) in [
+            ("WITH a AS c, n ORDER BY c.k", "cbad"),
+            ("WITH a AS c, n ORDER BY c.k + 0 DESC LIMIT 2", "da"),
+            ("WITH DISTINCT a AS c, n ORDER BY c.k", "cbad"),
+            ("WITH a AS c, n ORDER BY c.gone, c.k", "cbad"),
+            ("WITH a AS c, n ORDER BY c['k']", "cbad"),
+            ("WITH e AS c, n ORDER BY c.gone, n", "abcd"),
+            (
+                "OPTIONAL MATCH (a)-[:T]->(z:P {k: 4}) WITH z AS c, n ORDER BY c.k, n",
+                "bacd",
+            ),
+            (
+                "OPTIONAL MATCH (a)-[z:T]->(:P {k: 4}) WITH z AS c, n ORDER BY c.k, n",
+                "abcd",
+            ),
+            ("DETACH DELETE a WITH a AS c, n ORDER BY c.k, n", "abcd"),
+            (
+                "DETACH DELETE a WITH a AS c, n ORDER BY c.k + 0, n LIMIT 2",
+                "ab",
+            ),
+            ("DELETE e WITH e AS c, n ORDER BY c.k, n", "abcd"),
+        ] {
+            let query = format!("{hop} {rest} RETURN n");
+            assert_eq!(
+                order(&hidden_people(), language, &query),
+                expected,
+                "{language} `{query}`"
+            );
+        }
+    }
+}
+
+/// The check for a value with nothing to read stays wherever the column is not certain to be a node
+/// or an edge, by whatever way the value came there.
+#[test]
+fn a_value_from_anywhere_is_still_checked_after_a_with() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("values.csv");
+    std::fs::write(&file, "q\n1\n2\n").unwrap();
+    let file = file.display().to_string().replace('\\', "/");
+    let loaded = format!("LOAD CSV WITH HEADERS FROM '{file}' AS row WITH row.q AS p");
+    let line = format!("LOAD CSV FROM '{file}' AS row WITH row AS p");
+    for (start, both) in [
+        (&*loaded, true),
+        (&*line, true),
+        ("WITH p, count(*) AS c WITH c AS p", true),
+        (
+            "CALL (p) { RETURN p.name AS q UNION RETURN p AS q } WITH q AS p",
+            true,
+        ),
+        (
+            "CALL (p) { RETURN 1 AS q UNION ALL RETURN p AS q } WITH q AS p",
+            true,
+        ),
+        ("RETURN p.k AS q NEXT MATCH (p:P) WITH q AS p", false),
+        ("WITH [p] AS p", true),
+        ("WITH coalesce(p.k, p) AS p", true),
+        ("WITH CASE WHEN p.k > 28 THEN p.k ELSE p END AS p", true),
+        ("WITH [p, 1][1] AS p", true),
+        ("WITH {x: p, y: 1}.y AS p", true),
+        ("WITH p.k AS q, p WITH q AS p", true),
+        ("WITH p, min(p.k) AS q WITH q AS p", true),
+        ("WITH p, collect(p.k) AS q WITH q AS p", true),
+        ("UNWIND [1] AS p", true),
+        ("UNWIND [1] AS q WITH q AS p", true),
+        ("UNWIND [p, 1] AS q WITH q AS p", true),
+        ("UNWIND [[p, 1]] AS q WITH q[1] AS p", true),
+        ("CALL (p) { RETURN p.k AS q } WITH q AS p", true),
+        (
+            "CALL (p) { RETURN p.k AS q UNION RETURN p.name AS q } WITH q AS p",
+            true,
+        ),
+        (
+            "CALL (p) { RETURN p AS q UNION RETURN p.name AS q } WITH q AS p",
+            true,
+        ),
+        ("CALL db.labels() YIELD label WITH label AS p", true),
+        ("OPTIONAL MATCH (z:Z) WITH coalesce(z, 1) AS p", true),
+        (
+            "WITH VALUE { MATCH (x:P) RETURN count(x) AS c } AS p",
+            false,
+        ),
+        ("FOR q IN [1, 2] WITH q AS p", false),
+        ("LET q = p.k WITH q AS p", false),
+    ] {
+        for language in if both {
+            &LANGUAGES[..]
+        } else {
+            &LANGUAGES[..1]
+        } {
+            for key in ["p.k", "p.k + 0"] {
+                let query = format!("MATCH (p:P) {start} ORDER BY {key} RETURN 1 AS one");
+                fails(language, &query, "");
+            }
+        }
+    }
+    // A parameter, and the edges of a star in Cypher
+    for language in LANGUAGES {
+        for start in ["WITH $x AS p", "UNWIND [$x] AS q WITH q AS p"] {
+            let query = format!("MATCH (p:P) {start} ORDER BY p.k RETURN 1 AS one");
+            let given = std::collections::HashMap::from([("x".to_string(), Value::Int64(7))]);
+            let result = people().execute_language(&query, language, Some(given));
+            let error = result
+                .map(|result| result.rows().to_vec())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("reads the column p"),
+                "{language} `{query}`: {error}"
+            );
+        }
+    }
+    let star = "MATCH (p:P)-[e:R*1..1]->() WITH e AS p ORDER BY p.k RETURN 1 AS one";
+    fails("cypher", star, "");
+    // A path and the edges of a quantified pattern are refused before a row comes
+    for (query, why) in [
+        (
+            "MATCH q = (p:P)-[:R]->() WITH q AS p ORDER BY p.k RETURN 1 AS one",
+            "is a path",
+        ),
+        (
+            "MATCH (p:P)-[e:R]->{1,2}() WITH e AS p ORDER BY p.k RETURN 1 AS one",
+            "is a list here",
+        ),
+    ] {
+        let error = people().execute_language(query, "gql", None);
+        let error = error
+            .map(|result| result.rows().to_vec())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(why), "`{query}`: {error}");
     }
 }

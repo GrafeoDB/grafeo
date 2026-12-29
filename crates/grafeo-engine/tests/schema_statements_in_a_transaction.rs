@@ -1227,7 +1227,7 @@ fn a_claim_is_released_by_what_undoes_it() {
 }
 
 /// Statements that change one definition, or a rule that a node type holds as well, by definition.
-const ON_ONE_NAME: [&[(Language, &str)]; 3] = [
+const ON_ONE_NAME: [&[(Language, &str)]; 4] = [
     &[
         (
             Gql,
@@ -1235,7 +1235,6 @@ const ON_ONE_NAME: [&[(Language, &str)]; 3] = [
         ),
         (Gql, "ALTER NODE TYPE Stop ADD line INT64"),
         (Gql, "ALTER NODE TYPE Stop ADD zone FLOAT64"),
-        (Gql, "DROP NODE TYPE Stop"),
         (Gql, "CREATE GRAPH TYPE t { (:Stop {name STRING}) }"),
         (
             Gql,
@@ -1247,6 +1246,21 @@ const ON_ONE_NAME: [&[(Language, &str)]; 3] = [
         ),
         (Gql, "CREATE CONSTRAINT q FOR (s:Stop) ON (s.zone) UNIQUE"),
         (Gql, "DROP CONSTRAINT r"),
+    ],
+    // A type without a constraint, which can be dropped
+    &[
+        (
+            Gql,
+            "CREATE OR REPLACE NODE TYPE Quay (name STRING, zone INT64)",
+        ),
+        (Gql, "ALTER NODE TYPE Quay ADD line INT64"),
+        (Gql, "DROP NODE TYPE Quay"),
+        (Gql, "CREATE GRAPH TYPE t { (:Quay {name STRING}) }"),
+        (
+            Cypher,
+            "ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING})-[:NEAR]->(:Quay {name STRING}) }",
+        ),
+        (Gql, "CREATE CONSTRAINT q FOR (s:Quay) ON (s.zone) UNIQUE"),
     ],
     &[
         (Gql, "ALTER EDGE TYPE LEG ADD line INT64"),

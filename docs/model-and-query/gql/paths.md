@@ -213,9 +213,9 @@ A name in a repeated pattern joins with nothing, so one that is bound before it 
 known node, write it beside the pattern: `MATCH (p:Person {name: 'Alix'}) MATCH (p) (()-[:KNOWS]->(q)){1,3} ()`.
 For an edge, give the repeated one its own name and look the known one up in its list:
 `MATCH (a)-[e:KNOWS]->(b) MATCH (c)-[es:KNOWS]->{1,3}(d) WHERE e IN es`.
-An aggregate over a list of nodes, such as `count(b)` or `avg(b.age)`, is an error too. For one value over all paths,
-aggregate the last node, as in `avg(b[-1].age)`, or the node beside the pattern, as in `avg(t.age)`. For one path,
-`size(b)` counts its nodes and `[p IN b | p.age]` lists their values.
+An aggregate over a list of nodes, such as `count(DISTINCT b)` or `avg(b.age)`, is an error too; `count(b)` counts the
+paths. For one value over all paths, aggregate the last node, as in `avg(b[-1].age)`, or the node beside the pattern, as
+in `avg(t.age)`. For one path, `size(b)` counts its nodes and `[p IN b | p.age]` lists their values.
 
 An edge with a quantifier of its own is a list inside the pattern too, except in its own `WHERE`, which holds for each of
 its edges: `((a)-[e:KNOWS WHERE e.since > 2020]->{1,2}(b)){1,3}`. With `{1}` on the only edge of a pattern in

@@ -1344,72 +1344,146 @@ fn a_subquery_in_one_side_of_a_union_names_the_elements_of_that_side() {
     assert_eq!(rows(&db, "gql", &query), expected);
 }
 
-/// What only another side of a union binds is not an element of this side: a subquery
-/// that named it had an element of its own, so a `DELETE` removed the rows of that side.
-/// It is an error, as reading it in an element's condition is.
-#[test]
-fn a_condition_in_one_side_of_a_union_does_not_name_what_only_another_side_binds() {
+/// `(1)-[:R]->(2)-[:R]->(3)-[:S]->(4)`, the odd ones `:P`, the others `:N`.
+fn odd_and_even() -> GrafeoDB {
     let db = GrafeoDB::new_in_memory();
     db.execute(
         "INSERT (a:P {k: 1}), (b:N {k: 2}), (c:P {k: 3}), (d:N {k: 4}), \
          (a)-[:R]->(b), (b)-[:R]->(c), (c)-[:S]->(d)",
     )
     .unwrap();
-    let other = "(d)-[:S]->(a)";
-    let both_ways = |side: &str| {
-        [
-            format!("{side} | {other}"),
-            format!("{other} | {side}"),
-            format!("{side} |+| {other}"),
-            format!("{other} |+| {side}"),
-        ]
+    db
+}
+
+/// A side of a union has no variable of another side (ISO/IEC 39075:2024 4.11.4, 16.3), so a
+/// pattern in its subquery that uses the name of one makes a variable of its own: the query gives
+/// the rows, and a `DELETE` leaves the nodes, of the same query with a name of nobody.
+#[test]
+fn a_subquery_in_one_side_of_a_union_has_its_own_variable_for_a_name_of_another_side() {
+    let run = |query: &str| {
+        let db = odd_and_even();
+        let given = db.execute(query);
+        let given = given.unwrap_or_else(|error| panic!("`{query}`: {error}"));
+        let mut given = given.rows().to_vec();
+        given.sort_by_key(|row| format!("{row:?}"));
+        (
+            given,
+            rows(&db, "gql", "MATCH (n) RETURN n.k AS k ORDER BY k"),
+        )
     };
-    let refused = |patterns: &str, says: [&str; 2]| {
+    let mut results = std::collections::HashSet::new();
+    for side in [
+        "(d WHERE EXISTS { MATCH (#:P {k: 1}) })-[:R]->(b)",
+        "(d WHERE EXISTS { MATCH (d)-[:R]->(#:P) })-[:R]->(b)",
+        "(d WHERE NOT EXISTS { MATCH (d)-[:R]->(#:P) })-[:R]->(b)",
+        "(d WHERE EXISTS { MATCH (d)-[:R]->(#) WHERE #.k > 2 })-[:R]->(b)",
+        "(d WHERE EXISTS { MATCH (d)-[#:R]->(:P) })-[:R]->(b)",
+        "(d WHERE EXISTS { MATCH (d)-[:R]->(m) WHERE EXISTS { MATCH (m)-[:R]->(#) } })-[:R]->(b)",
+        "(d)-[:R]->(b WHERE NOT EXISTS { MATCH (b)-[:R]->(#:P) })",
+        "(d)-[:R WHERE COUNT { MATCH (d)-[:R]->(#:P) } > 0]->(b)",
+        "(d WHERE VALUE { MATCH (d)-[:R]->(#:P) RETURN count(*) } > 0)-[:R]->(b)",
+        "(d {k: COUNT { MATCH (#:P)-[:R]->() }})-[:R]->(b)",
+        "((d)-[:R]->(b) WHERE EXISTS { MATCH (d)-[:R]->(#:P) })",
+        "((d)-[:R]->(b) WHERE a.k IS NULL AND EXISTS { MATCH (d)-[:R]->(#:P) })",
+        "((d)-[:R]->(b) WHERE a.k = 4 OR EXISTS { MATCH (d)-[:R]->(#:P) })",
+        "((d)-[:R]->(b) WHERE a.k = 4 OR NOT EXISTS { MATCH (d)-[:R]->(#:P) })",
+        "((d)-[:R]->(b) WHERE a.k = 4 OR COUNT { MATCH (d)-[:R]->(#:P) } = 1)",
+        "((d)-[:R]->(b) WHERE a.k = 4 OR COUNT { MATCH (d)-[]->(#) } = 1)",
+        "((d)-[:R]->(b) WHERE coalesce(a.k, 1) = COUNT { MATCH (d)-[:R]->(#:P) })",
+        "((d)-[:R]->(b) WHERE CASE WHEN a IS NULL THEN EXISTS { MATCH (d)-[:R]->(#:P) } END)",
+        "((d)-[:R]->(b) WHERE any(x IN [1, 2] WHERE a.k = x OR x = COUNT { MATCH (d)-[:R]->(#:P) }))",
+        "((d)-[:R]->(b) WHERE any(# IN [1, 2] WHERE # = COUNT { MATCH (d)-[:R]->(m) }))",
+        "((d)-[:R]->(b) WHERE any(# IN [COUNT { MATCH (d)-[:R]->(#:P) }, a.k] WHERE # = 1))",
+        "((d)-[:R]->(b) WHERE [# IN [1, 2] | # + COUNT { MATCH (d)-[:R]->(m) }][0] = 2)",
+        "((d)-[:R]->(b) WHERE reduce(# = 0, x IN [1, 2] | # + x + COUNT { MATCH (d)-[:R]->(m) }) = 5)",
+        "((d)-[:R]->(b) WHERE reduce(s = 0, # IN [1, 2] | s + # + COUNT { MATCH (d)-[:R]->(m) }) = 5)",
+        "((d)-[:R]->(b) WHERE reduce(# = COUNT { MATCH (d)-[:R]->(#:P) }, x IN [1, a.k] | # + coalesce(x, 1)) = 3)",
+        "((d WHERE EXISTS { MATCH (d)-[:R]->(#:P) })-[:R]->(b)){1,2}",
+        "((d)-[:R]->(b) WHERE EXISTS { MATCH (d)-[:R]->(#:P) }){1,2}",
+        "((d)-[:R]->(b) WHERE a.k = 4 OR EXISTS { MATCH (d)-[:R]->(#:P) }){1,2}",
+        "((d WHERE EXISTS { MATCH (d)-[:R]->(#:P) })-[:R]->(b) |+| (d)-[:R]->(m))",
+    ] {
+        for union in ["|", "|+|"] {
+            for patterns in [
+                format!("MATCH {side} {union} (d)-[:S]->(a)"),
+                format!("MATCH (d)-[:S]->(a) {union} {side}"),
+                format!("MATCH {side} {union} (d)-[:S]->(a) {union} (d)-[:S]->(c)"),
+                format!("MATCH ({side} {union} (d)-[:S]->(a))"),
+                format!("MATCH (y:P {{k: 1}}) OPTIONAL MATCH {side} {union} (d)-[:S]->(a)"),
+            ] {
+                for end in [
+                    "RETURN size(COLLECT_LIST(a.k)) AS n, count(*) AS c",
+                    "DETACH DELETE d",
+                ] {
+                    // The `d` of a repeated part is a list, which no `DELETE` takes
+                    if side.ends_with("{1,2}") && end.starts_with("DETACH") {
+                        continue;
+                    }
+                    let query = format!("{patterns} {end}");
+                    let other_name = run(&query.replace('#', "z"));
+                    assert_eq!(run(&query.replace('#', "a")), other_name, "`{query}`");
+                    results.insert(format!("{other_name:?}"));
+                }
+            }
+        }
+    }
+    assert!(results.len() > 5, "{results:?}");
+}
+
+/// A name of the rows before the `MATCH` is that variable in the subquery of a side, whatever
+/// another side binds, and what a side reads of another one is no variable of it.
+#[test]
+fn a_subquery_in_one_side_of_a_union_reads_the_row_and_nothing_of_another_side() {
+    for (condition, left) in [
+        ("EXISTS { MATCH (d)-[:R]->(a) }", &[1, 3, 4][..]),
+        ("NOT EXISTS { MATCH (d)-[:R]->(a) }", &[2, 3, 4]),
+    ] {
+        for side in [
+            format!("(d WHERE {condition})-[:R]->(b)"),
+            format!("((d)-[:R]->(b) WHERE {condition})"),
+        ] {
+            for patterns in [
+                format!("{side} | (d)-[:S]->(a)"),
+                format!("(d)-[:S]->(a) |+| {side}"),
+            ] {
+                let db = odd_and_even();
+                let query = format!("MATCH (a:P {{k: 3}}) MATCH {patterns} DETACH DELETE d");
+                rows(&db, "gql", &query);
+                let expected: Vec<_> = left.iter().map(|&k| vec![Value::Int64(k)]).collect();
+                let kept = rows(&db, "gql", "MATCH (n) RETURN n.k AS k ORDER BY k");
+                assert_eq!(kept, expected, "`{query}`");
+            }
+        }
+    }
+    let db = odd_and_even();
+    let refused = |patterns: &str, code: &str| {
         for end in ["RETURN d.k", "DETACH DELETE d"] {
             let query = format!("MATCH {patterns} {end}");
             let error = db.execute(&query).expect_err(&query).to_string();
             assert!(
-                says.iter().all(|text| error.contains(text)),
+                error.contains(code) && error.contains("'a'"),
                 "`{query}`: {error}"
             );
         }
     };
-    let in_a_subquery = ["GRAFEO-Q002", "names 'a', which only another side binds"];
-    for side in [
-        "(d WHERE EXISTS { MATCH (a:P) })-[:R]->(b)",
-        "(d)-[:R]->(b WHERE NOT EXISTS { MATCH (a:P) })",
-        "(d)-[:R WHERE COUNT { MATCH (a:P) } > 0]->(b)",
-        "(d WHERE VALUE { MATCH (a:P) RETURN count(*) } > 0)-[:R]->(b)",
-        "(d {k: COUNT { MATCH (a:P) }})-[:R]->(b)",
-        "((d)-[:R]->(b) WHERE EXISTS { MATCH (a:P) })",
-        "((d)-[:R]->(b) WHERE a.k IS NULL AND EXISTS { MATCH (a:P) })",
-        "((d WHERE EXISTS { MATCH (a:P) })-[:R]->(b)){1,2}",
-        "((d)-[:R]->(b) WHERE EXISTS { MATCH (a:P) }){1,2}",
-        "((d WHERE EXISTS { MATCH (a:P) })-[:R]->(m)-[:R]->(b)){1,2}",
-        // The other side of a union around this one
-        "((d WHERE EXISTS { MATCH (a:P) })-[:R]->(b) |+| (d)-[:R]->(m))",
-    ] {
-        for patterns in both_ways(side) {
-            refused(&patterns, in_a_subquery);
-        }
-    }
-    let inner = format!("(d WHERE EXISTS {{ MATCH (a:P) }})-[:R]->(b) |+| {other}");
-    refused(&format!("({inner})"), in_a_subquery);
-    refused(&format!("({inner}){{1,1}}"), in_a_subquery);
-    // What the MATCH binds beside the union, too, is an element the condition may name
-    refused(
-        &format!("{inner}, (a)<-[:S]-(c)"),
-        ["GRAFEO-Q004", "reads 'a'"],
-    );
     for side in [
         "(d WHERE a.k IS NULL)-[:R]->(b)",
         "(d {k: a.k})-[:R]->(b)",
         "((d WHERE a.k IS NULL)-[:R]->(b))",
+        "(d WHERE EXISTS { MATCH (x:P) WHERE x.k = a.k })-[:R]->(b)",
+        "(d WHERE NOT EXISTS { MATCH (d)-[:R]->(x WHERE x.k = a.k) })-[:R]->(b)",
+        "((d)-[:R]->(b) WHERE EXISTS { MATCH (x:P) WHERE x.k = a.k })",
     ] {
-        for patterns in both_ways(side) {
-            refused(&patterns, ["GRAFEO-Q002", "'a'"]);
+        for union in ["|", "|+|"] {
+            refused(&format!("{side} {union} (d)-[:S]->(a)"), "GRAFEO-Q002");
+            refused(&format!("(d)-[:S]->(a) {union} {side}"), "GRAFEO-Q002");
         }
     }
+    // What the MATCH binds beside the union, too, is an element the condition may name
+    refused(
+        "(d WHERE EXISTS { MATCH (a:P) })-[:R]->(b) |+| (d)-[:S]->(a), (a)<-[:S]-(c)",
+        "GRAFEO-Q004",
+    );
     assert_eq!(
         rows(&db, "gql", "MATCH (n) RETURN count(*) AS c"),
         [[Value::Int64(4)]]

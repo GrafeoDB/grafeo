@@ -17,13 +17,13 @@ use super::common::{
     call_imports, check_branch_columns, collect_expression_variables, combine_with_and,
     comma_part_join_variables, comma_part_reads_earlier_rows, concatenation, condition_reads,
     every_edge_matches, expand_subquery_return_star, grouped_subquery_reads, has_all_labels,
-    is_aggregate_function, is_binary_set_function, join_and_conjuncts, no_result, optional_join,
-    push_set_property, split_conjuncts, subquery_reads, with_imports, wrap_distinct, wrap_filter,
-    wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    is_aggregate_function, is_binary_set_function, join_and_conjuncts, no_result, on_checked_rows,
+    optional_join, push_set_property, split_conjuncts, subquery_reads, with_imports, wrap_distinct,
+    wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::pattern_conditions::PatternConditions;
 use crate::query::group_variables;
-use crate::query::optimizer::cannot_raise;
+use crate::query::optimizer::{bound_names, cannot_raise};
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
     CallProcedureOp, Callee, CountExpr, CreateElement, CreateOp, DeleteOp, DistinctColumns,
@@ -918,8 +918,10 @@ impl GqlTranslator {
 
     fn translate_query(&self, query: &ast::QueryStatement) -> Result<LogicalPlan> {
         self.within_bare_call(false, || {
-            self.row_names
-                .in_subquery(|| self.translate_query_from(query, LogicalOperator::Empty))
+            self.call_imports.outside(|| {
+                self.row_names
+                    .in_subquery(|| self.translate_query_from(query, LogicalOperator::Empty))
+            })
         })
     }
 
@@ -1029,8 +1031,14 @@ impl GqlTranslator {
                 let sort_scope = self.sort_scope.take();
                 let mut handed_on = None;
                 match clause {
+                    ast::QueryClause::Match(match_clause) if match_clause.optional => {
+                        plan = self.translate_optional_match(match_clause, plan)?;
+                    }
                     ast::QueryClause::Match(match_clause) => {
-                        plan = self.translate_match_clause(match_clause, plan)?;
+                        let rows = (!matches!(plan, LogicalOperator::Empty)).then_some(plan);
+                        plan = (self.call_imports).matching(rows, &self.call_scope, |rows| {
+                            self.translate_match_with_input(match_clause, rows)
+                        })?;
                     }
                     ast::QueryClause::Unwind(unwind_clause)
                     | ast::QueryClause::For(unwind_clause) => {
@@ -1856,7 +1864,7 @@ impl GqlTranslator {
         // subquery's `WITH *` included (none when they are not known here)
         let mut input_vars = initial_input
             .as_ref()
-            .and_then(|input| input.bound_variables(self.call_scope.borrow().as_ref()))
+            .and_then(|input| bound_names(input, self.call_scope.borrow().as_ref()))
             .unwrap_or_default();
         let mut plan = self.free_path_names(match_clause, initial_input, &mut input_vars);
         pattern::check_subpath_names(match_clause, || Some(input_vars.clone()))?;
@@ -2515,7 +2523,7 @@ impl GqlTranslator {
         };
         // The outer row's variables: what a `RETURN *` of the subquery leaves
         // out, and the scope of a CALL nested in it.
-        let outer_names = outer.bound_variables(self.call_scope.borrow().as_ref());
+        let outer_names = bound_names(&outer, self.call_scope.borrow().as_ref());
         let enclosing = self.call_scope.replace(outer_names.clone());
         let imports = call_imports(&shared_variables, outer_names.as_ref());
         let compared = combined.iter().any(|(op, _)| {
@@ -2529,7 +2537,7 @@ impl GqlTranslator {
         let translate_part = |part: &ast::QueryStatement| -> Result<LogicalOperator> {
             let plan = self
                 .within_bare_call(scope.is_none(), || {
-                    self.call_imports.within(imports.clone(), || {
+                    self.call_imports.within(imports.clone(), Some(&outer), || {
                         self.row_names
                             .in_call(|| self.translate_query_from(part, input.clone()))
                     })
@@ -2651,7 +2659,15 @@ impl GqlTranslator {
             return optional_join(rows, matches?, self.call_scope.borrow().as_ref());
         }
         let plan = self.for_each_row(Some(rows), |start, bound| {
-            let mut plan = self.translate_match_with_input(clause, start.cloned())?;
+            let mut plan = match start.cloned() {
+                Some(start) => on_checked_rows(
+                    start,
+                    &self.call_scope,
+                    &plan::PatternElements::default(),
+                    |start| self.translate_match_with_input(clause, start),
+                ),
+                None => self.translate_match_with_input(clause, None),
+            }?;
             crate::query::limits::check_partial_plan_depth(&mut plan)?;
             let holds = plan.bound_variables(self.call_scope.borrow().as_ref());
             let mut names: Vec<String> = Vec::new();

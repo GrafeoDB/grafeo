@@ -5141,6 +5141,27 @@ case("HJ101", "MATCH (d:Person) RETURN d.name AS n, COUNT { MATCH (c), ((x WHERE
 # A sort key that is not returned, with a LIMIT, is read before the items (#890); the rows are those of 0.6.4
 case("HJ102", "MATCH (p:Person) RETURN p.name AS name ORDER BY p.age, p.name LIMIT 2")
 case("HJ103", "MATCH (p:Person) RETURN p.name ORDER BY p.age DESC, p.name SKIP 1 LIMIT 2")
+# A name of the row that holds no node where a subquery's pattern uses it as one: an error (0.6.5;
+#     it matched nothing). A plain MATCH of it (HJ109) finds nothing (it kept the row). HJ107 and
+#     HJ108 are what to write for a list of nodes and other items, right before too
+case("HJ104", "MATCH (p:Person) LET d = p.age RETURN p.name AS n, EXISTS { MATCH (d:Person) } AS e ORDER BY n", GQL)
+case("HJ105", "MATCH (p:Person) WITH p, p.age AS d WHERE NOT EXISTS { MATCH (d)-[]->() WHERE d.name = 'Gus' } RETURN p.name AS n ORDER BY n")
+case("HJ106", "MATCH (p:Person) UNWIND [p, 5] AS x WITH x WHERE EXISTS { MATCH (x:Person) } RETURN x.name AS n ORDER BY n")
+case("HJ107", "MATCH (p:Person) UNWIND [p, 5] AS x WITH x WHERE x:Person RETURN x.name AS n ORDER BY n")
+case("HJ108", "MATCH (p:Person) UNWIND [p, 5] AS x WITH x WHERE x IS TYPED INTEGER OR (NOT x IS TYPED INTEGER AND EXISTS { MATCH (x)-[]->()-[]->() }) RETURN count(*) AS n", GQL)
+case("HJ109", "MATCH (p:Person) WITH p, p.age AS d MATCH (d) RETURN p.name AS n ORDER BY n")
+# The same names where a condition or an import keeps the value from the pattern: right before too
+case("HJ110", "MATCH (p:Person) UNWIND [p, 5] AS x MATCH (x {name: 'Alix'}) RETURN x.name AS n")
+case("HJ111", "MATCH (p:Person) UNWIND [p, 5] AS x CALL { WITH x WITH x WHERE x:Person MATCH (x)-[]->(y) RETURN y.name AS m } RETURN x.name AS n, m ORDER BY n, m", CYPHER)
+case("HJ112", "MATCH (p:Person) FOR x IN [p, 5] CALL (x) { FILTER NOT x IS TYPED INTEGER MATCH (x)-[]->(y) RETURN y.name AS m } RETURN x.name AS n, m ORDER BY n, m", GQL)
+case("HJ113", "WITH 2 AS d CALL { WITH d RETURN 'two' AS n UNION ALL MATCH (d:Person) RETURN d.name AS n } RETURN n ORDER BY n", CYPHER)
+# A condition on another name of the row lets the value come to the pattern: an error too
+case("HJ114", "MATCH (p:Person) FOR x IN [p, 5] CALL (x, p) { FILTER p.age > 0 MATCH (x:Person) RETURN count(*) AS c } RETURN p.name AS n, c ORDER BY n, c", GQL)
+# After a call without YIELD a name used again is the same edge, and a column of the call with the name of a variable is not
+# read for it (0.6.5; every pair of edges was counted, and the label was read)
+case("HJ129", "CALL grafeo.labels() MATCH (a:Person)-[e:KNOWS]->(b) MATCH (c)-[e:KNOWS]->(d) RETURN count(*) AS c")
+case("HJ130", "MATCH (label:Person {name: 'Alix'}) CALL grafeo.labels() RETURN DISTINCT label.name AS name")
+case("HJ131", "CALL grafeo.labels() MATCH (label:Person {name: 'Alix'}) RETURN DISTINCT label.name AS name")
 
 # HS: an aggregate with the name of a grouped variable, and a quoted alias that reads like the key
 #     (0.6.5, #877; both columns had the aggregate's value). HS5 is right

@@ -953,6 +953,12 @@ impl HashJoinOperator {
         }
         let key = if self.keys == KeyMatch::Row {
             HashKey::of_row(chunk, row, key_columns)?
+        } else if let &[column] = key_columns {
+            // Most joins have one key column: read without the steps of `of_columns`.
+            let values = chunk
+                .column(column)
+                .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))?;
+            HashKey::from_column(values, row).unwrap_or(HashKey::Null)
         } else {
             HashKey::of_columns(chunk, row, key_columns, HashKey::from_value)?
         };
@@ -1228,14 +1234,16 @@ impl Operator for HashJoinOperator {
                     if self.residual.is_some() {
                         crate::execution::deadline::check()?;
                     }
-                    let mut key = self.extract_key(probe_chunk, probe_row, &self.probe_keys)?;
-                    if key.is_none() {
-                        self.keys.set_beside_vectors(true);
-                        let table = std::mem::take(&mut self.hash_table);
-                        self.hash_table = self.filed_again(table)?;
-                        key = self.extract_key(probe_chunk, probe_row, &self.probe_keys)?;
-                    }
-                    let key = key.unwrap_or(HashKey::Null);
+                    let key = match self.extract_key(probe_chunk, probe_row, &self.probe_keys)? {
+                        Some(key) => key,
+                        None => {
+                            self.keys.set_beside_vectors(true);
+                            let table = std::mem::take(&mut self.hash_table);
+                            self.hash_table = self.filed_again(table)?;
+                            self.extract_key(probe_chunk, probe_row, &self.probe_keys)?
+                                .unwrap_or(HashKey::Null)
+                        }
+                    };
                     let every_row: Vec<(usize, usize)>;
                     // A NULL value-equality key meets nothing, not even the
                     // NULL keys an outer join keeps on the build side.
@@ -2447,6 +2455,58 @@ mod tests {
         );
         assert_eq!(join(JoinType::Semi, Value::Null).unwrap(), 0);
         assert_eq!(join(JoinType::Anti, Value::Null).unwrap(), 1);
+    }
+
+    /// A null in the one key column matches nothing on either side, and a key column that a
+    /// side does not have is an error.
+    #[test]
+    fn a_join_on_one_column_with_nulls_or_without_the_column() {
+        let join = |join_type, probe_key, build_key| {
+            let side = |values: [Value; 3]| {
+                let mut rows = DataChunkBuilder::new(&[LogicalType::Any]);
+                for value in values {
+                    rows.column_mut(0).unwrap().push_value(value);
+                    rows.advance_row();
+                }
+                Box::new(MockOperator::new(vec![rows.finish()]))
+            };
+            let columns = if matches!(join_type, JoinType::Semi | JoinType::Anti) {
+                1
+            } else {
+                2
+            };
+            let mut join = HashJoinOperator::new(
+                side([Value::Int64(1), Value::Null, Value::Int64(2)]),
+                side([Value::Null, Value::Int64(1), Value::Null]),
+                vec![probe_key],
+                vec![build_key],
+                join_type,
+                vec![LogicalType::Any; columns],
+            );
+            let mut rows = Vec::new();
+            while let Some(chunk) = join.next()? {
+                for row in chunk.selected_indices() {
+                    let value = |column| chunk.column(column).unwrap().get_value(row).unwrap();
+                    rows.push((0..columns).map(value).collect::<Vec<_>>());
+                }
+            }
+            Ok::<_, OperatorError>(rows)
+        };
+        let (one, two, null) = (Value::Int64(1), Value::Int64(2), Value::Null);
+        for (join_type, expected) in [
+            (JoinType::Inner, vec![vec![one.clone(); 2]]),
+            (JoinType::Semi, vec![vec![one]]),
+            (JoinType::Anti, vec![vec![null], vec![two]]),
+        ] {
+            assert_eq!(join(join_type, 0, 0).unwrap(), expected, "{join_type:?}");
+            for (probe_key, build_key) in [(3, 0), (0, 3)] {
+                let error = join(join_type, probe_key, build_key).unwrap_err();
+                assert!(
+                    matches!(&error, OperatorError::ColumnNotFound(column) if column == "column 3"),
+                    "{join_type:?}: {error}"
+                );
+            }
+        }
     }
 
     /// A semi-join returns its probe rows in their own types.

@@ -21,7 +21,7 @@ use super::{
     LogicalOperator, Result, Value, convert_binary_op, convert_unary_op,
 };
 use crate::query::functions::check_pattern_match;
-use crate::query::plan::{BinaryOp, Callee};
+use crate::query::plan::{BinaryOp, Callee, HIDDEN_COLUMN};
 use grafeo_common::utils::error::QueryError;
 use grafeo_core::execution::operators::{FunctionGroup, InSet, UnaryFilterOp};
 use std::sync::Arc;
@@ -314,8 +314,20 @@ impl super::Planner {
                 })
             }
             LogicalExpression::ExistsSubquery(subplan) => {
-                // For EXISTS { MATCH (n)-[:TYPE]->() }: a check on n's own edges.
-                let check = self.extract_exists_pattern(subplan)?;
+                // For EXISTS { MATCH (n)-[:TYPE]->() }: a check on n's own edges. The condition on
+                // a name in a bare pattern is always true, but for a column of a call, which this
+                // check cannot read.
+                let mut pattern = subplan.as_ref();
+                while let LogicalOperator::Filter(filter) = pattern
+                    && let LogicalExpression::Unary { operand, .. } = &filter.predicate
+                    && let LogicalExpression::List(items) = operand.as_ref()
+                    && let [LogicalExpression::Variable(name)] = items.as_slice()
+                    && name.starts_with(HIDDEN_COLUMN)
+                    && !self.scalar_columns.borrow().contains(name)
+                {
+                    pattern = &filter.input;
+                }
+                let check = self.extract_exists_pattern(pattern)?;
                 Ok(FilterExpression::ExistsSubquery {
                     start_var: check.start_var,
                     end_var: check.end_var,

@@ -338,6 +338,8 @@ impl RdfExpressionPredicate {
             UnaryFilterOp::IsNull => {
                 Some(Value::Bool(self.eval_expr(operand, chunk, row).is_none()))
             }
+            // No SPARQL plan asks for a node.
+            UnaryFilterOp::IsNode => None,
             UnaryFilterOp::IsNotNull => {
                 Some(Value::Bool(self.eval_expr(operand, chunk, row).is_some()))
             }

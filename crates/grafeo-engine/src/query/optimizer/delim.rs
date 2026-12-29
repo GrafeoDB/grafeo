@@ -20,13 +20,14 @@
 
 use std::collections::HashSet;
 
+use super::cycles::calls_without_yield;
 use crate::query::limits::{MAX_PLAN_DEPTH, plan_depth};
 use crate::query::plan::{
-    BinaryOp, DelimScanOp, FilterOp, JoinOp, JoinType, LogicalExpression, LogicalOperator,
-    SubqueryJoinOp, SubquerySide, SubqueryTest, UnaryOp,
+    BinaryOp, DelimScanOp, FilterOp, HIDDEN_COLUMN, JoinOp, JoinType, LogicalExpression,
+    LogicalOperator, PatternElements, SubqueryJoinOp, SubquerySide, SubqueryTest, UnaryOp,
 };
 use crate::query::planner::lpg::subquery::{
-    expression_names, subplan_variables, visit_guarded_subqueries,
+    expression_names, names_read, subplan_variables, visit_guarded_subqueries,
 };
 
 /// `op` with each top-level `EXISTS` and `NOT EXISTS` of its filters that
@@ -96,6 +97,14 @@ fn decorrelate_filter(filter: FilterOp, marks: &mut usize, level: usize) -> Logi
     let Some(bound) = filter.input.bound_variables(None) else {
         return LogicalOperator::Filter(filter);
     };
+    let mut read = HashSet::new();
+    if calls_without_yield(&filter.input) {
+        names_read(&filter.predicate, Some(&bound), &mut read);
+    }
+    // The column of a call without `YIELD`: only a run per row reads it.
+    if !read.is_subset(&bound) {
+        return LogicalOperator::Filter(filter);
+    }
     let mut conjuncts = Vec::new();
     and_chain(filter.predicate.clone(), &mut conjuncts);
     let mut sides = Vec::new();
@@ -183,6 +192,7 @@ fn mark_exists(
                 return Ok(());
             }
             side.plan = guard_values(side.plan, guard);
+            side.guard = Some(guard.clone());
         }
         let column = mark_column(marks, bound);
         side.test = SubqueryTest::Mark(column.clone());
@@ -244,7 +254,10 @@ fn delim_join_of(
     if subplan.has_mutations() || holds_triples(subplan) || answered_by_edge_check(subplan, bound) {
         return None;
     }
-    let names = subplan_variables(subplan)?;
+    // Only a run per row reads the column of a call without `YIELD`, which may stand around this
+    // body.
+    let names = subplan_variables(subplan)
+        .filter(|names| !names.iter().any(|name| name.starts_with(HIDDEN_COLUMN)))?;
     let mut shared: Vec<String> = names
         .into_iter()
         .filter(|name| bound.contains(name))
@@ -269,6 +282,8 @@ fn delim_join_of(
         .then_some(SubquerySide {
             plan: rewritten,
             shared,
+            elements: PatternElements::of(subplan),
+            guard: None,
             test,
         })
 }
@@ -403,7 +418,11 @@ fn replace_in(
                 }),
                 // No edge leaves a null; a node alone must be one.
                 None if followed == Some(scan.variable.as_str()) => start,
-                None => super::cycles::not_null(LogicalExpression::Variable(scan.variable), start),
+                None => super::cycles::passing(
+                    UnaryOp::IsNode,
+                    LogicalExpression::Variable(scan.variable),
+                    start,
+                ),
             }
         }
         LogicalOperator::Expand(mut expand) => {

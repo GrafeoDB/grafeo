@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
 
+use super::cycles::calls_without_yield;
 use super::delim::holds_triples;
 use super::{any_operator, cannot_raise};
 use crate::query::plan::{
@@ -235,7 +236,7 @@ fn below_conditions(
 }
 
 /// Those of `names` that a filter waits for and `input` does not bind: none when what it binds is
-/// not known.
+/// not known, as below a call without `YIELD`, whose column the filter may read.
 fn names_first_bound<'a>(
     names: impl IntoIterator<Item = &'a String>,
     input: &LogicalOperator,
@@ -248,7 +249,7 @@ fn names_first_bound<'a>(
         .cloned()
         .collect();
     if !names.is_empty() {
-        match input.bound_variables(row.names) {
+        match (input.bound_variables(row.names)).filter(|_| !calls_without_yield(input)) {
             Some(bound) => names.retain(|name| !bound.contains(name)),
             None => names.clear(),
         }

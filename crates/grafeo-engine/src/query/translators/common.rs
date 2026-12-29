@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 use crate::query::plan::AggregateFunction;
+#[cfg(any(feature = "gql", feature = "cypher"))]
+use crate::query::plan::PatternElements;
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 use crate::query::plan::{
     BinaryOp, EagerOp, JoinOp, JoinType, LeftJoinOp, ListPredicateKind, LoadDataOp,
@@ -33,7 +35,7 @@ use crate::query::plan::{DistinctColumns, DistinctOp};
 use crate::query::plan::{ReturnItem, ReturnOp};
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) use crate::query::planner::lpg::subquery::subquery_reads;
-#[cfg(any(feature = "gql", feature = "cypher"))]
+#[cfg(any(feature = "gql", feature = "cypher", test))]
 use crate::query::planner::lpg::subquery::{names_in_subqueries, unbound_reads};
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 use grafeo_common::types::Value;
@@ -198,18 +200,56 @@ pub(super) fn claim_merge_pattern(
 /// the name a variable of the body, and no longer an import.
 #[derive(Debug, Default)]
 #[cfg(any(feature = "gql", feature = "cypher"))]
-pub(crate) struct CallImports(RefCell<Vec<String>>);
+pub(crate) struct CallImports {
+    pub(crate) names: RefCell<Vec<String>>,
+    /// In the body of a `CALL`, the imports that the rows around it have matched.
+    matched: RefCell<Option<PatternElements>>,
+}
 
 #[cfg(any(feature = "gql", feature = "cypher"))]
 impl CallImports {
     /// Runs `translate` with `imports` as the imports of the body it
     /// translates, and puts back the imports of the enclosing body
     /// afterwards.
-    pub(crate) fn within<T>(&self, imports: Vec<String>, translate: impl FnOnce() -> T) -> T {
-        let enclosing = self.0.replace(imports);
+    pub(crate) fn within<T>(
+        &self,
+        imports: Vec<String>,
+        outer: Option<&LogicalOperator>,
+        translate: impl FnOnce() -> T,
+    ) -> T {
+        let matched = outer.map_or_else(PatternElements::default, |outer| {
+            PatternElements::matched_in(outer, &imports)
+        });
+        let enclosing = self.names.replace(imports);
+        let outside = self.matched.replace(Some(matched));
         let translated = translate();
-        self.0.replace(enclosing);
+        self.names.replace(enclosing);
+        self.matched.replace(outside);
         translated
+    }
+
+    /// Runs `translate` for a subquery that is no `CALL`: its rows are checked before it runs.
+    #[cfg(feature = "gql")]
+    pub(crate) fn outside<T>(&self, translate: impl FnOnce() -> T) -> T {
+        let enclosing = self.matched.take();
+        let translated = translate();
+        self.matched.replace(enclosing);
+        translated
+    }
+
+    /// Runs `translate`, which puts a `MATCH` on the rows of `input`. In the body of a `CALL`
+    /// they are checked (see [`on_checked_rows`]).
+    pub(crate) fn matching(
+        &self,
+        input: Option<LogicalOperator>,
+        row: &RefCell<Option<HashSet<String>>>,
+        translate: impl FnOnce(Option<LogicalOperator>) -> Result<LogicalOperator>,
+    ) -> Result<LogicalOperator> {
+        let matched = self.matched.borrow().clone();
+        match (input, matched) {
+            (Some(input), Some(matched)) => on_checked_rows(input, row, &matched, translate),
+            (input, _) => translate(input),
+        }
     }
 
     /// The imports a `WITH` that passes on `projected` leaves out, which it
@@ -217,7 +257,7 @@ impl CallImports {
     /// the variable of that name itself (`WITH a`, `WITH a AS a`). An import
     /// the `WITH` binds to something else stops being one.
     pub(crate) fn left_out(&self, projected: &[(String, bool)]) -> Vec<String> {
-        let mut imports = self.0.borrow_mut();
+        let mut imports = self.names.borrow_mut();
         imports.retain(|import| {
             projected
                 .iter()
@@ -234,13 +274,67 @@ impl CallImports {
     /// (`UNWIND`, `FOR`, `LET`, a path of a bare GQL `CALL`), as a `WITH` item
     /// does.
     pub(crate) fn end(&self, name: &str) {
-        self.0.borrow_mut().retain(|import| import != name);
+        (self.names.borrow_mut()).retain(|import| import != name);
+    }
+
+    /// Notes `names`, which a clause of the body reads as its own, beside the mark for the columns
+    /// of a CALL without YIELD (see [`HIDDEN_COLUMN`]): once a WITH leaves such a name out, it is
+    /// not the column again.
+    #[cfg(feature = "cypher")]
+    pub(crate) fn hide(&self, names: &HashSet<String>) {
+        if self.contains(&format!("{HIDDEN_COLUMN}\u{2}")) {
+            let mut imports = self.names.borrow_mut();
+            let own = |name: &&String| !(name.starts_with(HIDDEN_COLUMN) || imports.contains(name));
+            let noted =
+                (names.iter().filter(own)).map(|name| format!("{HIDDEN_COLUMN}\u{1}{name}"));
+            let new: BTreeSet<_> = noted.filter(|name| !imports.contains(name)).collect();
+            imports.extend(new);
+        }
     }
 
     /// Whether `name` is an import of the body being translated.
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.0.borrow().iter().any(|import| import == name)
+        (self.names.borrow().iter()).any(|import| import == name)
     }
+}
+
+/// Runs `translate`, which puts a clause on the rows of `input`, with each of these rows checked
+/// to hold an element or a null where the clause uses a name as a node or an edge: a value there
+/// is an error, however little of the clause would come to it. A name that a clause before it has
+/// matched needs no check. `row` has the names of the row that a `CALL` around it runs for, and
+/// `matched` those that are matched there.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn on_checked_rows(
+    input: LogicalOperator,
+    row: &RefCell<Option<HashSet<String>>>,
+    matched: &PatternElements,
+    translate: impl FnOnce(Option<LogicalOperator>) -> Result<LogicalOperator>,
+) -> Result<LogicalOperator> {
+    /// Gives the check without names that `op` starts from the names of the clause.
+    fn fill(
+        op: LogicalOperator,
+        clause: &PatternElements,
+        row: Option<&HashSet<String>>,
+        matched: &PatternElements,
+    ) -> LogicalOperator {
+        match op {
+            LogicalOperator::Filter(filter)
+                if PatternElements::checked_by(&filter.predicate)
+                    .is_some_and(|names| names.is_empty()) =>
+            {
+                let unproven = clause.clone().unproven_in(&filter.input, row, matched);
+                if unproven.is_empty() {
+                    *filter.input
+                } else {
+                    unproven.check(*filter.input)
+                }
+            }
+            op => op.map_children(|child| fill(child, clause, row, matched)),
+        }
+    }
+    let plan = translate(Some(PatternElements::default().check(input)))?;
+    let clause = PatternElements::of(&plan);
+    Ok(fill(plan, &clause, row.borrow().as_ref(), matched))
 }
 
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq"))]
@@ -722,6 +816,7 @@ pub(crate) fn call_imports(
 ) -> Vec<String> {
     if shared_variables.iter().any(|name| name == "*") {
         let mut names: Vec<String> = outer.into_iter().flatten().cloned().collect();
+        names.retain(|name| !name.starts_with(HIDDEN_COLUMN));
         names.sort_unstable();
         return names;
     }
@@ -897,7 +992,7 @@ pub(crate) fn sort_keeping_input(
         with_input(&plan).and_then(|input| input.bound_variables(None))
     };
     let whole_input = !known || bound.is_none();
-    named.retain(|name| bound.as_ref().is_some_and(|bound| bound.contains(name)));
+    named.retain(|name| name.starts_with(HIDDEN_COLUMN) || bound.iter().any(|b| b.contains(name)));
     if let LogicalOperator::Filter(filter) = &plan
         && named.iter().any(|name| !read.contains(name))
     {
@@ -2187,7 +2282,8 @@ pub(crate) struct ClassifiedPredicates {
     /// filter on the right input of the LeftJoin.
     pub right_filters: Vec<LogicalExpression>,
     /// Conjuncts that read a variable only the left side binds, and those
-    /// with a subquery whose reads are not known here: conditions of the
+    /// with a subquery whose reads are not known here, or that reads a name of
+    /// neither side (a column of a `CALL` without `YIELD`): conditions of the
     /// LeftJoin, which decide the matches of each left row before a row
     /// without one keeps nulls (one with a subquery runs per left row, see
     /// `Planner::plan_left_join`).
@@ -2231,6 +2327,8 @@ pub(crate) fn classify_optional_predicates(
                 .iter()
                 .chain(&read)
                 .any(|v| left_vars.contains(v) && !right_vars.contains(v))
+            && names_in_subqueries(&conjunct, &unbound_reads)
+                .is_some_and(|free| free.is_subset(&(left_vars | right_vars)))
         {
             right_filters.push(conjunct);
         } else if has_subquery(&conjunct) || has_left_only_var {
@@ -2255,7 +2353,7 @@ pub(crate) fn classify_optional_predicates(
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 pub(crate) use crate::query::plan::has_subquery;
 #[cfg(any(feature = "gql", feature = "cypher"))]
-use crate::query::planner::lpg::subquery::expression_names;
+use crate::query::{plan::HIDDEN_COLUMN, planner::lpg::subquery::expression_names};
 
 /// Collects all variables produced by a logical operator's subtree.
 #[cfg(any(feature = "gql", feature = "cypher", test))]

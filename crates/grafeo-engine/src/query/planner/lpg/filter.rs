@@ -52,9 +52,9 @@ use super::{
     NodeScanOp, Operator, PhysicalJoinType, RangeScanOperator, Result, UnaryOp, Value, common,
 };
 use crate::query::optimizer::{close_cycles, holds_conditions, names_each_once, place_conditions};
-use crate::query::plan::PushdownHint;
 #[cfg(feature = "vector-index")]
 use crate::query::plan::{BuiltinFunction, Callee};
+use crate::query::plan::{PatternElements, PushdownHint};
 
 /// A route [`plan_filter`](super::Planner::plan_filter) builds a filter by, with what its
 /// guard found that the build reads (see [`filter_route`]). The
@@ -395,6 +395,13 @@ impl super::Planner {
         // other: a scan below another operator under it (an expand, a second filter) feeds rows
         // that may still be dropped, so it reads them all.
         let limit = self.limit_hint.take();
+        if let Some(elements) = PatternElements::checked_by(&filter.predicate) {
+            let (rows, columns) = self.plan_operator(&filter.input)?;
+            return Ok((
+                self.check_elements(rows, &columns, &elements, None)?,
+                columns,
+            ));
+        }
         let checked = super::seek::checked_scan(filter);
         let Ok(mut route) = filter_route(self, filter, checked.as_ref(), None);
         // A hop that knows its target: this filter stays over it and decides. The subquery
@@ -894,6 +901,7 @@ impl super::Planner {
                 place_conditions(subquery.clone(), Some(row))
             });
             let subquery = placed.as_ref().unwrap_or(subquery);
+            let elements = PatternElements::of(subquery);
             // A body that comes back to a node of its own (`(n)<--()-->(n)`).
             let closed =
                 (!names_each_once(subquery)).then(|| close_cycles(subquery.clone(), &columns).0);
@@ -919,6 +927,7 @@ impl super::Planner {
             };
             let schema = self.derive_schema_from_columns(&columns);
             steps.add(false, |rows| {
+                let rows = self.check_elements(rows, &columns, &elements, None)?;
                 Ok::<Box<dyn Operator>, Error>(Box::new(HashJoinOperator::new(
                     rows, subquery, probe_keys, build_keys, join_type, schema,
                 )))
@@ -2687,7 +2696,7 @@ impl super::Planner {
 
 /// What a variable is bound to, as far as zone-map pruning can prove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BindingKind {
+pub(crate) enum BindingKind {
     Node,
     Edge,
 }
@@ -2700,7 +2709,7 @@ pub(super) enum BindingKind {
 /// anything below a mutation, because values written earlier in the query are
 /// not in the store's zone maps when the plan is built. Callers must treat
 /// `None` as "do not prune".
-pub(super) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
+pub(crate) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
     match op {
         LogicalOperator::NodeScan(scan) => {
             if scan.variable == variable {

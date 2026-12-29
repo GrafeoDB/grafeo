@@ -684,6 +684,8 @@ pub(crate) fn expression_to_string(expr: &LogicalExpression) -> String {
                 UnaryOp::Pos => format!("+{inner}"),
                 UnaryOp::IsNull => format!("{inner} IS NULL"),
                 UnaryOp::IsNotNull => format!("{inner} IS NOT NULL"),
+                UnaryOp::IsNode => format!("{inner} IS NODE"),
+                UnaryOp::HoldsElements => format!("HOLDS ELEMENTS {inner}"),
             }
         }
         LogicalExpression::Labels(variable) => format!("labels({variable})"),

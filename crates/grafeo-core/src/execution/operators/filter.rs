@@ -62,6 +62,23 @@ fn node_record_id(value: &Value) -> Option<NodeId> {
     }
 }
 
+/// The selected rows of `chunk` that pass `test`, or its first error.
+fn rows_that_pass(
+    chunk: &DataChunk,
+    mut test: impl FnMut(usize) -> Result<bool, OperatorError>,
+) -> Result<SelectionVector, OperatorError> {
+    let Some(existing) = chunk.selection() else {
+        return SelectionVector::try_from_predicate(chunk.total_row_count(), test);
+    };
+    let mut passed = SelectionVector::new_empty();
+    for row in existing.iter() {
+        if test(row)? {
+            passed.push(row);
+        }
+    }
+    Ok(passed)
+}
+
 /// A predicate for filtering rows.
 pub trait Predicate: Send + Sync {
     /// Evaluates the predicate for a single row: whether the row passes.
@@ -84,20 +101,7 @@ pub trait Predicate: Send + Sync {
     /// The first error of evaluating the chunk's rows or reading a batch from
     /// the store.
     fn evaluate_batch(&self, chunk: &DataChunk) -> Result<SelectionVector, OperatorError> {
-        if let Some(existing) = chunk.selection() {
-            let mut sel = SelectionVector::new_empty();
-            for pos in 0..existing.len() {
-                if let Some(row) = existing.get(pos)
-                    && self.evaluate(chunk, row)?
-                {
-                    sel.push(row);
-                }
-            }
-            Ok(sel)
-        } else {
-            let count = chunk.total_row_count();
-            SelectionVector::try_from_predicate(count, |row| self.evaluate(chunk, row))
-        }
+        rows_that_pass(chunk, |row| self.evaluate(chunk, row))
     }
 
     /// Returns `false` if zone map proves no rows in this chunk can match.
@@ -1275,6 +1279,8 @@ pub enum UnaryFilterOp {
     IsNull,
     /// IS NOT NULL.
     IsNotNull,
+    /// Whether a variable holds a node. Never raises; false on a null.
+    IsNode,
     /// Numeric negation.
     Neg,
     /// Unary plus: a number as it is; anything else, as for negation, is
@@ -2001,6 +2007,10 @@ impl ExpressionPredicate {
                 };
                 self.binary_values(&left_val, *op, &right_val)
             }
+            FilterExpression::Unary {
+                op: UnaryFilterOp::IsNode,
+                operand,
+            } => Some(Value::Bool(self.node_id_of(operand, chunk, row).is_some())),
             FilterExpression::Unary { op, operand } => {
                 let val = self.eval_expr(operand, chunk, row);
                 self.eval_unary_op(*op, val)
@@ -5161,6 +5171,8 @@ impl ExpressionPredicate {
             UnaryFilterOp::IsNotNull => Some(Value::Bool(
                 val.is_some() && !matches!(val, Some(Value::Null)),
             )),
+            // Asked of the variable, not of its value.
+            UnaryFilterOp::IsNode => None,
             UnaryFilterOp::Neg => match val? {
                 Value::Int64(i) => match i.checked_neg() {
                     Some(negated) => Some(Value::Int64(negated)),
@@ -5801,24 +5813,20 @@ impl Predicate for ExpressionPredicate {
         if row_count == 0 {
             return Ok(SelectionVector::new_empty());
         }
+        // The column says which rows hold a node, without a value for each.
+        if let FilterExpression::Unary {
+            op: UnaryFilterOp::IsNode,
+            operand,
+        } = &self.expression
+            && let FilterExpression::Variable(name) = operand.as_ref()
+            && let Some(column) = (self.variable_columns.get(name)).and_then(|&at| chunk.column(at))
+        {
+            return rows_that_pass(chunk, |row| Ok(column.get_node_id(row).is_some()));
+        }
         // Single-row chunks and predicates with no unconditional entity
         // property reads avoid any batch setup overhead.
         if row_count == 1 || self.batch_plan.is_empty() {
-            return if let Some(existing) = chunk.selection() {
-                let mut sel = SelectionVector::new_empty();
-                for pos in 0..existing.len() {
-                    if let Some(row) = existing.get(pos)
-                        && self.evaluate(chunk, row)?
-                    {
-                        sel.push(row);
-                    }
-                }
-                Ok(sel)
-            } else {
-                SelectionVector::try_from_predicate(chunk.total_row_count(), |row| {
-                    self.evaluate(chunk, row)
-                })
-            };
+            return rows_that_pass(chunk, |row| self.evaluate(chunk, row));
         }
 
         let mut scratch = self.batch_scratch.lock();
@@ -7881,6 +7889,44 @@ mod tests {
         let chunk = builder.finish();
         let result = pred.eval_at(&chunk, 0).unwrap();
         assert_eq!(result, Some(Value::Bool(true)));
+    }
+
+    /// Among a node, an edge with the same id, an integer, a null and another node, `IsNode`
+    /// passes the nodes: a row at a time and a chunk at a time, with a selection and without.
+    #[test]
+    fn is_node_passes_the_nodes_of_a_mixed_column() {
+        use crate::graph::rowgroup::RowGroupStore;
+
+        let predicate = ExpressionPredicate::new(
+            unary(
+                UnaryFilterOp::IsNode,
+                FilterExpression::Variable("x".to_string()),
+            ),
+            HashMap::from([("x".to_string(), 0)]),
+            Arc::new(RowGroupStore::new()),
+            ReadView::latest(),
+        );
+        let mut column = ValueVector::with_type(LogicalType::Any);
+        for value in [
+            Value::NodeRef(NodeId::new(3)),
+            Value::EdgeRef(EdgeId::new(3)),
+            Value::Int64(3),
+            Value::Null,
+            Value::NodeRef(NodeId::new(4)),
+        ] {
+            column.push_value(value);
+        }
+        let mut chunk = DataChunk::new(vec![column]);
+        let passed = |chunk: &DataChunk| -> Vec<usize> {
+            predicate.evaluate_batch(chunk).unwrap().iter().collect()
+        };
+        assert_eq!(passed(&chunk), [0, 4]);
+        for row in 0..5 {
+            let alone = predicate.evaluate(&chunk, row).unwrap();
+            assert_eq!(alone, [0, 4].contains(&row), "row {row}");
+        }
+        chunk.set_selection(SelectionVector::from_predicate(5, |row| row > 0));
+        assert_eq!(passed(&chunk), [4]);
     }
 
     // === STARTS WITH / ENDS WITH / CONTAINS ===

@@ -9,9 +9,10 @@
 
 use crate::query::plan::{AggregateFunction, BuiltinFunction, Callee, JOINED_PATH, NamedGraph};
 use crate::query::plan::{
-    BinaryOp, CreateElement, ExpandOp, FilterOp, LogicalExpression, LogicalOperator, LogicalPlan,
-    NodeScanOp, Projection, ReturnItem, ReturnOp, TripleScanOp, UnaryOp,
+    BinaryOp, CreateElement, ExpandOp, FilterOp, HIDDEN_COLUMN, LogicalExpression, LogicalOperator,
+    LogicalPlan, NodeScanOp, Projection, ReturnItem, ReturnOp, TripleScanOp, UnaryOp,
 };
+use crate::query::plan::{PatternElements, has_subquery, subqueries};
 use crate::query::planner::lpg::subquery::{names_given, unbound_reads};
 use grafeo_common::types::LogicalType;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
@@ -180,6 +181,11 @@ fn undefined_variable_error(variable: &str, context: &BindingContext, suffix: &s
         Some(suggestion) => error.with_hint(format_suggestion(suggestion)),
         None => error,
     })
+}
+
+/// Whether `name` is a plain word, as no name the translators make is.
+pub(crate) fn is_a_word(name: &str) -> bool {
+    name.starts_with(char::is_alphabetic) && name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
 /// The parts of a subquery body joined by `UNION` (under the `DISTINCT` of
@@ -421,9 +427,11 @@ impl Binder {
     }
 
     /// Refuses an alias of `given` that a subquery of the clause's items reads, whose names are the
-    /// ones after `start` in `read_by_subqueries`, unless the clause's input has that name.
+    /// ones after `start` in `read_by_subqueries`, unless the clause's `input` has that name, or
+    /// may have it: a `CALL` without `YIELD` does not tell its columns.
     fn check_subqueries_read_no_alias(
         &mut self,
+        input: &LogicalOperator,
         given: &[GivenVariable],
         start: usize,
     ) -> Result<()> {
@@ -433,12 +441,12 @@ impl Binder {
             .map(|variable| &variable.info.name)
             .find(|name| read.contains(*name) && !self.context.contains(name))
         {
-            Some(name) => Err(undefined_variable_error(
+            Some(name) if names_given(input, &mut HashSet::new()) => Err(undefined_variable_error(
                 name,
                 &self.context,
                 " in subquery",
             )),
-            None => Ok(()),
+            _ => Ok(()),
         }
     }
 
@@ -507,9 +515,7 @@ impl Binder {
         let mut names: Vec<&String> = outside.iter().collect();
         grafeo_common::utils::sorting::sort_rarely_by(&mut names, Ord::cmp);
         for name in names {
-            let is_a_word = name.starts_with(char::is_alphabetic)
-                && name.chars().all(|c| c.is_alphanumeric() || c == '_');
-            if is_a_word && !self.context.contains(name) {
+            if is_a_word(name) && !self.context.contains(name) {
                 let error = undefined_variable_error(name, &self.context, " in subquery");
                 self.unknown_in_subqueries.push((name.clone(), error));
             }
@@ -578,7 +584,7 @@ impl Binder {
                         });
                     }
                 }
-                self.check_subqueries_read_no_alias(&given, subqueries)?;
+                self.check_subqueries_read_no_alias(&project.input, &given, subqueries)?;
                 // A projection that does not pass its input through (a WITH)
                 // ends the scope of what it leaves out: its rows hold only
                 // the projected columns.
@@ -1487,6 +1493,44 @@ impl Binder {
         Ok(())
     }
 
+    /// Checks that each name the patterns of `body`, a subquery, use as a node or an edge may
+    /// hold one (see [`check_element`](Self::check_element)): of the row around it, and for the
+    /// subqueries in `body`, of `body` too.
+    fn check_elements_of(&mut self, body: &LogicalOperator) -> Result<()> {
+        let outside = self.context.clone();
+        let checked = self.bind_elements_of(body);
+        self.context = outside;
+        checked
+    }
+
+    /// Binds the names the patterns of `body` use, and checks the subqueries in it with them.
+    fn bind_elements_of(&mut self, body: &LogicalOperator) -> Result<()> {
+        let elements = PatternElements::of(body);
+        for name in &elements.nodes {
+            self.bind_element(name, Element::Node)?;
+        }
+        for name in &elements.edges {
+            self.bind_element(name, Element::Edge)?;
+        }
+        self.check_subqueries_of(body)
+    }
+
+    /// [`check_elements_of`](Self::check_elements_of) of the subqueries in the expressions of
+    /// `op` and of what is below it; not of those in a `CALL`, which has a scope of its own.
+    fn check_subqueries_of(&mut self, op: &LogicalOperator) -> Result<()> {
+        for expression in op.expressions() {
+            if has_subquery(expression) {
+                for body in subqueries::bodies(expression) {
+                    self.check_elements_of(&body)?;
+                }
+            }
+        }
+        if let LogicalOperator::Apply(apply) = op {
+            return self.check_subqueries_of(&apply.input);
+        }
+        (op.each_child()).try_for_each(|child| self.check_subqueries_of(child))
+    }
+
     /// Binds the branches of a set operation, each in the scope the first one
     /// started from: a branch is a query of its own, so a name may be a node
     /// in one branch and an edge in the next. After the last branch the scope
@@ -1657,7 +1701,7 @@ impl Binder {
                 given.push(self.given(alias, &item.expression));
             }
         }
-        self.check_subqueries_read_no_alias(&given, subqueries)?;
+        self.check_subqueries_read_no_alias(&ret.input, &given, subqueries)?;
         // The aliases are visible to the ORDER BY above, beside the input
         for variable in given {
             self.give(variable);
@@ -1675,8 +1719,9 @@ impl Binder {
     fn validate_expression(&mut self, expr: &LogicalExpression) -> Result<()> {
         match expr {
             LogicalExpression::Variable(name) => {
-                // "*" is a wildcard marker for RETURN *, expanded by the planner
-                if name == "*" {
+                // "*" is a wildcard marker for RETURN *, expanded by the planner, which
+                // also finds the column of a call without YIELD
+                if name == "*" || name.starts_with(HIDDEN_COLUMN) {
                     return Ok(());
                 }
                 if !self.context.contains(name) && !self.context.columns.contains(name) {
@@ -1705,6 +1750,11 @@ impl Binder {
                 self.validate_expression(left)?;
                 self.validate_expression(right)
             }
+            // Its names are those of the clause above it, which are bound there.
+            LogicalExpression::Unary {
+                op: UnaryOp::HoldsElements,
+                ..
+            } => Ok(()),
             LogicalExpression::Unary { operand, .. } => self.validate_expression(operand),
             LogicalExpression::FunctionCall { args, .. }
             | LogicalExpression::SparqlCall { args, .. } => {
@@ -1794,7 +1844,9 @@ impl Binder {
             | LogicalExpression::CountSubquery(subquery)
             | LogicalExpression::ValueSubquery(subquery) => {
                 // The body is not bound: only a name of it that is an alias of
-                // the clause around it, or unknown to the statement, is refused
+                // the clause around it, or unknown to the statement, is refused,
+                // and one its patterns use as what it is not
+                self.check_elements_of(subquery)?;
                 let outside = unbound_reads(subquery).unwrap_or_default();
                 self.note_unknown_names(&outside);
                 self.read_by_subqueries.extend(outside);

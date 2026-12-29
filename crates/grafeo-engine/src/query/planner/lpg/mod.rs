@@ -110,17 +110,18 @@ pub(crate) mod seek;
 pub(crate) mod subquery;
 pub(crate) mod value_join;
 
+use crate::query::optimizer::without_call_columns;
 use crate::query::plan::CallProcedureOp;
 #[cfg(feature = "text-index")]
 use crate::query::plan::TextScanOp;
 use crate::query::plan::{
     AddLabelOp, AggregateFunction as LogicalAggregateFunction, AggregateOp, AntiJoinOp, ApplyOp,
     BinaryOp, CreateEdgeOp, CreateElement, CreateNodeOp, CreateOp, DeleteOp, DistinctOp,
-    EntityKind as LogicalEntityKind, ExceptOp, ExpandDirection, ExpandOp, FilterOp,
+    EntityKind as LogicalEntityKind, ExceptOp, ExpandDirection, ExpandOp, FilterOp, HIDDEN_COLUMN,
     HorizontalAggregateOp, IntersectOp, JoinOp, JoinType, LeftJoinOp, LimitOp, LogicalExpression,
     LogicalOperator, LogicalPlan, MapCollectOp, MergeOp, MergeRelationshipOp, MultiWayJoinOp,
     NodeScanOp, OtherwiseOp, PathMode, RemoveLabelOp, ReturnOp, SetPropertyOp, ShortestPathOp,
-    SkipOp, SortOp, SortOrder, UnaryOp, UnionOp, UnwindOp,
+    SkipOp, SortOp, SortOrder, UnaryOp, UnionOp, UnwindOp, shown_name,
 };
 #[cfg(feature = "vector-index")]
 use crate::query::plan::{VectorMetric, VectorScanOp};
@@ -145,7 +146,7 @@ use grafeo_core::execution::operators::{
 };
 use grafeo_core::graph::GraphBackend;
 use grafeo_core::graph::{Direction, GraphStore};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::query::planner::common;
@@ -273,6 +274,9 @@ pub struct Planner {
     /// binds, which an anonymous edge's column name skips (a user variable
     /// `_anon_edge_0` stays the user's).
     pub(super) taken_edge_names: std::cell::RefCell<GrafeoSet<String>>,
+    /// The names the statement gives beside the columns of its `CALL`s without
+    /// `YIELD`; `None` without such a call.
+    pub(super) names_beside_calls: std::cell::RefCell<Option<HashSet<String>>>,
     /// The addresses of the operators that give the statement its result (see
     /// [`results_of`]). Empty for a body that passes its nodes on.
     results: std::cell::RefCell<Vec<usize>>,
@@ -438,6 +442,7 @@ impl Planner {
             viewing_epoch: epoch,
             anon_edge_counter: std::cell::Cell::new(0),
             taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
+            names_beside_calls: std::cell::RefCell::default(),
             results: std::cell::RefCell::new(Vec::new()),
             written_names: std::cell::RefCell::default(),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
@@ -524,6 +529,7 @@ impl Planner {
             viewing_epoch,
             anon_edge_counter: std::cell::Cell::new(0),
             taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
+            names_beside_calls: std::cell::RefCell::default(),
             results: std::cell::RefCell::new(Vec::new()),
             written_names: std::cell::RefCell::default(),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
@@ -1112,6 +1118,9 @@ impl Planner {
             if index > 0 {
                 self.set_column_kinds(before.clone());
             }
+            if (self.results.borrow()).contains(&std::ptr::from_ref(branch).addr()) {
+                self.take_names_beside_calls(branch);
+            }
             let (operator, columns) = self.with_records(branch, self.plan_operator(branch)?);
             held.push(
                 columns
@@ -1209,9 +1218,37 @@ impl Planner {
     /// makes up for anonymous edges skip, and the ones a `*` stands for.
     fn take_names(&self, logical_plan: &LogicalPlan) {
         *self.taken_edge_names.borrow_mut() = edge_names_of(&logical_plan.root);
+        self.take_names_beside_calls(&logical_plan.root);
         self.written_names
             .borrow_mut()
             .clone_from(&logical_plan.written_names);
+    }
+
+    /// Records the names `plan`, a statement or a branch of one, gives beside
+    /// the columns of its `CALL`s without `YIELD`.
+    fn take_names_beside_calls(&self, plan: &LogicalOperator) {
+        *self.names_beside_calls.borrow_mut() = without_call_columns(plan).map(|plan| {
+            let mut names = HashSet::new();
+            subquery::names_given(&plan, &mut names);
+            // A column `*` keeps its name: a plan reads a variable of that name as all of them
+            names.remove("*");
+            names
+        });
+    }
+
+    /// The columns of `CALL`s without `YIELD` in the row around a body, if `items` has the mark for
+    /// all of them, but for each `n` with its mark: the body gave that name a value itself.
+    pub(super) fn call_columns_around(&self, items: &[String]) -> Vec<String> {
+        let marked = |name: &str| items.contains(&format!("{HIDDEN_COLUMN}{name}"));
+        let row = self.correlated_row.borrow();
+        let given = self.names_beside_calls.borrow();
+        let columns = (row.iter().filter(|_| marked("\u{2}"))).flat_map(|row| &row.state.columns);
+        let of_a_call = |column: &&String| {
+            let name = column.strip_prefix(HIDDEN_COLUMN);
+            (name.is_some() || !given.iter().any(|names| names.contains(*column)))
+                && !marked(&format!("\u{1}{}", name.unwrap_or(column.as_str())))
+        };
+        columns.filter(of_a_call).cloned().collect()
     }
 
     /// Records which operators of `logical_plan` give the statement its result.
@@ -1305,19 +1342,23 @@ impl Planner {
             }
         }
         let address = std::ptr::from_ref(op).addr();
-        if !self.references.get()
+        let hidden = |column: &String| column.starts_with(HIDDEN_COLUMN);
+        if !(self.references.get() || planned.1.iter().any(hidden))
             || !self.results.borrow().contains(&address)
             || !ends_in_a_call(op)
         {
             return planned;
         }
         let (operator, columns) = planned;
+        let (kept, columns): (Vec<usize>, Vec<String>) = (columns.iter().enumerate())
+            .filter_map(|(index, column)| Some((index, shown_name(column, &columns)?.to_string())))
+            .unzip();
         for column in &columns {
             self.set_column_entity(column, None);
         }
         let operator = ProjectOperator::with_store(
             operator,
-            (0..columns.len()).map(ProjectExpr::Column).collect(),
+            kept.into_iter().map(ProjectExpr::Column).collect(),
             vec![LogicalType::Any; columns.len()],
             Arc::clone(&self.store) as Arc<dyn GraphStore>,
             self.read_view(),
@@ -1448,7 +1489,11 @@ impl Planner {
             // which flattens nothing.
             LogicalOperator::Expand(expand) => self.plan_expand(expand),
             LogicalOperator::Return(ret) => self.plan_return(ret),
-            LogicalOperator::Filter(filter) => self.plan_filter(filter),
+            LogicalOperator::Filter(filter) => {
+                let (operator, row) = self.plan_filter(filter)?;
+                self.check_names_beside_calls(&filter.predicate, &row)?;
+                Ok((operator, row))
+            }
             LogicalOperator::Project(project) => self.plan_project(project),
             LogicalOperator::Limit(limit) => self.plan_limit(limit),
             LogicalOperator::Skip(skip) => self.plan_skip(skip),
@@ -1480,14 +1525,18 @@ impl Planner {
             LogicalOperator::ShortestPath(sp) => self.plan_shortest_path(sp),
             LogicalOperator::MapCollect(mc) => self.plan_map_collect(mc),
             LogicalOperator::CallProcedure(call) => {
-                let (operator, columns) = if load::is_load(call) {
-                    self.plan_load_call(call)?
-                } else {
-                    self.plan_call_procedure(call)?
-                };
+                let (operator, mut columns) = self.plan_aside(|| self.plan_call_procedure(call))?;
                 self.written_names
                     .borrow_mut()
                     .extend(columns.iter().cloned());
+                let beside = self.names_beside_calls.borrow();
+                let beside = beside.as_ref().filter(|_| call.yield_items.is_none());
+                for column in &mut columns {
+                    if beside.is_some_and(|names| names.contains(column)) {
+                        column.insert_str(0, HIDDEN_COLUMN);
+                    }
+                    self.set_column_entity(column, None);
+                }
                 Ok((operator, columns))
             }
             LogicalOperator::ParameterScan(param_scan) => self.plan_parameter_scan(param_scan),

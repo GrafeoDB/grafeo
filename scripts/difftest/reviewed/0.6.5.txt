@@ -406,6 +406,20 @@ HJ96|gql 0f79c02e65 As HJ93, with a column alone in one branch of an OR: the gro
 HJ99|gql c85389fd6c A condition in a repeated part behind a comma reads the row around the COUNT, so Alix has the 8 walks of four edges; 0.6.4 read null there and gave 0.
 HJ100|gql 7d28bbbe4c As HJ99, in an OPTIONAL MATCH: Alix has the 16 walks of two and of four edges; 0.6.4 gave 0.
 HJ101|gql 7d28bbbe4c As HJ99, in a union behind a comma: Alix has each of the 8 edges from both ends; 0.6.4 gave 0.
+HJ104|gql 6b5dc9205d A value where a subquery's pattern needs a node of the row is an error; 0.6.4 matched nothing.
+HJ105|cypher 6b5dc9205d A value where a subquery's pattern needs a node is an error; 0.6.4 matched nothing, so NOT EXISTS kept every row.
+HJ105|gql 6b5dc9205d As HJ105 in Cypher.
+HJ106|cypher 6b5dc9205d The value 5 in the list is no node, so the pattern of the EXISTS is an error; WHERE x:Person (HJ107) keeps the nodes.
+HJ106|gql 6b5dc9205d As HJ106 in Cypher.
+HJ109|cypher 20233fc7fc A plain MATCH of a name that holds a value finds nothing; 0.6.4 passed the row on.
+HJ109|gql 20233fc7fc As HJ109 in Cypher.
+HJ114|gql 6b5dc9205d A condition on another name lets the value 5 come to the pattern in the CALL: an error; 0.6.4 counted 0 for it.
+HJ129|cypher a7c82952ef After a CALL without YIELD a name used again is the same edge: 5 edges for each of the 2 labels; 0.6.4 paired every edge with every other and counted 50.
+HJ129|gql a7c82952ef As HJ129 in Cypher.
+HJ130|cypher cc29c04c86 label is the matched person, not the column of the procedure called after it, so the name is Alix; 0.6.4 read the label and gave null.
+HJ130|gql cc29c04c86 As HJ130 in Cypher.
+HJ131|cypher cc29c04c86 As HJ130 with the CALL first: the MATCH finds Alix; 0.6.4 compared the node with the label and gave no rows.
+HJ131|gql cc29c04c86 As HJ131 in Cypher.
 HS1|cypher 6b2ed28539 An aggregate may have the text of a grouping key as its name, so a is the age (#877); 0.6.4 gave it the count.
 HS1|gql 6b2ed28539 As HS1 in Cypher (#877).
 HS2|cypher c0bc7d4e7b An aggregate may have the name of the variable the RETURN groups by, so y is the value of x; 0.6.4 gave it the count.

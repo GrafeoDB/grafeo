@@ -167,3 +167,81 @@ fn a_write_after_a_leading_call() {
     session.execute("ROLLBACK").unwrap();
     assert_eq!(tags(&db), Vec::<String>::new(), "a refused write left Tags");
 }
+
+/// A call without `YIELD` of a procedure that gives one row changes no count after it. The
+/// patterns after it use each other's names again (0.6.5): below such a call they bound them anew,
+/// so a write after them wrote a row for every pair. Every first pattern meets every second one,
+/// right after it, after a `WITH *` and in a `CALL` body.
+#[test]
+fn a_call_that_gives_one_row_changes_no_count_after_it() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (a:P {k: 1})-[:F]->(b:P {k: 2})-[:F]->(c:P {k: 3}), (a)-[:F]->(d:P {k: 4})-[:F]->(c)",
+    )
+    .unwrap();
+    db.execute("CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }")
+        .unwrap();
+    let languages: &[(&str, [&str; 2])] = &[
+        ("gql", ["-[e:F]->{1,2}", "ANY SHORTEST (c)-[:F]->+(d)"]),
+        #[cfg(feature = "cypher")]
+        ("cypher", ["-[e:F*1..2]->", "shortestPath((c)-[:F*]->(d))"]),
+    ];
+    let (mut counted, mut wrong) = (0, Vec::new());
+    for (language, [repeated, shortest]) in languages {
+        let firsts = [
+            "MATCH (a)-[e:F]->(b)".to_string(),
+            "OPTIONAL MATCH (a)-[e:F]->(b)".to_string(),
+            "OPTIONAL MATCH (a:Nope)".to_string(),
+            "MATCH p = (a)-[:F]->(b)".to_string(),
+            format!("MATCH (a){repeated}(b)"),
+        ];
+        let seconds = [
+            "MATCH (a)".to_string(),
+            "MATCH (c)-[e:F]->(d)".to_string(),
+            "MATCH (c)-[e:F]-(d)".to_string(),
+            "MATCH (c)-[:F]->(b)".to_string(),
+            "MATCH (a)-[:F]->(b)".to_string(),
+            "MATCH (b)-[:F]->(c)<-[:F]-(d)<-[:F]-(a)".to_string(),
+            "MATCH (c)-[e:F]->(d), (d)-[:F]->(x)".to_string(),
+            "MATCH p = (c)-[:F]->(d)".to_string(),
+            "MATCH (c)-[:F]->(d), p = (c)-[:F]->(d)".to_string(),
+            "OPTIONAL MATCH (c)-[e:F]->(b)".to_string(),
+            format!("MATCH (c){repeated}(d)"),
+            format!("MATCH p = {shortest}"),
+        ];
+        for (first, second) in firsts
+            .iter()
+            .flat_map(|f| seconds.iter().map(move |s| (f, s)))
+        {
+            for body in [
+                format!("{first} {second}"),
+                format!("{first} WITH * {second}"),
+                format!("{first} CALL {{ WITH * {second} RETURN 1 AS one }}"),
+                format!(
+                    "{first} CALL {{ WITH * {second} RETURN 1 AS one \
+                     UNION ALL WITH * {second} RETURN 2 AS one }}"
+                ),
+                format!("{first} {second} SET a.seen = true"),
+            ] {
+                let count = |call: &str| {
+                    db.execute_language(
+                        &format!("{call}{body} RETURN count(*) AS c"),
+                        language,
+                        None,
+                    )
+                    .map(|result| result.rows()[0][0].clone())
+                    .map_err(|error| GqlStatus::from(&error).as_str().to_string())
+                };
+                let (alone, after_a_call) = (count(""), count("CALL one() "));
+                counted += usize::from(alone.is_ok());
+                if alone != after_a_call {
+                    wrong.push(format!(
+                        "{language}: {body}: {after_a_call:?}, not {alone:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(counted > 200, "only {counted} queries gave a count");
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}

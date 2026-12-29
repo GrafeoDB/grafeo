@@ -14,16 +14,18 @@ use std::collections::{HashMap, HashSet};
 
 use super::join::subquery_output;
 use super::{Arc, Error, LogicalExpression, LogicalOperator, Operator, Result, Value};
+use crate::query::binder::is_a_word;
 use crate::query::plan::{
-    AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, FilterOp, JoinOp, LimitOp,
-    MapProjectionEntry, ParameterScanOp, ProjectOp, Projection, ReturnItem, add_all, always_bound,
-    collect_expression_variables,
+    AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, FilterOp, HIDDEN_COLUMN, JoinOp,
+    LimitOp, MapProjectionEntry, ParameterScanOp, PatternElements, ProjectOp, Projection,
+    ReturnItem, add_all, always_bound, collect_expression_variables,
 };
 use crate::query::planner::common::output_column_name;
 use grafeo_common::types::LogicalType;
 use grafeo_common::utils::error::{QueryError, QueryErrorKind};
 use grafeo_core::execution::operators::{
-    ApplyOperator, ExpressionPredicate, JoinType, NestedLoopJoinOperator, ParameterState, Steps,
+    ApplyOperator, ElementCheckOperator, EntityValue, ExpressionPredicate, JoinType,
+    NestedLoopJoinOperator, ParameterState, Steps,
 };
 use grafeo_core::graph::GraphStore;
 
@@ -64,14 +66,28 @@ impl super::Planner {
         columns: &mut Vec<String>,
         input_writes: bool,
     ) -> Result<LogicalExpression> {
+        self.check_names_beside_calls(expression, columns)?;
         let mut expression = expression.clone();
         visit_guarded_subqueries(&mut expression, None, &mut |subquery, guard| {
             if !input_writes && self.edge_check_answers(subquery, Some(columns)) {
                 return Ok(());
             }
             let column = self.next_subquery_column(columns);
+            let mut row = None;
+            if self.names_beside_calls.borrow().is_some() {
+                for name in names_in_subqueries(subquery, &unbound_reads).unwrap_or_default() {
+                    let name = name.replace(HIDDEN_COLUMN, "");
+                    let hidden = format!("{HIDDEN_COLUMN}{name}");
+                    if !columns.contains(&name)
+                        && let Some(at) = columns.iter().position(|c| *c == hidden)
+                    {
+                        self.set_column_entity(&name, None);
+                        row.get_or_insert_with(|| columns.clone())[at] = name;
+                    }
+                }
+            }
             let run = PerRow {
-                outer_columns: columns,
+                outer_columns: row.as_deref().unwrap_or(columns),
                 column: &column,
                 input_writes,
                 guard,
@@ -104,6 +120,28 @@ impl super::Planner {
             Ok(())
         })?;
         Ok(expression)
+    }
+
+    /// Refuses a name `expression` reads, itself or in a subquery, after a `CALL`
+    /// without `YIELD` when the row's `columns` have none. It would be null: the
+    /// binder does not know what the procedure gives, so it lets every name through.
+    /// Only a subquery reads a [`HIDDEN_COLUMN`] (see [`Self::lift_subqueries`]).
+    pub(super) fn check_names_beside_calls(
+        &self,
+        expression: &LogicalExpression,
+        columns: &[String],
+    ) -> Result<()> {
+        if self.names_beside_calls.borrow().is_none() {
+            return Ok(());
+        }
+        let mut read = names_in_subqueries(expression, &unbound_reads).unwrap_or_default();
+        read.retain(|name| !columns.contains(&format!("{HIDDEN_COLUMN}{name}")));
+        collect_expression_variables(&without_comprehensions(expression.clone()), &mut read);
+        let unknown = (read.iter()).filter(|name| is_a_word(name) && !columns.contains(name));
+        unknown.min().map_or(Ok(()), |name| {
+            let message = format!("Undefined variable '{name}'");
+            Err(QueryError::invalid_reference(message).into())
+        })
     }
 
     /// Lifts the subqueries of `RETURN` items (see [`Self::lift_subqueries`]),
@@ -229,6 +267,7 @@ impl super::Planner {
         subplan: LogicalOperator,
         exists: bool,
     ) -> Result<()> {
+        let elements = PatternElements::of(&subplan);
         let (seeded, shared, _) = seed_with_row(run.outer_columns, subplan)?;
         let counted_input = if exists {
             LogicalOperator::Limit(LimitOp {
@@ -258,7 +297,7 @@ impl super::Planner {
             optional: false,
             skipped: Value::Int64(0),
         };
-        self.join_per_row(run, steps, &counted, shared, &added)
+        self.join_per_row(run, steps, &counted, shared, &elements, &added)
     }
 
     /// Plans a `VALUE` subquery once per row of `steps`: the value of the one
@@ -279,6 +318,7 @@ impl super::Planner {
         })?;
         // Seeded while its RETURN is one: the name it gives (`RETURN x AS a`) is
         // no variable of the row, whatever the row calls its own
+        let elements = PatternElements::of(&subplan);
         let (seeded, shared, _) = seed_with_row(run.outer_columns, subplan)?;
         let output = subquery_output(&seeded, false).unwrap_or(seeded);
         let valued = LogicalOperator::Project(ProjectOp {
@@ -298,7 +338,7 @@ impl super::Planner {
             optional: true,
             skipped: Value::Null,
         };
-        self.join_per_row(run, steps, &valued, shared, &added)
+        self.join_per_row(run, steps, &valued, shared, &elements, &added)
     }
 
     /// Joins `inner`, which gives the `added` column and at most one row, to
@@ -312,6 +352,7 @@ impl super::Planner {
         steps: &mut Steps,
         inner: &LogicalOperator,
         shared: Vec<String>,
+        elements: &PatternElements,
         added: &AddedColumn,
     ) -> Result<()> {
         let PerRow {
@@ -349,8 +390,10 @@ impl super::Planner {
         let (inner, _) = self.plan_beside(outer_columns, || {
             self.plan_for_a_row(Some(&state), input_writes, inner)
         })?;
+        let asked = guard;
         let guard = self.row_guard(guard, outer_columns)?;
         steps.add(input_writes, |outer| {
+            let outer = self.check_elements(outer, outer_columns, elements, asked)?;
             let mut apply = ApplyOperator::new_correlated(outer, inner, state, indices);
             if added.optional {
                 apply = apply.with_optional(1);
@@ -362,6 +405,46 @@ impl super::Planner {
                 apply = apply.with_outer_first();
             }
             Ok(Box::new(apply))
+        })
+    }
+
+    /// The positions among `columns` of the `elements` that are not known to be nodes (first)
+    /// or edges, or `None` when all are.
+    fn unproven(
+        &self,
+        columns: &[String],
+        elements: &PatternElements,
+    ) -> Option<(Vec<usize>, Vec<usize>)> {
+        let unproven = |names: &[String], is_known: fn(&EntityValue) -> bool| -> Vec<usize> {
+            (columns.iter().enumerate())
+                .filter(|(_, column)| names.contains(column))
+                .filter(|(_, column)| !self.column_entity(column).is_some_and(|k| is_known(&k)))
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let nodes = unproven(&elements.nodes, |kind| matches!(kind, EntityValue::Node));
+        let edges = unproven(&elements.edges, |kind| matches!(kind, EntityValue::Edge));
+        (!nodes.is_empty() || !edges.is_empty()).then_some((nodes, edges))
+    }
+
+    /// `rows` with the given `columns`, each row checked to hold a node, an edge or a null where
+    /// a subquery's or an optional pattern uses it as one, before the pattern can end without
+    /// reading it (see [`ElementCheckOperator`]). A row that the `guard` rejects does not run
+    /// the subquery, so it is not checked. What the plan knows to be right is not checked.
+    pub(super) fn check_elements(
+        &self,
+        rows: Box<dyn Operator>,
+        columns: &[String],
+        elements: &PatternElements,
+        guard: Option<&LogicalExpression>,
+    ) -> Result<Box<dyn Operator>> {
+        let Some((nodes, edges)) = self.unproven(columns, elements) else {
+            return Ok(rows);
+        };
+        let check = ElementCheckOperator::new(rows, nodes, edges);
+        Ok(match self.row_guard(guard, columns)? {
+            Some(guard) => Box::new(check.with_guard(Box::new(guard))),
+            None => Box::new(check),
         })
     }
 

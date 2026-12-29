@@ -35,10 +35,14 @@ mod top_k_projection;
 mod turn_cost;
 #[cfg(feature = "gql")]
 mod unread_lists;
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) use closing_hops::binds_a_node;
 pub(crate) use closing_hops::without_check;
 pub(crate) use conditions::{holds_conditions, place_conditions};
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) use cycles::bound_names;
 pub(crate) use cycles::{
-    close_cycles, given_by_the_row, names_each_once, plan_names_starting_with,
+    close_cycles, given_by_the_row, names_each_once, plan_names_starting_with, without_call_columns,
 };
 pub mod join_order;
 
@@ -54,8 +58,8 @@ pub use rules::{PlannerRule, PlannerRules};
 use crate::query::plan::Callee;
 use crate::query::plan::{
     BinaryOp, BuiltinFunction, ExpandDirection, ExpandOp, FilterOp, JoinCondition, JoinType,
-    LogicalExpression, LogicalOperator, LogicalPlan, MultiWayJoinOp, NodeScanOp, SubqueryJoinOp,
-    SubqueryTest, UnaryOp, always_bound,
+    LogicalExpression, LogicalOperator, LogicalPlan, MultiWayJoinOp, NodeScanOp, PatternElements,
+    SubqueryJoinOp, SubqueryTest, UnaryOp, always_bound,
 };
 use crate::query::planner::lpg::seek;
 use grafeo_common::grafeo_debug_span;
@@ -468,14 +472,17 @@ impl Optimizer {
         };
         // Correctness first: a condition of a pattern runs where the names it reads are bound
         // (before the next step gives a filter's EXISTS the place of the filter).
-        let root = if !over_triples && holds_conditions(&root) {
+        let mut root = if !over_triples && holds_conditions(&root) {
             place_conditions(root, None)
         } else {
             root
         };
         // An EXISTS over the rows' variables runs once over their distinct
         // values (before the cycles: an expand into a shared variable is one).
-        let root = delim::decorrelate_exists(root);
+        // The RDF planner has its own EXISTS.
+        if !over_triples {
+            root = delim::decorrelate_exists(root);
+        }
         // A `sameTerm` between two RDF columns is enforced where they first meet: a scan's
         // repeated variable or a join key, not a filter above the join.
         #[cfg(any(feature = "sparql", feature = "triple-store"))]
@@ -524,12 +531,14 @@ impl Optimizer {
             root = self.push_filters_down(root);
             // With each filter right above what it reads, an expand whose
             // target a filter pins starts there.
-            if self.rules.has(PlannerRule::SoughtEnd) {
+            if follows_edges && self.rules.has(PlannerRule::SoughtEnd) {
                 root = self.start_at_the_sought_end(root, false);
             }
         }
         // A label check the node scan below makes true is no filter.
-        root = scanned_labels::drop_scanned_label_checks(root);
+        if !over_triples {
+            root = scanned_labels::drop_scanned_label_checks(root);
+        }
 
         if self.enable_join_reorder {
             root = self.reorder_joins(root, names);
@@ -1932,11 +1941,14 @@ impl Optimizer {
             // `FILTER a.k <> 0 FILTER 100 / a.k > 0`, or `FILTER b.k <> 0 FILTER 100 / a.k > 0`,
             // nor with a label check of what it reads that no scan below reads:
             // `(b:Member) WHERE b.k = 5` compares no `k` of another node. A cycle's closing check
-            // is the pattern's shape alone.
+            // is the pattern's shape alone. What reads a name that a clause needs as an element
+            // stays above the check for it: a value it would drop there is an error.
             LogicalOperator::Filter(inner_filter) => {
                 let predicate_vars = self.extract_variables(&predicate);
                 let inner_input_vars = self.collect_output_variables(&inner_filter.input);
-                let safe_to_commute = predicate_vars.iter().all(|v| inner_input_vars.contains(v));
+                let checks_names = PatternElements::checked_by(&inner_filter.predicate).is_some();
+                let safe_to_commute =
+                    checks_names || predicate_vars.iter().all(|v| inner_input_vars.contains(v));
                 if !safe_to_commute {
                     return LogicalOperator::Filter(FilterOp {
                         predicate,
@@ -1947,6 +1959,7 @@ impl Optimizer {
                 let mut checks = Vec::new();
                 seek::split_conjuncts(&inner_filter.predicate, &mut checks);
                 let written = checks.iter().any(|check| is_written_check(check));
+                let needed = checks_names.then(|| self.extract_variables(&inner_filter.predicate));
                 // The labels no scan below checks matter only to a check that may raise.
                 let raising = !written && !cannot_raise(&predicate, self.equal_across_kinds);
                 let labelled: HashSet<&str> = checks
@@ -1963,13 +1976,15 @@ impl Optimizer {
                     })
                     .collect();
                 let (below, above) = self.keeping_written_order(conjuncts(predicate), |conjunct| {
-                    !cannot_raise(conjunct, self.equal_across_kinds)
-                        && (written
-                            || (!labelled.is_empty()
-                                && self
-                                    .extract_variables(conjunct)
-                                    .iter()
-                                    .any(|variable| labelled.contains(variable.as_str()))))
+                    (needed.as_ref())
+                        .is_some_and(|needed| !self.extract_variables(conjunct).is_disjoint(needed))
+                        || !cannot_raise(conjunct, self.equal_across_kinds)
+                            && (written
+                                || (!labelled.is_empty()
+                                    && self
+                                        .extract_variables(conjunct)
+                                        .iter()
+                                        .any(|variable| labelled.contains(variable.as_str()))))
                 });
                 let mut inner_filter = inner_filter;
                 if let Some(below) = conjunction(below) {
@@ -2609,7 +2624,7 @@ fn raises_nothing(expr: &LogicalExpression) -> bool {
         },
         LogicalExpression::Unary { op, operand } => match op {
             UnaryOp::Not => raises_nothing(operand),
-            UnaryOp::IsNull | UnaryOp::IsNotNull => {
+            UnaryOp::IsNull | UnaryOp::IsNotNull | UnaryOp::IsNode => {
                 is_value(operand) || matches!(operand.as_ref(), LogicalExpression::Variable(_))
             }
             _ => false,
@@ -2627,8 +2642,9 @@ fn raises_nothing(expr: &LogicalExpression) -> bool {
 
 /// Whether `conjunct` is a check the statement writes, in `WHERE`, `FILTER` or an inline property
 /// map, and not the pattern's shape: a label check, or the check that a node met again is the one
-/// bound before (`SameElement`, which no language writes). What may raise never overtakes a
-/// written check; it may overtake the shape, and so meet rows the pattern does not match.
+/// bound before (`SameElement`), or that a name holds an element (`HoldsElements`), which no
+/// language writes. What may raise never overtakes a written check; it may overtake the shape,
+/// and so meet rows the pattern does not match.
 pub(crate) fn is_written_check(conjunct: &LogicalExpression) -> bool {
     // The pattern's shape and the guard of a comparison (see `kinds_guards`) are the planner's.
     if kinds_guards::is_guard(conjunct)
@@ -2636,6 +2652,9 @@ pub(crate) fn is_written_check(conjunct: &LogicalExpression) -> bool {
             conjunct,
             LogicalExpression::Binary {
                 op: BinaryOp::SameElement,
+                ..
+            } | LogicalExpression::Unary {
+                op: UnaryOp::HoldsElements,
                 ..
             }
         )
@@ -2754,8 +2773,9 @@ fn is_search_call(expr: &LogicalExpression) -> bool {
 }
 
 /// Whether a conjunct must stay where it is written: it holds a subquery,
-/// whose outer references [`Optimizer::collect_variables`] does not see, or a
-/// volatile function, which would run a different number of times lower down.
+/// whose outer references [`Optimizer::collect_variables`] does not see, a
+/// volatile function, which would run a different number of times lower down, or
+/// the check of a clause's names, which the rows before the clause are for.
 pub(crate) fn stays_in_place(expr: &LogicalExpression) -> bool {
     let any = |items: &[LogicalExpression]| items.iter().any(stays_in_place);
     let maybe = |expr: &Option<Box<LogicalExpression>>| expr.as_deref().is_some_and(stays_in_place);
@@ -2775,7 +2795,9 @@ pub(crate) fn stays_in_place(expr: &LogicalExpression) -> bool {
         LogicalExpression::Binary { left, right, .. } => {
             stays_in_place(left) || stays_in_place(right)
         }
-        LogicalExpression::Unary { operand, .. } => stays_in_place(operand),
+        LogicalExpression::Unary { op, operand } => {
+            *op == UnaryOp::HoldsElements || stays_in_place(operand)
+        }
         LogicalExpression::List(items) => any(items),
         LogicalExpression::Map(pairs) => pairs.iter().any(|(_, value)| stays_in_place(value)),
         LogicalExpression::IndexAccess { base, index } => {
@@ -4427,6 +4449,8 @@ mod tests {
                 sides: vec![crate::query::plan::SubquerySide {
                     plan: subquery,
                     shared: vec!["f".to_string()],
+                    elements: crate::query::plan::PatternElements::default(),
+                    guard: None,
                     test: crate::query::plan::SubqueryTest::Exists,
                 }],
             });

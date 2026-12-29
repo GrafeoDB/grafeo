@@ -27,6 +27,7 @@ mod delim;
 mod distinct;
 mod eager;
 mod edge_count;
+mod element_check;
 mod expand;
 mod factorized_aggregate;
 mod factorized_expand;
@@ -84,6 +85,7 @@ pub use delim::{DelimBuffer, DelimReplayOperator, DelimValuesOperator};
 pub use distinct::DistinctOperator;
 pub use eager::{EagerOperator, OneRowAtATimeOperator};
 pub use edge_count::EdgeCountOperator;
+pub use element_check::ElementCheckOperator;
 pub use expand::{ExpandOperator, KeyLabels};
 pub use factorized_aggregate::{
     FactorizedAggregate, FactorizedAggregateOperator, FactorizedOperator,

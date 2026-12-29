@@ -13,7 +13,8 @@ use super::{
 use super::{CallProcedureOp, StaticResultOperator};
 use crate::query::plan::PatternClaim;
 use crate::query::plan::{
-    Callee, PathMode, PathSelection, ShortestPathCondition, collect_expression_variables,
+    Callee, PathMode, PathSelection, PatternElements, ShortestPathCondition,
+    collect_expression_variables,
 };
 use grafeo_common::utils::error::{QueryError, QueryErrorKind};
 use grafeo_core::execution::DataChunk;
@@ -243,6 +244,8 @@ impl super::Planner {
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // An OPTIONAL MATCH that comes first matches from one empty row.
         let (left_op, left_columns) = self.plan_input(&left_join.left)?;
+        let elements = PatternElements::of(&left_join.right);
+        let left_op = self.check_elements(left_op, &left_columns, &elements, None)?;
         // After a write the right side reads the store as the write left it.
         let left_writes = super::after_write::right_side_runs_after_a_write(&left_join.left);
         #[cfg(any(feature = "gql", feature = "cypher"))]
@@ -1029,6 +1032,9 @@ impl super::Planner {
         &self,
         call: &CallProcedureOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        if super::load::is_load(call) {
+            return self.plan_load_call(call);
+        }
         use crate::procedures;
 
         let registry = procedures::registry();
@@ -1677,6 +1683,7 @@ impl super::Planner {
         properties
             .iter()
             .map(|(name, expr)| {
+                self.check_names_beside_calls(expr, columns)?;
                 let source = self.row_property_source(expr, columns).map_err(|e| {
                     Error::from(QueryError::new(
                         QueryErrorKind::Semantic,
@@ -1844,7 +1851,10 @@ impl super::Planner {
                         Value::Bool(b) => Some(Value::Bool(!b)),
                         _ => None,
                     },
-                    UnaryOp::IsNull | UnaryOp::IsNotNull => None,
+                    UnaryOp::IsNull
+                    | UnaryOp::IsNotNull
+                    | UnaryOp::IsNode
+                    | UnaryOp::HoldsElements => None,
                 }
             }
             _ => None,

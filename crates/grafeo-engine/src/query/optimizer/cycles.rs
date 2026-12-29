@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use grafeo_common::collections::GrafeoSet;
 
+use super::closing_hops::binds_a_node;
 use crate::query::plan::{
     BinaryOp, CreateElement, FilterOp, JoinCondition, JoinOp, JoinType, LogicalExpression,
     LogicalOperator, NodeScanOp, UnaryOp, always_bound,
@@ -76,6 +77,12 @@ pub(super) struct FreshNames {
     next: usize,
     /// The names it has given.
     made: HashSet<String>,
+    /// The names of the clause being closed that a hop above starts from or a path above joins.
+    starts: Vec<String>,
+    /// The end of the path above, whose scan stands over that of its start.
+    path_end: Option<String>,
+    /// Whether a scan of the plan has an input: the two above are for those alone.
+    scans_rows: bool,
 }
 
 impl FreshNames {
@@ -90,6 +97,9 @@ impl FreshNames {
             taken: GrafeoSet::default(),
             next: 0,
             made: HashSet::new(),
+            starts: Vec::new(),
+            path_end: None,
+            scans_rows: false,
         }
     }
 
@@ -101,6 +111,12 @@ impl FreshNames {
             taken,
             next: 0,
             made: HashSet::new(),
+            starts: Vec::new(),
+            path_end: None,
+            scans_rows: super::any_operator(
+                op,
+                &|op| matches!(op, LogicalOperator::NodeScan(scan) if scan.input.is_some()),
+            ),
         }
     }
 
@@ -116,6 +132,40 @@ impl FreshNames {
     }
 }
 
+/// The names the rows of `op` hold (see [`LogicalOperator::bound_variables`]), but for the
+/// columns of a procedure called without `YIELD`, which are not known here: a pattern that
+/// uses another pattern's name again is compared with it all the same.
+pub(crate) fn bound_names(
+    op: &LogicalOperator,
+    imports: Option<&HashSet<String>>,
+) -> Option<HashSet<String>> {
+    op.bound_variables(imports)
+        .or_else(|| without_call_columns(op)?.bound_variables(imports))
+}
+
+/// `op` with no columns for its procedures called without `YIELD`; `None` when it has none.
+pub(crate) fn without_call_columns(op: &LogicalOperator) -> Option<LogicalOperator> {
+    fn without_columns(op: LogicalOperator) -> LogicalOperator {
+        match op {
+            LogicalOperator::CallProcedure(mut call) => {
+                call.yield_items.get_or_insert_default();
+                LogicalOperator::CallProcedure(call)
+            }
+            op => op.map_children(without_columns),
+        }
+    }
+    calls_without_yield(op).then(|| without_columns(op.clone()))
+}
+
+/// Whether a procedure is called without `YIELD` in `op`: its rows have columns that
+/// [`LogicalOperator::bound_variables`] does not name where another clause stands before the call.
+pub(super) fn calls_without_yield(op: &LogicalOperator) -> bool {
+    super::any_operator(
+        op,
+        &|op| matches!(op, LogicalOperator::CallProcedure(call) if call.yield_items.is_none()),
+    )
+}
+
 /// Rewrites `op` and every operator below it. `imports` holds the variables
 /// of the row a subquery runs for, the ones `CALL { WITH * ... }` imports.
 fn close(
@@ -125,9 +175,26 @@ fn close(
 ) -> LogicalOperator {
     if let LogicalOperator::Apply(mut apply) = op {
         apply.input = Box::new(close(*apply.input, fresh, imports));
-        let outer = apply.input.bound_variables(imports);
+        let outer = bound_names(&apply.input, imports);
         apply.subplan = Box::new(close(*apply.subplan, fresh, outer.as_ref()));
         return LogicalOperator::Apply(apply);
+    }
+    // Below a scan is another clause, but for the end of a path.
+    let above = match &op {
+        LogicalOperator::NodeScan(scan) => (fresh.path_end.take().as_ref() != Some(&scan.variable))
+            .then(|| std::mem::take(&mut fresh.starts)),
+        _ => None,
+    };
+    let known = fresh.starts.len();
+    match &op {
+        _ if !fresh.scans_rows => {}
+        LogicalOperator::Expand(expand) => fresh.starts.push(expand.from_variable.clone()),
+        LogicalOperator::ShortestPath(path) => {
+            fresh.starts.push(path.source_var.clone());
+            fresh.starts.push(path.target_var.clone());
+            fresh.path_end = Some(path.target_var.clone());
+        }
+        _ => {}
     }
     let op = match op {
         // No row starts at a null, so the scan needs no check of its own.
@@ -135,17 +202,26 @@ fn close(
             if matches!(expand.input.as_ref(), LogicalOperator::NodeScan(scan)
                 if scan.variable == expand.from_variable) =>
         {
+            let above = std::mem::take(&mut fresh.starts);
             expand.input = Box::new(
                 expand
                     .input
                     .map_children(|child| close(child, fresh, imports)),
             );
+            fresh.starts = above;
             LogicalOperator::Expand(expand)
         }
         op => op.map_children(|child| close(child, fresh, imports)),
     };
+    fresh.starts.truncate(known);
+    if let Some(above) = above {
+        fresh.starts = above;
+    }
     let mut expand = match op {
-        LogicalOperator::NodeScan(scan) => return never_null(scan, imports),
+        LogicalOperator::NodeScan(scan) => {
+            let is_a_start = fresh.starts.contains(&scan.variable);
+            return always_a_node(scan, is_a_start, imports);
+        }
         LogicalOperator::Expand(expand) => expand,
         LogicalOperator::Join(mut join) => {
             compare_shared_names(&mut join, imports);
@@ -153,7 +229,7 @@ fn close(
         }
         other => return other,
     };
-    let Some(bound) = expand.input.bound_variables(imports) else {
+    let Some(bound) = bound_names(&expand.input, imports) else {
         return LogicalOperator::Expand(expand);
     };
     // A null never is the same element: a row that holds one is dropped before the scan
@@ -220,31 +296,45 @@ fn close(
     })
 }
 
-/// `scan` under a check that its node is not null, where its input binds the node and may
-/// bind a null: such a scan reads nothing (a label it asks for is checked on its own), and
-/// `MATCH (b)` drops the row of a `b` that an `OPTIONAL MATCH` left null.
-fn never_null(scan: NodeScanOp, imports: Option<&HashSet<String>>) -> LogicalOperator {
-    let may_be_null = scan.label.is_none()
+/// `scan` under a check that its name holds a node, where its input binds the name and may
+/// bind a null, a value or an edge: such a scan reads nothing (a label it asks for is checked on
+/// its own), and `MATCH (b)` drops the row of a `b` that an `OPTIONAL MATCH` left null, as
+/// `MATCH (b:N)` does. When a hop starts from the name or a path joins it (`is_a_start`), a value
+/// stays for that to refuse.
+fn always_a_node(
+    scan: NodeScanOp,
+    is_a_start: bool,
+    imports: Option<&HashSet<String>>,
+) -> LogicalOperator {
+    let may_be_another = scan.label.is_none()
         && scan.input.as_deref().is_some_and(|input| {
-            input
-                .bound_variables(imports)
-                .is_some_and(|bound| bound.contains(&scan.variable))
-                && !always_bound(input).is_some_and(|proven| proven.contains(&scan.variable))
+            bound_names(input, imports).is_none_or(|bound| bound.contains(&scan.variable))
+                && !(always_bound(input).is_some_and(|proven| proven.contains(&scan.variable))
+                    && (is_a_start || binds_a_node(input, &scan.variable)))
         });
     let node = LogicalExpression::Variable(scan.variable.clone());
     let scan = LogicalOperator::NodeScan(scan);
-    if may_be_null {
-        not_null(node, scan)
+    if may_be_another {
+        let test = if is_a_start {
+            UnaryOp::IsNotNull
+        } else {
+            UnaryOp::IsNode
+        };
+        passing(test, node, scan)
     } else {
         scan
     }
 }
 
-/// `input` without the rows whose `element` is null.
-pub(super) fn not_null(element: LogicalExpression, input: LogicalOperator) -> LogicalOperator {
+/// The rows of `input` whose `element` passes `test`.
+pub(super) fn passing(
+    test: UnaryOp,
+    element: LogicalExpression,
+    input: LogicalOperator,
+) -> LogicalOperator {
     LogicalOperator::Filter(FilterOp {
         predicate: LogicalExpression::Unary {
-            op: UnaryOp::IsNotNull,
+            op: test,
             operand: Box::new(element),
         },
         input: Box::new(input),
@@ -265,8 +355,8 @@ fn compare_shared_names(join: &mut JoinOp, imports: Option<&HashSet<String>>) {
         return;
     }
     let (Some(left), Some(right)) = (
-        join.left.bound_variables(imports),
-        join.right.bound_variables(imports),
+        bound_names(&join.left, imports),
+        bound_names(&join.right, imports),
     ) else {
         return;
     };

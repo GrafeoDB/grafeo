@@ -14,8 +14,8 @@ use super::{
     resolved_column_name, value_to_logical_type,
 };
 use crate::query::plan::{
-    BinaryOp, BuiltinFunction, Callee, DistinctColumns, ReturnItem, UnaryOp, is_in_star,
-    reads_a_record,
+    BinaryOp, BuiltinFunction, Callee, DistinctColumns, HIDDEN_COLUMN, ReturnItem, UnaryOp,
+    is_in_star, reads_a_record, shown_name,
 };
 
 impl super::Planner {
@@ -567,14 +567,8 @@ impl super::Planner {
         let star = matches!(project.projections.as_slice(),
             [item] if matches!(&item.expression, LogicalExpression::Variable(name) if name == "*"))
         .then(|| {
-            let written = self.written_names.borrow();
-            input_columns
-                .iter()
-                .filter(|column| is_in_star(column, &written))
-                .map(|column| crate::query::plan::Projection {
-                    expression: LogicalExpression::Variable(column.clone()),
-                    alias: None,
-                })
+            star_columns(&input_columns, &self.written_names.borrow())
+                .map(|(expression, alias)| crate::query::plan::Projection { expression, alias })
                 .collect::<Vec<_>>()
         });
         let given = star.as_deref().unwrap_or(&project.projections);
@@ -635,6 +629,12 @@ impl super::Planner {
             let col_name = output_column_name(projection.alias.as_deref(), &projection.expression);
 
             match &projection.expression {
+                // A name in a bare pattern above that is no column of a call
+                LogicalExpression::Variable(name)
+                    if name.starts_with(HIDDEN_COLUMN) && !variable_columns.contains_key(name) =>
+                {
+                    continue;
+                }
                 LogicalExpression::Variable(name) => {
                     let col_idx = *variable_columns.get(name).ok_or_else(|| {
                         Error::Internal(format!("Variable '{}' not found in input", name))
@@ -700,6 +700,25 @@ impl super::Planner {
         let projected = &output_columns[output_columns.len() - kinds.len()..];
         for (column, kind) in projected.iter().zip(kinds) {
             self.set_column_entity(column, kind);
+        }
+        // The column of a CALL without YIELD that a WITH keeps: a hidden `n` for a bare pattern above
+        // it, which the row may hold as `n`, and by the mark any in the row around a body
+        let hidden = |name: &String| name.starts_with(HIDDEN_COLUMN).then(|| name.clone());
+        let marks: Vec<String> = (project.projections.iter())
+            .filter_map(|item| match &item.expression {
+                LogicalExpression::Variable(name) => hidden(name),
+                _ => None,
+            })
+            .collect();
+        let named = (marks.iter()).filter_map(|name| name.strip_prefix(HIDDEN_COLUMN));
+        for column in (named.map(String::from)).chain(self.call_columns_around(&marks)) {
+            if let Some(&index) = variable_columns.get(&column)
+                && !output_columns.contains(&column)
+            {
+                projections.push(ProjectExpr::Column(index));
+                output_types.push(LogicalType::Any);
+                output_columns.push(column);
+            }
         }
 
         let operator = Box::new(
@@ -1043,7 +1062,11 @@ impl super::Planner {
             }
             LogicalExpression::Unary { op, operand } => match op {
                 UnaryOp::Neg | UnaryOp::Pos => self.is_plain(operand),
-                UnaryOp::Not | UnaryOp::IsNull | UnaryOp::IsNotNull => true,
+                UnaryOp::Not
+                | UnaryOp::IsNull
+                | UnaryOp::IsNotNull
+                | UnaryOp::IsNode
+                | UnaryOp::HoldsElements => true,
             },
             LogicalExpression::Binary { left, op, right } => match op {
                 BinaryOp::Add
@@ -2242,15 +2265,23 @@ fn expand_return_star(
         return None;
     }
     Some(
-        input_columns
-            .iter()
-            .filter(|column| is_in_star(column, written))
-            .map(|column| ReturnItem {
-                expression: LogicalExpression::Variable(column.clone()),
-                alias: None,
-            })
+        star_columns(input_columns, written)
+            .map(|(expression, alias)| ReturnItem { expression, alias })
             .collect(),
     )
+}
+
+/// What a `*` over `columns` gives: each column [`is_in_star`] takes, with an
+/// alias where its name is not the one it shows (see [`shown_name`]).
+fn star_columns(
+    columns: &[String],
+    written: &BTreeSet<String>,
+) -> impl Iterator<Item = (LogicalExpression, Option<String>)> {
+    columns.iter().filter_map(|column| {
+        let name = shown_name(column, columns).filter(|name| is_in_star(name, written))?;
+        let alias = (name != column).then(|| name.to_string());
+        Some((LogicalExpression::Variable(column.clone()), alias))
+    })
 }
 
 /// Registers the resolver's name of `v.p` (see `resolved_column_name`) for the `v.p`

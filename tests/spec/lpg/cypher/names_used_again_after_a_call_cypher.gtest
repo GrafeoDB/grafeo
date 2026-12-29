@@ -1,0 +1,255 @@
+# A name that a pattern uses again after a procedure call without YIELD is the same node or edge
+# (0.6.5): below a call that opens the statement the second pattern bound the name anew, so a
+# write after it wrote a row for every pair.
+#
+# Four edges: 1 to 2, 2 to 3, 1 to 4 and 4 to 3. The number is the property k of the node.
+
+meta:
+  language: cypher
+  model: lpg
+  title: Names used again after a procedure call
+  dataset: empty
+
+tests:
+
+  - name: a_path_in_two_matches_is_refused
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    query: "CALL one() MATCH p = (a)-[:F]->(b) MATCH p = (c)-[:F]->(d) CREATE (:Log)"
+    expect:
+      error: "Variable 'p' is already bound"
+
+  - name: an_edge_in_two_matches
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[e:F]->(b) MATCH (c)-[e:F]->(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: an_edge_after_an_optional_match
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() OPTIONAL MATCH (a)-[e:F]->(b) MATCH (c)-[e:F]->(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: an_edge_passed_on_by_with
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[e:F]->(b) WITH * MATCH (c)-[e:F]->(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: an_edge_in_either_direction
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[e:F]-(b) MATCH (c)-[e:F]-(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [16]
+
+  - name: the_edges_of_a_repeated_part
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[e:F*1..2]->(b) MATCH (c)-[e:F*1..2]->(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [6]
+
+  - name: an_edge_in_a_call_body
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() CALL { MATCH (a)-[e:F]->(b) MATCH (c)-[e:F]->(d) RETURN c, d } CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: two_matches_in_a_body_that_opens_with_the_call
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL { CALL one() MATCH (a)-[e:F]->(b) MATCH (c)-[e:F]->(d) RETURN c, d } CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: an_edge_of_the_row_a_call_body_starts_from
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[e:F]->(b) CALL { WITH * MATCH (c)-[e:F]->(d) RETURN c, d } CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: the_last_node_of_two_matches
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[:F]->(b) MATCH (c)-[:F]->(b) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [6]
+
+  - name: both_nodes_of_two_matches
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[:F]->(b) MATCH (a)-[:F]->(b) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: a_node_an_optional_match_left_null
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() OPTIONAL MATCH (a:Nope) MATCH (a) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [0]
+
+  - name: a_node_named_as_the_column_of_the_procedure
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[:F]->(n) MATCH (c)-[:F]->(n) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [6]
+
+  - name: an_edge_named_as_the_column_of_the_procedure
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[n:F]->(b) MATCH (c)-[n:F]->(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: a_part_after_a_comma_that_goes_on_from_the_edge
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[e:F]->(b) MATCH (c)-[e:F]->(d), (d)-[:F]->(x) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_name_only_the_procedure_gives
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[:F]->(n) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: a_name_that_with_drops
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[e:F]->(b) WITH a MATCH (c)-[e:F]->(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [16]
+
+  - name: an_edge_in_a_second_optional_match
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a)-[e:F]->(b) OPTIONAL MATCH (c)-[e:F]->(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: the_call_between_the_matches
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "MATCH (a)-[e:F]->(b) CALL one() MATCH (c)-[e:F]->(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: the_call_with_yield
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() YIELD n AS m MATCH (a)-[e:F]->(b) MATCH (c)-[e:F]->(d) CREATE (:Log)"
+      - "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: the_rows_of_an_edge_in_two_matches
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    query: "CALL one() MATCH (a)-[e:F]->(b) MATCH (c)-[e:F]->(d) RETURN e.k AS e, c.k AS c, d.k AS d"
+    expect:
+      rows:
+        - [11, 1, 2]
+        - [12, 2, 3]
+        - [13, 1, 4]
+        - [14, 4, 3]
+
+  - name: a_delete_removes_only_the_node_of_the_edge
+    setup_gql:
+      - "INSERT (a:P {k: 1})-[:F {k: 11}]->(b:P {k: 2})-[:F {k: 12}]->(c:P {k: 3}), (a)-[:F {k: 13}]->(d:P {k: 4})-[:F {k: 14}]->(c)"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    statements:
+      - "CALL one() MATCH (a {k: 1})-[e:F]->(b {k: 2}) MATCH (c)-[e:F]->(d) DETACH DELETE d"
+      - "MATCH (p:P) RETURN p.k AS k"
+    expect:
+      rows:
+        - [1]
+        - [3]
+        - [4]

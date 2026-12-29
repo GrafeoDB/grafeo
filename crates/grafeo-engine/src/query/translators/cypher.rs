@@ -15,15 +15,16 @@ use super::common::{
 use super::pattern_conditions::PatternConditions;
 use crate::query::functions::resolve_call;
 use crate::query::limits::DepthBound;
+use crate::query::optimizer::bound_names;
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
-    CountExpr, CreateElement, CreateOp, DeleteOp, ExpandDirection, ExpandOp, JoinCondition, JoinOp,
-    JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression, LogicalOperator,
-    LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp, OtherwiseOp, ParameterScanOp, PathMode,
-    PathSelection, ProcedureYield, ProjectOp, Projection, RemoveLabelOp, ReturnItem, ReturnOp,
-    SetPropertyOp, ShortestPathCondition, ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp,
-    UnwindOp,
+    CountExpr, CreateElement, CreateOp, DeleteOp, ExpandDirection, ExpandOp, HIDDEN_COLUMN,
+    JoinCondition, JoinOp, JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp,
+    LogicalExpression, LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp,
+    OtherwiseOp, ParameterScanOp, PathMode, PathSelection, PatternElements, ProcedureYield,
+    ProjectOp, Projection, RemoveLabelOp, ReturnItem, ReturnOp, SetPropertyOp,
+    ShortestPathCondition, ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
 };
 use crate::query::planner::lpg::after_write::Touched;
 use crate::query::planner::lpg::subquery::{expression_names, subplan_variables};
@@ -111,6 +112,9 @@ struct CypherTranslator {
     /// What the clause just translated projects, when it is a WITH or a
     /// RETURN: what an ORDER BY right after it may read.
     sort_scope: RefCell<Option<SortScope>>,
+    /// After a CALL without YIELD, the names that the rows the clause being translated starts from
+    /// are known to hold: a bare pattern may read any other one from the procedure.
+    after_call: RefCell<Option<HashSet<String>>>,
     /// The columns of a WITH whose WHERE read variables it does not project:
     /// they stay in its rows for an ORDER BY, SKIP or LIMIT after it, and
     /// the next other clause projects the rows to these columns.
@@ -176,6 +180,7 @@ impl CypherTranslator {
             return_aliases: RefCell::new(HashMap::new()),
             call_scope: RefCell::new(None),
             sort_scope: RefCell::new(None),
+            after_call: RefCell::new(None),
             with_columns: RefCell::new(None),
             left_out: RefCell::new(HashSet::new()),
             after_create: Cell::new(false),
@@ -218,7 +223,7 @@ impl CypherTranslator {
                 let inputs: Vec<LogicalOperator> = queries
                     .iter()
                     .map(|q| {
-                        let plan = self.translate_query(q)?;
+                        let plan = self.in_scope(None, false, || self.translate_query(q))?;
                         Ok(plan.root)
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -364,8 +369,16 @@ impl CypherTranslator {
             (_, None) => None,
         };
         check_patterns_in_values(clause)?;
+        if let (Some(names), Some(input)) = (&mut *self.after_call.borrow_mut(), &input) {
+            *names = bound_names(input, self.call_scope.borrow().as_ref()).unwrap_or_default();
+            self.call_imports.hide(names);
+        }
         let plan = match clause {
-            ast::Clause::Match(match_clause) => self.translate_match(match_clause, input),
+            ast::Clause::Match(match_clause) => {
+                (self.call_imports).matching(input, &self.call_scope, |input| {
+                    self.translate_match(match_clause, input)
+                })
+            }
             ast::Clause::OptionalMatch(match_clause) => {
                 self.translate_optional_match(match_clause, input)
             }
@@ -474,6 +487,8 @@ impl CypherTranslator {
                 .and_then(|input| input.bound_variables(self.call_scope.borrow().as_ref()))
                 .unwrap_or_default();
             ProcedureYield::check_names(items, &bound)?;
+        } else {
+            self.after_call.replace(Some(HashSet::new()));
         }
 
         let call_plan = LogicalOperator::CallProcedure(CallProcedureOp::new(
@@ -513,7 +528,7 @@ impl CypherTranslator {
         input: Option<LogicalOperator>,
     ) -> Result<LogicalOperator> {
         let outer_names = match &input {
-            Some(outer) => outer.bound_variables(self.call_scope.borrow().as_ref()),
+            Some(outer) => bound_names(outer, self.call_scope.borrow().as_ref()),
             None => Some(HashSet::new()),
         };
         let mut shared_variables: Vec<String> = Vec::new();
@@ -522,7 +537,7 @@ impl CypherTranslator {
             let (plan, imported) = self.translate_call_subquery_part(
                 part,
                 scope,
-                input.is_some(),
+                input.as_ref(),
                 outer_names.as_ref(),
                 !unions.is_empty() && !union_all,
             )?;
@@ -595,7 +610,7 @@ impl CypherTranslator {
         &self,
         inner: &ast::Query,
         scope: Option<&[String]>,
-        has_input: bool,
+        outer: Option<&LogicalOperator>,
         outer_names: Option<&HashSet<String>>,
         compared: bool,
     ) -> Result<(LogicalOperator, Vec<String>)> {
@@ -607,14 +622,14 @@ impl CypherTranslator {
             // row, `(*)` imports nothing, and named variables are reported as
             // undefined by the binder.
             Some(names) => {
-                if has_input || names.iter().any(|name| name != "*") {
+                if outer.is_some() || names.iter().any(|name| name != "*") {
                     shared_variables = names.to_vec();
                 }
             }
             // Without one, an importing WITH names what the subquery sees and
             // is replaced by the ParameterScan.
             None => {
-                if has_input
+                if outer.is_some()
                     && let Some(ast::Clause::With(with_clause)) = inner.clauses.first()
                     && let Some(imported) =
                         self.importing_with(with_clause, inner.clauses.get(1))?
@@ -633,20 +648,23 @@ impl CypherTranslator {
         // Translate the remaining inner subquery clauses, which see the outer
         // row's variables through `WITH *`, and keep the imports in scope
         // after a `WITH` that leaves them out
-        let enclosing = self.call_scope.replace(outer_names.cloned());
-        let enclosing_with = self.with_columns.take();
-        let imports = call_imports(&shared_variables, outer_names);
+        let mut imports = call_imports(&shared_variables, outer_names);
+        let whole_row = shared_variables.first().is_some_and(|name| name == "*");
+        if whole_row && self.after_call.borrow().is_some() {
+            // The columns of a CALL without YIELD, which the planner finds
+            imports.push(format!("{HIDDEN_COLUMN}\u{2}"));
+        }
         self.plan_depth.set(DepthBound::UNKNOWN);
-        let translated = self.call_imports.within(imports, || {
-            let mut translated = Ok(inner_plan);
-            for clause in clauses_iter {
-                translated =
-                    translated.and_then(|plan| self.translate_clause(clause, plan).map(Some));
-            }
-            translated
+        let translated = self.in_scope(outer_names.cloned(), whole_row, || {
+            self.call_imports.within(imports, outer, || {
+                let mut translated = Ok(inner_plan);
+                for clause in clauses_iter {
+                    translated =
+                        translated.and_then(|plan| self.translate_clause(clause, plan).map(Some));
+                }
+                translated
+            })
         });
-        self.call_scope.replace(enclosing);
-        self.with_columns.replace(enclosing_with);
         let mut inner_plan = translated?.ok_or_else(|| {
             Error::from(QueryError::new(
                 QueryErrorKind::Semantic,
@@ -655,6 +673,27 @@ impl CypherTranslator {
         })?;
         expand_subquery_return_star(&mut inner_plan, outer_names, &self.names, compared)?;
         Ok((inner_plan, shared_variables))
+    }
+
+    /// Runs `translate` for a body or a branch, whose clauses start from another row than the ones
+    /// around it, and puts the state of those back. `names` are the variables around a body; it
+    /// may read a column of a CALL without YIELD before it only when it takes the `whole_row`.
+    fn in_scope<T>(
+        &self,
+        names: Option<HashSet<String>>,
+        whole_row: bool,
+        translate: impl FnOnce() -> T,
+    ) -> T {
+        let call_scope = self.call_scope.replace(names);
+        let with_columns = self.with_columns.take();
+        let after_call = (self.after_call).replace_with(|row| row.clone().filter(|_| whole_row));
+        let imports = self.call_imports.names.borrow().clone();
+        let translated = translate();
+        self.call_imports.names.replace(imports);
+        self.call_scope.replace(call_scope);
+        self.with_columns.replace(with_columns);
+        self.after_call.replace(after_call);
+        translated
     }
 
     /// Reads the first `WITH` of a `CALL` subquery: the outer variables it
@@ -775,18 +814,17 @@ impl CypherTranslator {
 
         // Chain the inner update clauses, which see the row's variables (a
         // nested FOREACH or CALL imports them through `*`)
-        let outer_names = input.bound_variables(self.call_scope.borrow().as_ref());
-        let enclosing = self.call_scope.replace(outer_names);
-        let enclosing_with = self.with_columns.take();
+        let outer_names = bound_names(&input, self.call_scope.borrow().as_ref());
         let enclosing_foreach = self.in_foreach.replace(true);
-        let mut body = Ok(unwind);
         self.plan_depth.set(DepthBound::UNKNOWN);
-        for clause in &foreach.clauses {
-            body = body.and_then(|plan| self.translate_clause(clause, Some(plan)));
-        }
+        let body = self.in_scope(outer_names, true, || {
+            let mut body = Ok(unwind);
+            for clause in &foreach.clauses {
+                body = body.and_then(|plan| self.translate_clause(clause, Some(plan)));
+            }
+            body
+        });
         self.in_foreach.set(enclosing_foreach);
-        self.call_scope.replace(enclosing);
-        self.with_columns.replace(enclosing_with);
 
         Ok(LogicalOperator::Apply(ApplyOp {
             input: Box::new(input),
@@ -1677,6 +1715,8 @@ impl CypherTranslator {
             })
             .collect();
 
+        let given: Vec<&String> = projected.iter().map(|(name, _)| name).collect();
+
         // Check if WITH contains aggregate functions (e.g. WITH collect(n) AS people)
         let has_aggregates = with_clause
             .items
@@ -1700,8 +1740,8 @@ impl CypherTranslator {
             };
 
             if let Some(where_clause) = &with_clause.where_clause {
-                let predicate = self.translate_predicate(&where_clause.predicate)?;
-                plan = wrap_filter(plan, predicate);
+                let predicate = self.with_names(&given, &where_clause.predicate)?;
+                plan = wrap_filter(plan, self.lower_pattern_comprehensions(predicate));
             }
 
             if with_clause.distinct {
@@ -1805,7 +1845,8 @@ impl CypherTranslator {
         };
 
         if let Some(where_clause) = &with_clause.where_clause {
-            let predicate = self.translate_predicate(&where_clause.predicate)?;
+            let predicate = self.with_names(&given, &where_clause.predicate)?;
+            let predicate = self.lower_pattern_comprehensions(predicate);
             plan = if has_aggregates {
                 super::common::check_condition_reads_projection(
                     &predicate,
@@ -2249,14 +2290,14 @@ impl CypherTranslator {
         let (matched, _) = self.translate_call_subquery_part(
             &matched,
             Some(&imports),
-            has_input,
+            input.as_ref(),
             Some(&outer_names),
             false,
         )?;
         let (create, _) = self.translate_call_subquery_part(
             &create,
             Some(&imports),
-            has_input,
+            input.as_ref(),
             Some(&outer_names),
             false,
         )?;
@@ -3239,7 +3280,10 @@ impl CypherTranslator {
                 };
                 match outside {
                     Some(outside) => {
-                        read.extend(outside.into_iter().filter(|name| bound.contains(name)));
+                        // No plan names the column of a CALL without YIELD
+                        let held =
+                            |name: &String| name.starts_with(HIDDEN_COLUMN) || bound.contains(name);
+                        read.extend(outside.into_iter().filter(held));
                     }
                     None => {
                         read.extend(bound.into_iter().filter(|name| self.names.is_in_star(name)));
@@ -3345,7 +3389,8 @@ impl CypherTranslator {
         if !patterns.iter().any(names_a_path) {
             return Ok(());
         }
-        check_path_names(clause, patterns, self.bound_before(input).as_ref())
+        let bound = input.and_then(|input| bound_names(input, self.call_scope.borrow().as_ref()));
+        check_path_names(clause, patterns, bound.as_ref())
     }
 
     /// A CREATE right after another (`after_create`, no clause between them),
@@ -3801,12 +3846,12 @@ impl CypherTranslator {
                 let list_expr = self.translate_expression(list)?;
                 let filter_expr = filter
                     .as_ref()
-                    .map(|f| self.translate_expression(f))
+                    .map(|f| self.with_names(&[variable], f))
                     .transpose()?
                     .map(Box::new);
                 // If no projection, use the variable itself as the map expression
                 let map_expr = if let Some(proj) = projection {
-                    self.translate_expression(proj)?
+                    self.with_names(&[variable], proj)?
                 } else {
                     LogicalExpression::Variable(variable.clone())
                 };
@@ -3834,7 +3879,7 @@ impl CypherTranslator {
                     kind: ir_kind,
                     variable: variable.clone(),
                     list_expr: Box::new(self.translate_expression(list)?),
-                    predicate: Box::new(self.translate_expression(predicate)?),
+                    predicate: Box::new(self.with_names(&[variable], predicate)?),
                 })
             }
             ast::Expression::PatternComprehension {
@@ -3893,7 +3938,7 @@ impl CypherTranslator {
                 initial: Box::new(self.translate_expression(initial)?),
                 variable: variable.clone(),
                 list: Box::new(self.translate_expression(list)?),
-                expression: Box::new(self.translate_expression(expression)?),
+                expression: Box::new(self.with_names(&[accumulator, variable], expression)?),
             }),
             ast::Expression::Exists(inner_query) => {
                 let inner_plan = self.translate_exists_subquery(inner_query)?;
@@ -3907,6 +3952,7 @@ impl CypherTranslator {
                     })],
                     span: None,
                 })?;
+                let inner_plan = self.reading_its_names(inner_plan);
                 Ok(LogicalExpression::ExistsSubquery(Box::new(inner_plan)))
             }
             ast::Expression::CountSubquery(inner_query) => {
@@ -3914,6 +3960,36 @@ impl CypherTranslator {
                 Ok(LogicalExpression::CountSubquery(Box::new(inner_plan)))
             }
         }
+    }
+
+    /// Translates `body`, whose row holds `names` too: none of them is a column of a CALL
+    /// without YIELD.
+    fn with_names(&self, names: &[&String], body: &ast::Expression) -> Result<LogicalExpression> {
+        let row = (self.after_call.borrow().as_ref())
+            .map(|row| row.iter().chain(names.iter().copied()).cloned().collect());
+        let outer = self.after_call.replace(row);
+        let translated = self.translate_expression(body);
+        self.after_call.replace(outer);
+        translated
+    }
+
+    /// The plan of a bare pattern, which brings in no name: one that its row is not known to hold
+    /// may be a column of a CALL without YIELD, so a condition that is always true reads that
+    /// column by its [`HIDDEN_COLUMN`] name. It is null where the call has none.
+    fn reading_its_names(&self, pattern: LogicalOperator) -> LogicalOperator {
+        let names = pattern.bound_variables(None).unwrap_or_default();
+        let row = self.after_call.borrow();
+        // A column `*` has no hidden name (see `take_names_beside_calls`)
+        let unknown = row.iter().flat_map(|row| &names - row);
+        let unknown = unknown.filter(|name| name != "*" && !name.starts_with("_anon_"));
+        unknown.fold(pattern, |pattern, name| {
+            let column = LogicalExpression::Variable(format!("{HIDDEN_COLUMN}{name}"));
+            let always = LogicalExpression::Unary {
+                op: UnaryOp::IsNotNull,
+                operand: Box::new(LogicalExpression::List(vec![column])),
+            };
+            wrap_filter(pattern, always)
+        })
     }
 
     /// Translates the inner query of an EXISTS or COUNT subquery to a
@@ -4072,26 +4148,24 @@ impl CypherTranslator {
     }
 
     /// Starts a pattern subplan from the row it runs for, for correlated
-    /// execution: the leaf `NodeScan` of `anchor` reads `ParameterScan(columns)`
+    /// execution: the leaf `NodeScan` of `anchor` reads `row`
     /// (the row's variables the subplan uses). When the row binds `anchor`
     /// itself, the scan rebinds it as a node, as a `MATCH` after it does,
     /// and checks its label.
-    fn import_row(op: LogicalOperator, anchor: &str, columns: &[String]) -> LogicalOperator {
+    fn import_row(op: LogicalOperator, anchor: &str, row: &LogicalOperator) -> LogicalOperator {
         match op {
             LogicalOperator::NodeScan(mut scan)
                 if scan.variable == anchor && scan.input.is_none() =>
             {
-                scan.input = Some(Box::new(LogicalOperator::ParameterScan(ParameterScanOp {
-                    columns: columns.to_vec(),
-                })));
+                scan.input = Some(Box::new(row.clone()));
                 LogicalOperator::NodeScan(scan)
             }
             LogicalOperator::Expand(mut expand) => {
-                expand.input = Box::new(Self::import_row(*expand.input, anchor, columns));
+                expand.input = Box::new(Self::import_row(*expand.input, anchor, row));
                 LogicalOperator::Expand(expand)
             }
             LogicalOperator::Filter(mut filter) => {
-                filter.input = Box::new(Self::import_row(*filter.input, anchor, columns));
+                filter.input = Box::new(Self::import_row(*filter.input, anchor, row));
                 LogicalOperator::Filter(filter)
             }
             other => other,
@@ -4352,8 +4426,10 @@ impl CypherTranslator {
         lifted: Vec<LiftedComprehension>,
     ) -> Result<LogicalOperator> {
         // The variables of the row each comprehension runs for: those of the
-        // input, not the lists collected before it
-        let outer = input.bound_variables(self.call_scope.borrow().as_ref());
+        // input, not the lists collected before it. After a CALL without YIELD
+        // they are not all known.
+        let outer = (input.bound_variables(self.call_scope.borrow().as_ref()))
+            .filter(|_| self.after_call.borrow().is_none());
         let mut current_input = input;
 
         for LiftedComprehension {
@@ -4372,7 +4448,20 @@ impl CypherTranslator {
             let subplan = if imports.is_empty() {
                 subplan
             } else {
-                Self::import_row(subplan, &anchor, &imports)
+                let row = LogicalOperator::ParameterScan(ParameterScanOp {
+                    columns: imports.clone(),
+                });
+                let elements = PatternElements::of(&subplan).unproven_in(
+                    &current_input,
+                    self.call_scope.borrow().as_ref(),
+                    &PatternElements::default(),
+                );
+                let row = if elements.is_empty() {
+                    row
+                } else {
+                    elements.check(row)
+                };
+                Self::import_row(subplan, &anchor, &row)
             };
             let collected = LogicalOperator::Aggregate(AggregateOp {
                 group_by: vec![],
@@ -4661,7 +4750,8 @@ fn levels_added(clause: &ast::Clause) -> Option<DepthBound> {
         if aggregates { 3 } else { 0 }
     };
     match clause {
-        ast::Clause::Match(clause) => match_levels(clause),
+        // In the body of a CALL its rows are checked (see `on_checked_rows`).
+        ast::Clause::Match(clause) => match_levels(clause).map(|depth| depth.after(bound(1, 4))),
         // The join, whose condition takes the parts of the filters below it
         // that read earlier rows. Parts of an AND joined again, balanced, may
         // nest deeper than it did, but no deeper than twice; those of several

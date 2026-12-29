@@ -22,8 +22,8 @@
     },
     "changed graphalytics_wcc": {
       "adjacency_reads": 10000,
-      "allocated_bytes": 9437022,
-      "allocations": 38796,
+      "allocated_bytes": 9437157,
+      "allocations": 38799,
       "budget_checks": 3,
       "chunks_built": 1,
       "deadline_checks": 146,
@@ -530,8 +530,8 @@
     },
     "loaded graphalytics_wcc": {
       "adjacency_reads": 10000,
-      "allocated_bytes": 9508464,
-      "allocations": 39352,
+      "allocated_bytes": 9508311,
+      "allocations": 39354,
       "budget_checks": 3,
       "chunks_built": 1,
       "deadline_checks": 147,
@@ -854,8 +854,8 @@
       "visibility_tests": 365575
     },
     "loaded scan_aggregate": {
-      "allocated_bytes": 2043735,
-      "allocations": 803,
+      "allocated_bytes": 2043159,
+      "allocations": 801,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -873,8 +873,8 @@
       "visibility_tests": 8036
     },
     "loaded scan_aggregate_sql": {
-      "allocated_bytes": 1961625,
-      "allocations": 772,
+      "allocated_bytes": 1960761,
+      "allocations": 769,
       "budget_checks": 4,
       "chunks_built": 2,
       "column_reads": 8004,
@@ -892,8 +892,8 @@
       "visibility_tests": 8036
     },
     "loaded scan_filter": {
-      "allocated_bytes": 1275806,
-      "allocations": 5489,
+      "allocated_bytes": 1274910,
+      "allocations": 5487,
       "budget_checks": 3,
       "column_reads": 205046,
       "grant_growths": 3,
@@ -905,8 +905,8 @@
       "visibility_tests": 8172
     },
     "loaded scan_filter_avg": {
-      "allocated_bytes": 25646,
-      "allocations": 384,
+      "allocated_bytes": 24750,
+      "allocations": 382,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 200000,
@@ -919,8 +919,8 @@
       "visibility_tests": 3126
     },
     "loaded scan_filter_avg_sql": {
-      "allocated_bytes": 30373,
-      "allocations": 428,
+      "allocated_bytes": 29189,
+      "allocations": 425,
       "budget_checks": 1,
       "chunks_built": 1,
       "column_reads": 200000,
@@ -933,8 +933,8 @@
       "visibility_tests": 3126
     },
     "loaded scan_filter_sql": {
-      "allocated_bytes": 1277088,
-      "allocations": 5515,
+      "allocated_bytes": 1276192,
+      "allocations": 5513,
       "budget_checks": 3,
       "column_reads": 205046,
       "grant_growths": 3,
@@ -946,8 +946,8 @@
       "visibility_tests": 8172
     },
     "loaded scan_label": {
-      "allocated_bytes": 43002538,
-      "allocations": 202074,
+      "allocated_bytes": 43002250,
+      "allocations": 202073,
       "budget_checks": 99,
       "column_reads": 200000,
       "grant_growths": 99,
@@ -959,8 +959,8 @@
       "visibility_tests": 203126
     },
     "loaded scan_label_sql": {
-      "allocated_bytes": 43003557,
-      "allocations": 202097,
+      "allocated_bytes": 43003269,
+      "allocations": 202096,
       "budget_checks": 99,
       "column_reads": 200000,
       "grant_growths": 99,
@@ -972,8 +972,8 @@
       "visibility_tests": 203126
     },
     "loaded scan_order_limit": {
-      "allocated_bytes": 16572249,
-      "allocations": 51847,
+      "allocated_bytes": 16571353,
+      "allocations": 51845,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 300334,
@@ -990,8 +990,8 @@
       "visibility_tests": 103460
     },
     "loaded scan_order_limit_sql": {
-      "allocated_bytes": 18010588,
-      "allocations": 51854,
+      "allocated_bytes": 18009692,
+      "allocations": 51852,
       "budget_checks": 2,
       "chunks_built": 1,
       "column_reads": 300374,
@@ -1021,8 +1021,8 @@
       "visibility_tests": 80
     },
     "reopened cities": {
-      "allocated_bytes": 2317751,
-      "allocations": 10781,
+      "allocated_bytes": 2317463,
+      "allocations": 10780,
       "budget_checks": 6,
       "column_reads": 10000,
       "grant_growths": 6,
@@ -1065,8 +1065,8 @@
       "visibility_tests": 104
     },
     "reopened names": {
-      "allocated_bytes": 2639308,
-      "allocations": 20277,
+      "allocated_bytes": 2639020,
+      "allocations": 20276,
       "budget_checks": 6,
       "column_reads": 10000,
       "grant_growths": 6,

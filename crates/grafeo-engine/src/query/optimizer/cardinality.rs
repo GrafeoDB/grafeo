@@ -1319,9 +1319,9 @@ impl CardinalityEstimator {
         match op {
             UnaryOp::Not => 1.0 - self.default_selectivity,
             UnaryOp::IsNull => self.selectivity_config.is_null,
-            UnaryOp::IsNotNull => self.selectivity_config.is_not_null,
-            // Negation and unary plus don't change cardinality
-            UnaryOp::Neg | UnaryOp::Pos => 1.0,
+            UnaryOp::IsNotNull | UnaryOp::IsNode => self.selectivity_config.is_not_null,
+            // Negation, unary plus and a check that drops no row don't change cardinality
+            UnaryOp::Neg | UnaryOp::Pos | UnaryOp::HoldsElements => 1.0,
         }
     }
 

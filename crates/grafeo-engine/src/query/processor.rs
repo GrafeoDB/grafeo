@@ -1507,6 +1507,9 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &Substitution<'_>) -
             substitute_in_operator(&mut join.left, params)?;
             for side in &mut join.sides {
                 substitute_in_operator(&mut side.plan, params)?;
+                if let Some(guard) = &mut side.guard {
+                    substitute_in_expression(guard, params)?;
+                }
             }
         }
         LogicalOperator::Bind(bind) => {

@@ -105,8 +105,7 @@ pub fn convert_binary_op(op: BinaryOp) -> Result<BinaryFilterOp> {
 ///
 /// # Errors
 ///
-/// Currently infallible for all `UnaryOp` variants, but returns `Result`
-/// for forward compatibility.
+/// For the check that names hold elements, which is planned as an operator of its own.
 pub fn convert_unary_op(op: UnaryOp) -> Result<UnaryFilterOp> {
     match op {
         UnaryOp::Not => Ok(UnaryFilterOp::Not),
@@ -114,6 +113,10 @@ pub fn convert_unary_op(op: UnaryOp) -> Result<UnaryFilterOp> {
         UnaryOp::IsNotNull => Ok(UnaryFilterOp::IsNotNull),
         UnaryOp::Neg => Ok(UnaryFilterOp::Neg),
         UnaryOp::Pos => Ok(UnaryFilterOp::Pos),
+        UnaryOp::IsNode => Ok(UnaryFilterOp::IsNode),
+        UnaryOp::HoldsElements => Err(Error::Internal(
+            "a check for elements beside another condition".to_string(),
+        )),
     }
 }
 

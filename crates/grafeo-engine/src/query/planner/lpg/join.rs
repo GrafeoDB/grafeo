@@ -7,8 +7,8 @@ use super::{
     UnionOp, Value, common,
 };
 use crate::query::plan::{
-    DelimScanOp, DistinctColumns, LimitOp, ParameterScanOp, ProjectOp, Projection, ReturnOp,
-    SkipOp, SortOp, SubqueryJoinOp, SubquerySide, SubqueryTest,
+    DelimScanOp, DistinctColumns, HIDDEN_COLUMN, LimitOp, ParameterScanOp, ProjectOp, Projection,
+    ReturnOp, SkipOp, SortOp, SubqueryJoinOp, SubquerySide, SubqueryTest,
 };
 use crate::query::sort_by_column::read_new_column_in_a_call;
 use grafeo_common::types::LogicalType;
@@ -417,6 +417,7 @@ impl super::Planner {
                 .collect::<Result<Vec<_>>>()
         };
         let probe_keys = keys_among(columns)?;
+        let rows = self.check_elements(rows, columns, &side.elements, side.guard.as_ref())?;
         let buffer = DelimBuffer::new(rows, probe_keys.clone());
         self.delim_buffers
             .borrow_mut()
@@ -488,8 +489,10 @@ impl super::Planner {
         if scan.columns.iter().any(|name| name == "*") || scan.columns == columns {
             return Ok((operator, columns));
         }
-        let projections = scan
-            .columns
+        let own = (scan.columns.iter()).filter(|name| !name.starts_with(HIDDEN_COLUMN));
+        let mut wanted: Vec<String> = own.cloned().collect();
+        wanted.extend(self.call_columns_around(&scan.columns));
+        let projections = wanted
             .iter()
             .map(|name| {
                 columns
@@ -506,7 +509,7 @@ impl super::Planner {
         let types = vec![LogicalType::Any; projections.len()];
         Ok((
             Box::new(ProjectOperator::new(operator, projections, types)),
-            scan.columns.clone(),
+            wanted,
         ))
     }
 

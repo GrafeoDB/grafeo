@@ -265,6 +265,20 @@ fn path_chain(size: usize) -> String {
     format!("MATCH (start){hops} RETURN start")
 }
 
+/// The names of the rows after a call without `YIELD` are found on a copy of the plan.
+fn path_chain_after_a_call(size: usize) -> String {
+    format!("CALL grafeo.procedures() {}", path_chain(size))
+}
+
+fn optional_path_chain_after_a_call(size: usize) -> String {
+    format!("CALL grafeo.procedures() OPTIONAL {}", path_chain(size))
+}
+
+fn pattern_list_after_a_call(size: usize) -> String {
+    let edges = joined(size, ", ", |i| format!("(p{i})-[:KNOWS]->(p{})", i + 1));
+    format!("CALL grafeo.procedures() MATCH {edges} RETURN p0")
+}
+
 fn match_chain(size: usize) -> String {
     let clauses = joined(size, " ", |i| format!("MATCH (p{i}:Person)"));
     format!("{clauses} RETURN count(*) AS c")
@@ -418,6 +432,24 @@ fn shared_clause_shapes() -> Vec<Shape> {
     vec![
         ("WITH chain", with_chain, MAX_PLAN_DEPTH, MAX_PLAN_DEPTH - 8),
         ("path chain", path_chain, MAX_PLAN_DEPTH, MAX_PLAN_DEPTH - 8),
+        (
+            "path chain after a call",
+            path_chain_after_a_call,
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "optional path chain after a call",
+            optional_path_chain_after_a_call,
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH - 8,
+        ),
+        (
+            "pattern list after a call",
+            pattern_list_after_a_call,
+            MAX_PLAN_DEPTH,
+            MAX_PLAN_DEPTH / 2 - 8,
+        ),
         (
             "MATCH chain",
             match_chain,

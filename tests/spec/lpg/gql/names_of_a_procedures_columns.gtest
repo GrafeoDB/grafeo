@@ -1,0 +1,186 @@
+# A column of a procedure called without YIELD that has the name of a variable of the statement
+# (0.6.5): the name is the statement's own variable, and a write after the call changed the
+# procedure's node instead. A subquery that reads a name its row does not have is an error; it
+# read null, so NOT EXISTS was true and a DELETE took every node.
+#
+# Four nodes in a chain; third() gives node 3 as n, one() the number 1, three() the numbers 1 to 3.
+
+meta:
+  language: gql
+  model: lpg
+  title: Names of a procedure's columns
+  dataset: empty
+
+tests:
+
+  - name: a_delete_of_the_matched_node
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    statements:
+      - "MATCH (n:P {k: 1}) CALL third() WITH n DETACH DELETE n"
+      - "MATCH (x:P) RETURN x.k AS k ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [3]
+        - [4]
+
+  - name: a_set_on_a_node_matched_after_the_call
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    statements:
+      - "CALL third() MATCH (a:P {k: 1})-[:F]->(n) SET n.hit = true"
+      - "MATCH (x:P) WHERE x.hit RETURN x.k AS k ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+
+  - name: a_merge_after_the_call
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    statements:
+      - "CALL third() MERGE (n:P {k: 2}) SET n.hit = true"
+      - "MATCH (x:P) WHERE x.hit RETURN x.k AS k ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+
+  - name: a_value_of_the_matched_node
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    statements:
+      - "MATCH (n:P {k: 2}) CALL one() INSERT (:Log {k: n.k})"
+      - "MATCH (l:Log) RETURN l.k AS k"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+
+  - name: a_yielded_column_is_read
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    statements:
+      - "CALL one() YIELD n MATCH (x:P) WHERE NOT EXISTS { MATCH (x)-[:F]->(y) WHERE y.k > n } DETACH DELETE x"
+      - "MATCH (x:P) RETURN x.k AS k ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [1]
+        - [2]
+        - [3]
+
+  - name: a_column_nothing_else_names_is_read
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    statements:
+      - "CALL one() MATCH (x:P) WHERE NOT EXISTS { MATCH (x)-[:F]->(y) WHERE y.k > n } DETACH DELETE x"
+      - "MATCH (x:P) RETURN x.k AS k ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [1]
+        - [2]
+        - [3]
+
+  - name: a_star_gives_the_matched_node
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    query: "MATCH (n:P {k: 1}) CALL three() WITH * RETURN count(*) AS c"
+    expect:
+      ordered: true
+      rows:
+        - [3]
+
+  - name: a_distinct_star_counts_the_column
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    query: "MATCH (n:P {k: 1}) CALL three() WITH DISTINCT * RETURN count(*) AS c"
+    expect:
+      ordered: true
+      rows:
+        - [3]
+
+  - name: a_distinct_star_counts_the_column_a_list_hides
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    query: "CALL three() UNWIND [7] AS n WITH DISTINCT * RETURN count(*) AS c"
+    expect:
+      ordered: true
+      rows:
+        - [3]
+
+  - name: a_misspelled_name_in_a_subquery
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    query: "CALL one() MATCH (x:P) WHERE NOT EXISTS { MATCH (x)-[:F]->(y) WHERE y.k > nn } DETACH DELETE x"
+    expect:
+      error: "Undefined variable 'nn'"
+
+  - name: a_subquery_reads_the_column_a_later_match_names
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    query: "CALL one() MATCH (x:P) WHERE NOT EXISTS { MATCH (x)-[:F]->(y) WHERE y.k > n } WITH x MATCH (n:P {k: 2}) RETURN x.k AS x, n.k AS n"
+    expect:
+      ordered: true
+      rows:
+        - [4, 2]
+
+  - name: a_subquery_reads_the_column_its_alias_names
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    query: "CALL three() RETURN COUNT { MATCH (y:P) WHERE y.k <= n } AS n ORDER BY n"
+    expect:
+      ordered: true
+      rows:
+        - [1]
+        - [2]
+        - [3]
+
+  - name: a_created_node_reads_the_column_it_hides
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})-[:F]->(:P {k: 4})"
+      - "CREATE PROCEDURE third() RETURNS (n NODE) AS { MATCH (n:P {k: 3}) RETURN n }"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+      - "CREATE PROCEDURE three() RETURNS (n INTEGER) AS { UNWIND [1, 2, 3] AS n RETURN n }"
+    query: "CALL one() CREATE (n:Q {v: n})"
+    expect:
+      error: "Undefined variable 'n'"

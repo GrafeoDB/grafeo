@@ -17,7 +17,9 @@ mod always_bound;
 #[cfg(feature = "triple-store")]
 pub(crate) use always_bound::BoundSets;
 pub(crate) use always_bound::always_bound;
+pub use pattern_elements::PatternElements;
 
+mod pattern_elements;
 pub(crate) mod subqueries;
 
 mod expression_variables;
@@ -2544,7 +2546,8 @@ fn hash_join_hint(keys: &[(LogicalExpression, LogicalExpression)]) -> String {
 /// Format a logical expression compactly for EXPLAIN output.
 fn fmt_expr(expr: &LogicalExpression) -> String {
     match expr {
-        LogicalExpression::Variable(name) => name.clone(),
+        // No control character of a `HIDDEN_COLUMN`
+        LogicalExpression::Variable(name) => name.replace(['\u{1}', '\u{2}'], " "),
         LogicalExpression::Property { variable, property } => format!("{variable}.{property}"),
         LogicalExpression::MapAccess { base, key } => format!("{}.{key}", fmt_expr(base)),
         LogicalExpression::Literal(val) => format!("{val}"),
@@ -3521,6 +3524,20 @@ pub(crate) fn is_spelled(name: &str, written: &BTreeSet<String>) -> bool {
     !name.starts_with('_') || written.contains(word) || written.contains(name)
 }
 
+/// The start of the name a column of a `CALL` without `YIELD` has where the
+/// statement gives its own name to something else. Its control character keeps
+/// it apart from any name a person writes, as do the ones in the marks in
+/// a `CALL (*)` body: `\u{2}` for all such columns, `\u{1}n` for no longer `n`.
+pub(crate) const HIDDEN_COLUMN: &str = "_hidden\u{1}";
+
+/// The name a result gives `column`, one of `columns`: its own, also for a
+/// [`HIDDEN_COLUMN`], or `None` when another column has that name.
+pub(crate) fn shown_name<'a>(column: &'a str, columns: &[String]) -> Option<&'a str> {
+    (column.strip_prefix(HIDDEN_COLUMN)).map_or(Some(column), |name| {
+        (!columns.iter().any(|other| other == name)).then_some(name)
+    })
+}
+
 /// Whether a `RETURN *` gives the column `name`: one [`is_spelled`], and not
 /// of a form the engine names its own columns by without asking `written`,
 /// which holds the words of comments and strings too. A `DISTINCT` asks
@@ -4187,6 +4204,10 @@ pub struct SubquerySide {
     pub plan: LogicalOperator,
     /// The columns the rows and the subquery match on.
     pub shared: Vec<String>,
+    /// What its patterns use the names of the rows as.
+    pub elements: PatternElements,
+    /// Which rows ask for it, if not all: one that the guard rejects may hold anything.
+    pub guard: Option<LogicalExpression>,
     /// What a match does.
     pub test: SubqueryTest,
 }
@@ -5548,6 +5569,12 @@ pub enum UnaryOp {
     IsNull,
     /// IS NOT NULL check.
     IsNotNull,
+    /// Whether a variable holds a node: false for a null, a value and an edge, and never an
+    /// error. No language writes it.
+    IsNode,
+    /// The check that the names of two lists, of nodes and of edges, hold these or nulls: any
+    /// other row is an error. No language writes it.
+    HoldsElements,
 }
 
 #[cfg(test)]
@@ -7805,7 +7832,7 @@ mod catalogue {
     catalogue!(
         unary_op_name,
         UNARY_OP_NAMES,
-        UnaryOp: Not, Neg, Pos, IsNull, IsNotNull
+        UnaryOp: Not, Neg, Pos, IsNull, IsNotNull, IsNode, HoldsElements
     );
 
     catalogue!(

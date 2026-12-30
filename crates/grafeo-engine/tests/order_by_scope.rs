@@ -1455,3 +1455,130 @@ fn a_pattern_in_an_order_by_reads_the_column_of_its_name() {
         }
     }
 }
+
+/// Alix and Gus, each with an `:M` of their own behind an `R` and a `:T` behind an `S`.
+fn people_with_things() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (a:P {name: 'Alix'})-[:R]->(:M {name: 'm1', k: 1}), (a)-[:S]->(:T {name: 't1'}), \
+         (g:P {name: 'Gus'})-[:R]->(:M {name: 'm2', k: 2}), (g)-[:S]->(:T {name: 't2'})",
+    )
+    .unwrap();
+    db
+}
+
+/// The start of a CALL body that imports `a`, as `language` writes it.
+fn call_with_a(language: &str) -> &'static str {
+    match language {
+        "cypher" => "CALL { WITH a",
+        _ => "CALL (a) {",
+    }
+}
+
+/// An ORDER BY by a variable the WITH drops keeps the imports of the CALL body: the `a` of the
+/// clause after it is the outer row's. It was any node, so the counts were 2.
+#[test]
+fn a_sort_by_a_dropped_variable_keeps_the_imports_of_a_call() {
+    for language in LANGUAGES {
+        let db = people_with_things();
+        let call = call_with_a(language);
+
+        let counts = rows(
+            &db,
+            language,
+            &format!(
+                "MATCH (a:P) {call} MATCH (a)-[:R]->(m) WITH m.name AS mn ORDER BY m.k LIMIT 1 \
+                 MATCH (a)-[:S]->(x) RETURN count(x) AS c }} RETURN a.name AS n, c ORDER BY n"
+            ),
+        );
+
+        assert_eq!(
+            counts,
+            [
+                vec![Value::from("Alix"), Value::Int64(1)],
+                vec![Value::from("Gus"), Value::Int64(1)]
+            ],
+            "{language}"
+        );
+    }
+}
+
+/// A DELETE after such a sort takes the nodes of the imported one only. It took those of every
+/// other person too.
+#[test]
+fn a_delete_after_a_sort_in_a_call_reads_the_imported_node() {
+    for language in LANGUAGES {
+        let db = people_with_things();
+        let call = call_with_a(language);
+
+        rows(
+            &db,
+            language,
+            &format!(
+                "MATCH (a:P {{name: 'Alix'}}) {call} MATCH (a)-[:R]->(m) \
+                 WITH m.name AS mn ORDER BY m.k LIMIT 1 \
+                 MATCH (a)-[:S]->(x) DETACH DELETE x RETURN count(*) AS c }} RETURN c"
+            ),
+        );
+
+        assert_eq!(
+            rows(&db, language, "MATCH (t:T) RETURN t.name AS name"),
+            names(&["t2"]),
+            "{language}"
+        );
+    }
+}
+
+/// The RETURN of the body reads the import after such a sort, also where the WHERE of the WITH
+/// reads the dropped variable too. Both were "Undefined variable".
+#[test]
+fn a_return_after_a_sort_in_a_call_reads_the_import() {
+    for language in LANGUAGES {
+        for condition in ["", "WHERE m.k > 0"] {
+            let db = people_with_things();
+            let call = call_with_a(language);
+
+            let found = rows(
+                &db,
+                language,
+                &format!(
+                    "MATCH (a:P) {call} MATCH (a)-[:R]->(m) \
+                     WITH m.name AS mn {condition} ORDER BY m.k LIMIT 1 \
+                     RETURN a.name AS name, mn }} RETURN name, mn ORDER BY name"
+                ),
+            );
+
+            assert_eq!(
+                found,
+                [
+                    vec![Value::from("Alix"), Value::from("m1")],
+                    vec![Value::from("Gus"), Value::from("m2")]
+                ],
+                "{language} `{condition}`"
+            );
+        }
+    }
+}
+
+/// An ORDER BY that starts the part after a NEXT reads the columns of the RETURN before it, not
+/// what an earlier WITH projected: it lost columns, or was "Undefined variable".
+#[test]
+fn an_order_by_after_next_reads_the_columns_of_the_return() {
+    let db = people();
+
+    for with in [
+        "WITH p.name AS n, p.age AS a",
+        "WITH DISTINCT p.name AS n, p.age AS a",
+    ] {
+        let query =
+            format!("MATCH (p:P) {with} RETURN a AS x, 5 AS c NEXT ORDER BY x LIMIT 1 RETURN *");
+        let result = db.execute(&query).unwrap();
+
+        assert_eq!(result.columns, ["x", "c"], "{query}");
+        assert_eq!(
+            result.rows(),
+            [vec![Value::Int64(19), Value::Int64(5)]],
+            "{query}"
+        );
+    }
+}

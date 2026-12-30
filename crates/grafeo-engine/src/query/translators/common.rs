@@ -1099,6 +1099,27 @@ fn pass_on_the_input(plan: &mut LogicalOperator) {
     }
 }
 
+/// The columns the projection of a WITH (`plan`, maybe under the filter of its WHERE) gives: its
+/// items and, in a CALL body, the imports it passes on (see [`with_imports`]).
+#[cfg(any(feature = "gql", feature = "cypher"))]
+fn projected_columns(plan: &LogicalOperator) -> Vec<String> {
+    match plan {
+        LogicalOperator::Project(project) => project
+            .projections
+            .iter()
+            .filter_map(
+                |projection| match (&projection.alias, &projection.expression) {
+                    (Some(alias), _) => Some(alias.clone()),
+                    (None, LogicalExpression::Variable(name)) => Some(name.clone()),
+                    (None, _) => None,
+                },
+            )
+            .collect(),
+        LogicalOperator::Filter(filter) => projected_columns(&filter.input),
+        _ => Vec::new(),
+    }
+}
+
 /// Filters the rows of a WITH that neither aggregates nor is `WITH *` (`plan`, its projection) by
 /// `predicate`, which may read variables of its input the WITH does not project (openCypher's
 /// WHERE of a WITH): the projection keeps them for the filter. With DISTINCT they go right after
@@ -1113,20 +1134,7 @@ pub(crate) fn filter_keeping_input(
     call_scope: Option<&HashSet<String>>,
     names: &GeneratedNames,
 ) -> (LogicalOperator, Option<Vec<String>>) {
-    let projected: Vec<String> = match &plan {
-        LogicalOperator::Project(project) => project
-            .projections
-            .iter()
-            .filter_map(
-                |projection| match (&projection.alias, &projection.expression) {
-                    (Some(alias), _) => Some(alias.clone()),
-                    (None, LogicalExpression::Variable(name)) => Some(name.clone()),
-                    (None, _) => None,
-                },
-            )
-            .collect(),
-        _ => Vec::new(),
-    };
+    let projected = projected_columns(&plan);
     let mut read = HashSet::new();
     collect_expression_variables(&predicate, &mut read);
     // A subquery reads the input's variables it names, which the walk
@@ -1204,7 +1212,9 @@ pub(crate) fn project_columns(input: LogicalOperator, columns: Vec<String>) -> L
 /// does not project (`WITH a.name AS name ORDER BY a.age`, as openCypher's
 /// ORDER BY reads after a WITH that neither aggregates nor is DISTINCT): the
 /// projection keeps those variables for the sort, and a projection of the
-/// WITH's own columns, `projected`, after the sort drops them again. A name in
+/// WITH's own columns after the sort drops them again. Those are the columns
+/// of `plan`, the imports of a CALL body among them, or `with_columns` where a
+/// WHERE keeps others too (see [`filter_keeping_input`]). A name in
 /// a subquery of a key is one of the input's or the subquery's own; where that
 /// is not known here, the whole input is kept. A WITH of another shape sorts
 /// as it is, and planning reports the variables it lacks.
@@ -1212,8 +1222,9 @@ pub(crate) fn project_columns(input: LogicalOperator, columns: Vec<String>) -> L
 pub(crate) fn sort_keeping_input(
     plan: LogicalOperator,
     keys: Vec<SortKey>,
-    projected: Vec<String>,
+    with_columns: Option<Vec<String>>,
 ) -> LogicalOperator {
+    let projected = with_columns.unwrap_or_else(|| projected_columns(&plan));
     let mut read = HashSet::new();
     let mut named = HashSet::new();
     let mut known = true;
@@ -1247,18 +1258,7 @@ pub(crate) fn sort_keeping_input(
     if whole_input {
         pass_on_the_input(&mut plan);
     }
-    LogicalOperator::Project(ProjectOp {
-        projections: projected
-            .into_iter()
-            .map(|name| Projection {
-                expression: LogicalExpression::Variable(name),
-                alias: None,
-            })
-            .collect(),
-        input: Box::new(wrap_sort(plan, keys)),
-        pass_through_input: false,
-        group_variables: Vec::new(),
-    })
+    project_columns(wrap_sort(plan, keys), projected)
 }
 
 /// The variables of the rows a WITH or RETURN (`clause`, the end of `plan`)

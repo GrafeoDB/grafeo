@@ -110,13 +110,10 @@ fn overlap_with(
     seen
 }
 
-/// The second statement's row is there exactly when it returned `Ok`.
+/// The second statement returned `Ok`, and its row is there.
 fn assert_second_kept(seen: &Seen) {
-    assert_eq!(
-        seen.left.1,
-        i64::from(seen.second.is_ok()),
-        "rows of the second thread's INSERT"
-    );
+    assert_eq!(seen.second, Ok(()), "the second thread's INSERT");
+    assert_eq!(seen.left.1, 1, "rows of the second thread's INSERT");
 }
 
 #[test]

@@ -1184,7 +1184,12 @@ impl GqlTranslator {
                         plan = wrap_filter(plan, predicate);
                     }
                     ast::QueryClause::OrderByAndPage(page) => {
-                        plan = self.apply_order_by_and_page(plan, page, sort_scope.as_ref())?;
+                        plan = self.apply_order_by_and_page(
+                            plan,
+                            page,
+                            sort_scope.as_ref(),
+                            with_columns.clone(),
+                        )?;
                     }
                     // The statement's graph, which `focus` checked is the
                     // one every part reads.
@@ -1197,6 +1202,9 @@ impl GqlTranslator {
                 after_optional_match =
                     matches!(clause, ast::QueryClause::Match(found) if found.optional);
             }
+            // The RETURN comes next, so an ORDER BY that starts the part after
+            // a NEXT sorts the columns of that, not those of the last WITH.
+            self.sort_scope.replace(None);
         } else {
             // Legacy path: process MATCH, then UNWIND, then MERGE separately
             for match_clause in &query.match_clauses {
@@ -2518,12 +2526,14 @@ impl GqlTranslator {
 
     /// Applies an `<order by and page statement>` before the result statement
     /// to `plan`: its ORDER BY, then its OFFSET, then its LIMIT. The clauses
-    /// after it read only the rows it keeps, in its order.
+    /// after it read only the rows it keeps, in its order. `with_columns` are
+    /// the columns of a WITH before it whose WHERE keeps others too.
     fn apply_order_by_and_page(
         &self,
         mut plan: LogicalOperator,
         page: &ast::OrderByAndPage,
         after_with: Option<&sort::SortScope>,
+        with_columns: Option<Vec<String>>,
     ) -> Result<LogicalOperator> {
         if let Some(order_by) = &page.order_by {
             plan = match after_with {
@@ -2536,16 +2546,7 @@ impl GqlTranslator {
                     if scope.aggregating || scope.distinct {
                         wrap_sort(plan, keys)
                     } else {
-                        let projected = scope
-                            .items
-                            .iter()
-                            .filter_map(|item| match (&item.alias, &item.expression) {
-                                (Some(alias), _) => Some(alias.clone()),
-                                (None, ast::Expression::Variable(name)) => Some(name.clone()),
-                                (None, _) => None,
-                            })
-                            .collect();
-                        super::common::sort_keeping_input(plan, keys, projected)
+                        super::common::sort_keeping_input(plan, keys, with_columns)
                     }
                 }
                 None => {

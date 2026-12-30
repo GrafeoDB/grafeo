@@ -241,6 +241,12 @@ Correctness release: many queries that returned wrong rows, or changed the wrong
 - **A `CREATE` cannot read a procedure's column by the name it creates**: `CALL mine() CREATE (n:Q {v: n})` is an error now. `CALL mine() YIELD n AS m CREATE (n:Q {v: m})` does what it did.
 - **`memory_usage()` gives the items of a text or vector index before its first search**: after an open, `item_count` was 0 until a search used the index. The first call counts them, which reads the property of a text index from the file; until the first search the number may be older than the last writes.
 - **Parquet files with extreme date keys load**: `LOAD DATA ... FORMAT PARQUET` stopped with a panic on a map whose key is a date or timestamp far outside the usual years.
+- **An `ORDER BY` after a `WITH` keeps the imports of a `CALL` body**: in GQL and Cypher, `CALL (a) { MATCH (a)-[:R]->(m) WITH m.name AS name ORDER BY m.k LIMIT 1 MATCH (a)-[:S]->(x) DETACH DELETE x ... }` took any node for the last `a`, so it deleted too much; a `RETURN` of `a` there was "Undefined variable". It happened where the sort reads a variable that the `WITH` leaves out.
+- **An `ORDER BY` right after `NEXT` sorts the columns before it**: `WITH p.name AS n, p.age AS a RETURN a AS x NEXT ORDER BY x` failed with "Undefined variable", or lost the columns that the `WITH` did not have.
+- **A `FILTER` after an `EXISTS` reads only the rows the `EXISTS` keeps**: `FILTER EXISTS { MATCH (a)-[:R]->()-[:R]->() } FILTER 100 / a.k > 1` failed with a division by zero from a row the first filter drops.
+- **A write after a `text_score` reaches every row**: `MATCH (n:Doc) WHERE text_score(n.body, 'lisbon') < 0.5 SET n.body = 'porto'` scored the rows after the first 2,048 against the texts it had just written, so some were left out without an error. The same held for an `INSERT` of texts. Such a write now reads its rows first.
+- **A `WHERE` inside the pattern of an `INSERT` or a `MERGE` of one node is an error**: it was ignored, so `MERGE (n:P WHERE n.age > 30)` found a node of any age. Put the condition in a `WHERE` before the write.
+- **A datetime from the epoch whose local time is out of range is an error**: `datetime({epochMillis: 9223372036854775, timezone: '+02:00'})` was in the year -290308; it is `22008` now, as from other fields.
 
 ### Contributors
 

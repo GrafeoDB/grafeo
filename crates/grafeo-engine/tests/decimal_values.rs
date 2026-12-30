@@ -657,8 +657,7 @@ fn sparql_scans_give_literals_as_stored_and_numbers_of_their_type() {
         }"#,
     )
     .unwrap();
-    // The subject orders the rows; it is projected too, as an ORDER BY of a
-    // variable the SELECT leaves out fails (inbox), and dropped here.
+    // The subject orders the rows; it is projected too, and dropped here.
     let values = |projection: &str| {
         rows(
             &db,

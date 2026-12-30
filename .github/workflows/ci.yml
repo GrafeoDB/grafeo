@@ -58,7 +58,8 @@ jobs:
 
       # Every job that calls cargo names both components of rust-toolchain.toml:
       # without them the first call adds them to the installed toolchain, which
-      # now and then fails on a conflict over bin/cargo-fmt.
+      # now and then fails on a conflict over bin/cargo-fmt. The MSRV and Miri
+      # jobs need neither: they name their toolchain instead of that file's.
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
@@ -430,9 +431,9 @@ jobs:
       # This catches integration issues across feature combinations.
       # Spec tests are excluded here as they run in the dedicated rust-spec job.
       # Line tables keep file and line in backtraces at a fraction of the size
-      # of full debug info.
+      # of full debug info. Every test runs, so one failure hides no other.
       - name: Run tests
-        run: cargo nextest run --all-features --workspace --exclude grafeo-spec-tests
+        run: cargo nextest run --all-features --workspace --exclude grafeo-spec-tests --no-fail-fast
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"

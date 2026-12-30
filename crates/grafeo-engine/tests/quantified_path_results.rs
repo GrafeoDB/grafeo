@@ -556,7 +556,7 @@ fn a_simple_cycle_ends_at_its_start() {
 // same clause did not bind
 // ---------------------------------------------------------------------------
 
-/// After a WITH that passes the path on, as the inbox note found it.
+/// After a WITH that passes the path on.
 #[test]
 fn the_length_of_a_path_after_with() {
     let db = people();
@@ -576,7 +576,7 @@ fn the_length_of_a_path_after_with() {
     );
 }
 
-/// A renamed path, after an OPTIONAL MATCH as in the inbox note.
+/// A renamed path, after an OPTIONAL MATCH.
 #[test]
 fn the_length_of_an_optional_path_after_with() {
     let db = people();

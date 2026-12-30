@@ -294,8 +294,7 @@ fn a_read_before_a_delete_sees_the_deleted_nodes_labels() {
     db.execute("INSERT (:Person:Boxer {name: 'Butch'})")
         .unwrap();
     let before = db.current_epoch();
-    // A later commit: a delete marks the node deleted at the epoch it
-    // reads at (inbox: deletes keep the start epoch).
+    // Another commit between `before` and the delete.
     db.execute("INSERT (:City {name: 'Barcelona'})").unwrap();
     db.execute("MATCH (p:Person {name: 'Butch'}) DELETE p")
         .unwrap();

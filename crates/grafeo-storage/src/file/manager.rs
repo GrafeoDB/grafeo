@@ -30,7 +30,7 @@ use super::v3::header::{
     DATA_START_PAGE, DbHeaderV3, FORMAT_REVISION, FileHeaderV3, PAGE_SIZE, active_header,
     check_format_revision, new_database_id, slot_offset,
 };
-use super::v3::{CheckpointStats, CheckpointWriter, ChunkCipher, ImageReader};
+use super::v3::{CheckpointStats, CheckpointWriter, ChunkCipher, ImageReader, ReusedChunks};
 use grafeo_common::storage::{ChunkFetch, ChunkPlace};
 use std::sync::Arc;
 
@@ -563,7 +563,14 @@ impl GrafeoFileManager {
         sections: &[&dyn Section],
         header: &CheckpointHeader,
     ) -> Result<CheckpointStats> {
-        self.write_checkpoint_releasing(sections, sections.len(), || {}, |_| Ok(()), header, false)
+        self.write_checkpoint_releasing(
+            sections,
+            sections.len(),
+            || {},
+            |_| Ok(()),
+            header,
+            ReusedChunks::InPlace,
+        )
     }
 
     /// Writes `sections` as [`write_checkpoint`](Self::write_checkpoint)
@@ -571,9 +578,8 @@ impl GrafeoFileManager {
     /// before the others: a caller that holds writers off while it writes
     /// the sections that have no versions lets them go on there, and writes
     /// the rest as of the snapshot it took. `release` is not called when a
-    /// section before it fails (it is dropped). With `leaving_tails` a chunk
-    /// the image reuses leaves a page with something else behind it (see
-    /// [`CheckpointWriter::leaving_tails`]).
+    /// section before it fails (it is dropped). `reused` says where the chunks
+    /// the image reuses go.
     ///
     /// # Errors
     ///
@@ -587,7 +593,7 @@ impl GrafeoFileManager {
             &grafeo_common::storage::PublishedImage<'_>,
         ) -> std::result::Result<(), String>,
         header: &CheckpointHeader,
-        leaving_tails: bool,
+        reused: ReusedChunks,
     ) -> Result<CheckpointStats> {
         if self.read_only {
             return Err(Error::Internal(
@@ -637,9 +643,12 @@ impl GrafeoFileManager {
                     active,
                 );
             }
-            if leaving_tails {
-                writer = writer.leaving_tails();
-            }
+            writer = match reused {
+                ReusedChunks::InPlace => writer,
+                ReusedChunks::MovedDown => writer.moving_down(),
+                ReusedChunks::LeavingTails => writer.leaving_tails(),
+                ReusedChunks::Packed => writer.packing(),
+            };
             let mut release = Some(release);
             for (number, section) in sections.iter().enumerate() {
                 if number == held
@@ -1014,6 +1023,16 @@ impl GrafeoFileManager {
     #[must_use]
     pub fn last_checkpoint_stats(&self) -> Option<CheckpointStats> {
         *self.last_checkpoint.lock()
+    }
+
+    /// The pages the active image uses, and the free ones between them.
+    #[must_use]
+    pub fn image_pages(&self) -> (u64, u64) {
+        let active = self.active.lock();
+        let used: u64 = active.runs.iter().map(|run| run.count).sum();
+        let end = active.runs.iter().map(|run| run.first + run.count).max();
+        let span = end.map_or(0, |end| end - super::v3::header::DATA_START_PAGE);
+        (used, span.saturating_sub(used))
     }
 
     /// The id of the active image: this file's database id and the
@@ -4064,12 +4083,163 @@ mod tests {
         }
     }
 
-    /// Once at least half of the pages an image spans are free, a checkpoint
-    /// moves the chunks it reuses into free pages before them, and the file
-    /// shrinks; the moved chunks read back, also after a reopen. With less
-    /// free, reused chunks stay where they are.
+    /// A checkpoint that moves chunks down takes those past the live size,
+    /// whatever is free, and no other: moving one before it would not shorten
+    /// the file. An ordinary one moves the same from half free on, and none
+    /// below.
     #[test]
-    fn reused_chunks_move_down_once_half_of_the_file_is_free() {
+    fn only_reused_chunks_past_the_live_size_move_down() {
+        let dir = test_dir();
+        let path = dir.path().join("quarter.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        let checkpoint = |chunks: &[(u32, u8)], reused: ReusedChunks| {
+            let section = Sized {
+                size: 3 * 4096,
+                chunks: chunks.to_vec(),
+            };
+            let stats = manager
+                .write_checkpoint_releasing(
+                    &[&section as &dyn Section],
+                    1,
+                    || {},
+                    |_| Ok(()),
+                    &header(3),
+                    reused,
+                )
+                .unwrap();
+            (
+                stats.chunks_written,
+                stats.chunks_reused,
+                stats.chunks_moved,
+            )
+        };
+        let mut chunks: Vec<(u32, u8)> = (0..8).map(|column| (column, 1)).collect();
+        checkpoint(&chunks, ReusedChunks::InPlace);
+        let dense = manager.file_size().unwrap();
+
+        // Written anew, they lie past the live size: they move into the pages
+        // of those they replaced, and the others stay.
+        for (count, fill) in [(3, 2), (1, 3)] {
+            for (_, now) in &mut chunks[..count] {
+                *now = fill;
+            }
+            assert_eq!(
+                checkpoint(&chunks, ReusedChunks::InPlace),
+                (count, 8 - count, 0)
+            );
+            assert!(manager.file_size().unwrap() > dense);
+            assert_eq!(checkpoint(&chunks, ReusedChunks::MovedDown), (0, 8, count));
+            assert!(manager.file_size().unwrap() <= dense, "as long as a copy");
+            assert_eq!(
+                checkpoint(&chunks, ReusedChunks::MovedDown),
+                (0, 8, 0),
+                "dense"
+            );
+        }
+
+        // All of them: half is free, and an ordinary checkpoint moves them.
+        for (_, fill) in &mut chunks {
+            *fill = 4;
+        }
+        assert_eq!(checkpoint(&chunks, ReusedChunks::InPlace), (8, 0, 0));
+        assert_eq!(checkpoint(&chunks, ReusedChunks::InPlace), (0, 8, 8));
+        assert!(manager.file_size().unwrap() <= dense, "as long as a copy");
+
+        // Six: less than half is free, and it moves none.
+        for (_, fill) in &mut chunks[..6] {
+            *fill = 5;
+        }
+        assert_eq!(checkpoint(&chunks, ReusedChunks::InPlace), (6, 2, 0));
+        let sparse = manager.file_size().unwrap();
+        assert_eq!(checkpoint(&chunks, ReusedChunks::InPlace), (0, 8, 0));
+        assert_eq!(manager.file_size().unwrap(), sparse);
+
+        drop(manager);
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        let read: Vec<(u32, Vec<u8>)> = stored_chunks(&reopened)
+            .into_iter()
+            .map(|(column, bytes, _)| (column, bytes))
+            .collect();
+        let expected: Vec<(u32, Vec<u8>)> = chunks
+            .iter()
+            .map(|(column, fill)| (*column, vec![*fill; 3 * 4096]))
+            .collect();
+        assert_eq!(read, expected);
+    }
+
+    /// A packing checkpoint moves every chunk behind the dense start of the
+    /// file to it when they fit there, else past the end, so the next one
+    /// finds the room. The chunks at the dense start stay.
+    #[test]
+    fn packing_checkpoints_leave_the_file_dense_after_at_most_two() {
+        let dir = test_dir();
+        let path = dir.path().join("packed.grafeo");
+        let manager = GrafeoFileManager::create(&path, None).unwrap();
+        let checkpoint = |chunks: &[(u32, u8)], reused: ReusedChunks| {
+            let section = Sized {
+                size: 3 * 4096,
+                chunks: chunks.to_vec(),
+            };
+            let stats = manager
+                .write_checkpoint_releasing(
+                    &[&section as &dyn Section],
+                    1,
+                    || {},
+                    |_| Ok(()),
+                    &header(3),
+                    reused,
+                )
+                .unwrap();
+            (stats.chunks_written, stats.chunks_moved)
+        };
+        let columns = |count: u32, fill: u8| -> Vec<(u32, u8)> {
+            (0..count).map(|column| (column, fill)).collect()
+        };
+        checkpoint(&columns(40, 1), ReusedChunks::InPlace);
+        let dense = manager.file_size().unwrap();
+
+        // Written anew as large as before: one is enough.
+        let same = columns(40, 2);
+        assert_eq!(checkpoint(&same, ReusedChunks::InPlace), (40, 0));
+        assert_eq!(manager.image_pages(), (121, 121));
+        // The directory it follows lies before them, in the first page.
+        assert_eq!(checkpoint(&same, ReusedChunks::Packed), (0, 40));
+        assert_eq!(manager.image_pages(), (121, 1));
+        assert_eq!(manager.file_size().unwrap(), dense);
+        assert_eq!(checkpoint(&same, ReusedChunks::Packed), (0, 0), "dense");
+
+        // One chunk more does not fit into the pages of the forty.
+        let larger = columns(41, 3);
+        assert_eq!(checkpoint(&larger, ReusedChunks::InPlace), (41, 0));
+        assert_eq!(checkpoint(&larger, ReusedChunks::Packed), (0, 41));
+        assert_eq!(checkpoint(&larger, ReusedChunks::Packed), (0, 41));
+        assert_eq!(manager.image_pages(), (124, 0));
+
+        // The four before the first change stay.
+        let mut changed = larger;
+        for (_, fill) in &mut changed[4..6] {
+            *fill = 4;
+        }
+        assert_eq!(checkpoint(&changed, ReusedChunks::InPlace), (2, 0));
+        for _ in 0..2 {
+            assert_eq!(checkpoint(&changed, ReusedChunks::Packed), (0, 37));
+        }
+        assert_eq!(manager.image_pages(), (124, 0));
+
+        drop(manager);
+        let reopened = GrafeoFileManager::open(&path, None).unwrap();
+        for ((column, bytes, _), (expected, fill)) in
+            stored_chunks(&reopened).into_iter().zip(&changed)
+        {
+            assert_eq!((column, bytes), (*expected, vec![*fill; 3 * 4096]));
+        }
+    }
+
+    /// A chunk left alone past a large free run moves into it, and the file
+    /// shrinks; the moved chunk reads back, also after a reopen. Once the file
+    /// is dense, it stays.
+    #[test]
+    fn a_reused_chunk_moves_down_once_the_file_is_mostly_free() {
         let dir = test_dir();
         let path = dir.path().join("shrink.grafeo");
         let manager = GrafeoFileManager::create(&path, None).unwrap();

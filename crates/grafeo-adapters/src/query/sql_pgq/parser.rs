@@ -890,10 +890,9 @@ impl<'a> Parser<'a> {
         };
 
         let mut args = Vec::new();
-        if self.current.kind == TokenKind::Star {
-            // Handle COUNT(*)
+        if self.current.kind == TokenKind::Star && !distinct && name.eq_ignore_ascii_case("count") {
+            // COUNT(*) has no argument; no other call takes a `*`
             self.advance();
-            args.push(Expression::Variable("*".to_string()));
         } else if self.current.kind != TokenKind::RParen {
             args.push(self.parse_expression()?);
             while self.current.kind == TokenKind::Comma {
@@ -1141,6 +1140,12 @@ impl<'a> Parser<'a> {
     }
 
     fn error(&self, message: &str) -> grafeo_common::utils::error::Error {
+        // The lexer's error token of a comment without its end.
+        let message = if self.current.text.starts_with("/*") {
+            "The comment is not closed: '*/' is missing"
+        } else {
+            message
+        };
         QueryError::new(QueryErrorKind::Syntax, format!("[SQL/PGQ] {message}"))
             .with_span(self.current.span)
             .with_source(self.source.to_string())
@@ -1523,6 +1528,31 @@ mod tests {
             "Expected parse error for: {}",
             query
         );
+    }
+
+    /// Reported by weeksie in #881.
+    #[test]
+    fn a_comment_that_is_not_closed_is_a_syntax_error() {
+        const TABLE: &str = "GRAPH_TABLE (MATCH (a:Person) COLUMNS (a.name AS n))";
+        for query in [
+            format!("SELECT * FROM {TABLE} /* LIMIT 1"),
+            format!("SELECT * FROM {TABLE}; /* the end"),
+            format!("SELECT * FROM {TABLE} /*/ LIMIT 1"),
+            format!("SELECT * /* FROM {TABLE}"),
+            format!("/* SELECT * FROM {TABLE}"),
+            "SELECT * FROM GRAPH_TABLE (MATCH (a:Person) /* COLUMNS (a.name AS n))".to_string(),
+            "SELECT * FROM GRAPH_TABLE (MATCH (a:Person) COLUMNS (a.name AS n) /* )".to_string(),
+        ] {
+            let err = Parser::new(&query).parse().expect_err(&query).to_string();
+            assert!(err.contains("The comment is not closed"), "{query}: {err}");
+        }
+        for query in [
+            format!("/**/ SELECT * /* a\nb */ FROM {TABLE} /* c */ ; /* d */"),
+            format!("SELECT '/* text' AS t FROM {TABLE}"),
+            format!("SELECT * FROM {TABLE} -- /* one line"),
+        ] {
+            parse_ok(&query);
+        }
     }
 
     #[test]

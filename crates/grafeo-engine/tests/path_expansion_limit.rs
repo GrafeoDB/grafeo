@@ -76,12 +76,28 @@ fn a_search_runs_at_its_exact_count_and_fails_one_below() {
             5,
         ),
         (
-            // GQL binds a named edge of a variable-length pattern with its path, whose edges
-            // the edge's property map and WHERE read: the row copies the path's 3 elements.
-            // The charge follows the copies made; if the hidden path stops being built for
-            // an edge list alone, this count falls with it.
-            "and an edge list, from its path of 3 elements per row",
+            // Nothing reads the path of this one, so the row copies its edge alone
+            "and an edge list of 1 element copied per row",
             "MATCH (s:Star)-[es:E*1..2]->(t) RETURN es",
+            5 + 5,
+            5,
+        ),
+        (
+            // Conditions on each edge are checked as the search goes: they need no path
+            "a condition on each edge copies nothing",
+            "MATCH (s:Star) (()-[e:E WHERE id(e) >= 0]->()){1,2} (t) RETURN t.n AS n",
+            5,
+            5,
+        ),
+        (
+            "nor do labels in a repeated part",
+            "MATCH ((:Star)-[:E]->(:Leaf)){1,2} RETURN 1 AS one",
+            5,
+            5,
+        ),
+        (
+            "a path that is read beside its conditions is copied",
+            "MATCH p = ((:Star)-[:E]->(:Leaf)){1,2} RETURN length(p) AS l",
             5 + 5 * 3,
             5,
         ),

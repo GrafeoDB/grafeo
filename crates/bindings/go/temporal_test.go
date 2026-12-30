@@ -518,3 +518,27 @@ func TestATimeInADaylightSavingGapKeepsItsInstant(t *testing.T) {
 		t.Errorf("%v arrived typed %v, came back as %#v", gap, typed, back)
 	}
 }
+
+// An offset with seconds, which openCypher has and the types here do not
+// hold, comes back as its tag, and the tag goes in again as the value.
+func TestAnOffsetWithSecondsComesBackAsItsTag(t *testing.T) {
+	db, err := OpenInMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, c := range []struct{ gqlType, tag, text string }{
+		{"TIME", "$time", "12:34:56+02:05:59"},
+		{"ZONED DATETIME", "$zoned_datetime", "2024-03-15T12:34:56-02:05:07"},
+	} {
+		var value any = map[string]any{c.tag: c.text}
+		for range 2 {
+			typed, back := typedBack(t, db, c.gqlType, value)
+			tagged, ok := back.(map[string]any)
+			if !typed || !ok || len(tagged) != 1 || tagged[c.tag] != c.text {
+				t.Errorf("%s %s arrived typed %v, came back as %#v", c.gqlType, c.text, typed, back)
+			}
+			value = back
+		}
+	}
+}

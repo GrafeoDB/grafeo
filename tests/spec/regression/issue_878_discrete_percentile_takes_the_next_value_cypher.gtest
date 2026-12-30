@@ -1,0 +1,81 @@
+# percentileDisc gives the first value at or past the percentile: 0.9 of five values is the fifth
+# (#878).
+# Reported by weeksie in #878.
+
+meta:
+  language: cypher
+  model: lpg
+  requires: [cypher]
+  section: regression
+  title: "The discrete percentile"
+  dataset: empty
+
+tests:
+
+  - name: percentile_0_of_five_values
+    query: "UNWIND [1, 2, 3, 4, 5] AS x RETURN percentileDisc(x, 0.0) AS v"
+    expect:
+      rows:
+        - [1]
+
+  - name: percentile_20_of_five_values
+    query: "UNWIND [1, 2, 3, 4, 5] AS x RETURN percentileDisc(x, 0.2) AS v"
+    expect:
+      rows:
+        - [1]
+
+  - name: percentile_30_of_five_values
+    query: "UNWIND [1, 2, 3, 4, 5] AS x RETURN percentileDisc(x, 0.3) AS v"
+    expect:
+      rows:
+        - [2]
+
+  - name: percentile_50_of_five_values
+    query: "UNWIND [1, 2, 3, 4, 5] AS x RETURN percentileDisc(x, 0.5) AS v"
+    expect:
+      rows:
+        - [3]
+
+  - name: percentile_90_of_five_values
+    query: "UNWIND [1, 2, 3, 4, 5] AS x RETURN percentileDisc(x, 0.9) AS v"
+    expect:
+      rows:
+        - [5]
+
+  - name: percentile_100_of_five_values
+    query: "UNWIND [1, 2, 3, 4, 5] AS x RETURN percentileDisc(x, 1.0) AS v"
+    expect:
+      rows:
+        - [5]
+
+  - name: percentile_70_of_three_values
+    query: "UNWIND [1, 2, 3] AS x RETURN percentileDisc(x, 0.7) AS v"
+    expect:
+      rows:
+        - [3]
+
+  - name: percentile_25_of_four_values
+    query: "UNWIND [1, 2, 3, 4] AS x RETURN percentileDisc(x, 0.25) AS v"
+    expect:
+      rows:
+        - [1]
+
+  - name: percentile_90_of_one_value
+    query: "UNWIND [3] AS x RETURN percentileDisc(x, 0.9) AS v"
+    expect:
+      rows:
+        - [3]
+
+  - name: delete_above_the_percentile
+    setup_gql:
+      - "INSERT (:Reading {v: 1}), (:Reading {v: 2}), (:Reading {v: 3}), (:Reading {v: 4}), (:Reading {v: 5})"
+    statements:
+      - "MATCH (n:Reading) WITH percentileDisc(n.v, 0.9) AS cut MATCH (m:Reading) WHERE m.v > cut DETACH DELETE m"
+      - "MATCH (z:Reading) RETURN z.v AS v"
+    expect:
+      rows:
+        - [1]
+        - [2]
+        - [3]
+        - [4]
+        - [5]

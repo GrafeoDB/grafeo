@@ -103,3 +103,28 @@ tests:
     expect:
       rows:
         - [Gus, 2020, Berlin]
+
+  - name: a_relationship_pattern_declares_the_properties_of_its_nodes
+    setup:
+      - "ALTER CURRENT GRAPH TYPE SET { (:Stop { name :: STRING })-[:LEG]->(:Halt { code :: INT64 }) }"
+      - "CREATE (:Stop {name: 'Centraal'})-[:LEG]->(:Halt {code: 7})"
+    query: "CREATE (:Stop {name: 5})"
+    expect:
+      error: "property 'name' on :Stop expects STRING"
+
+  - name: add_declares_a_node_type_with_properties
+    setup:
+      - "ALTER CURRENT GRAPH TYPE SET { (:Halt) }"
+      - "ALTER CURRENT GRAPH TYPE ADD { (:Stop { name :: STRING }) }"
+    query: "CREATE (:Stop {name: 5})"
+    expect:
+      error: "property 'name' on :Stop expects STRING"
+
+  - name: an_undirected_pattern_allows_both_directions
+    setup:
+      - "ALTER CURRENT GRAPH TYPE SET { (:Stop)-[:NEAR]-(:Halt) }"
+      - "CREATE (:Stop)-[:NEAR]->(:Halt), (:Halt)-[:NEAR]->(:Stop)"
+    query: "MATCH ()-[n:NEAR]->() RETURN count(n) AS near"
+    expect:
+      rows:
+        - [2]

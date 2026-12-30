@@ -276,6 +276,22 @@ impl Decimal {
         )
     }
 
+    /// The sum as [`checked_add`](Self::checked_add) gives it, or, where that
+    /// needs more than 38 digits, at the largest scale that fits: the digits
+    /// past it are rounded half away from zero.
+    ///
+    /// # Errors
+    ///
+    /// [`DecimalError::Overflow`] when the integer part needs more than 38
+    /// digits.
+    pub fn checked_add_rounded(&self, other: &Self) -> Result<Self, DecimalError> {
+        let sum_at = |scale| self.rescale(scale)?.checked_add(&other.rescale(scale)?);
+        (0..=self.scale.max(other.scale))
+            .rev()
+            .find_map(|scale| sum_at(scale).ok())
+            .ok_or(DecimalError::Overflow)
+    }
+
     /// The difference, at the larger scale of the two.
     ///
     /// # Errors
@@ -1323,6 +1339,31 @@ mod tests {
             max.checked_add(&d("0.1")).unwrap_err(),
             DecimalError::Overflow
         );
+    }
+
+    #[test]
+    fn a_rounded_sum_gives_up_digits_after_the_point_only() {
+        let sum = |left: &str, right: &str| d(left).checked_add_rounded(&d(right));
+        // Exact where 38 digits hold it, at the scale `checked_add` gives
+        let exact = sum("1.50", "2.255").unwrap();
+        assert_eq!((exact, exact.scale()), (d("3.755"), 3));
+        // 19 digits before the point leave 19 after it
+        let nanos = "9223372036854775807";
+        let tiny = "0.00000000000000000000000000000000000005";
+        assert_eq!(sum(nanos, tiny), Ok(d(nanos)));
+        assert_eq!(sum(tiny, nanos), Ok(d(nanos)));
+        assert_eq!(
+            sum(nanos, "0.12345678901234567895"),
+            Ok(d("9223372036854775807.123456789012345679"))
+        );
+        assert_eq!(
+            sum("-9223372036854775807", "-0.12345678901234567895"),
+            Ok(d("-9223372036854775807.123456789012345679"))
+        );
+        let most = "9".repeat(38);
+        assert_eq!(sum(&most, "0.4"), Ok(d(&most)));
+        assert_eq!(sum(&most, "0.5"), Err(DecimalError::Overflow));
+        assert_eq!(sum(&most, "1"), Err(DecimalError::Overflow));
     }
 
     #[test]

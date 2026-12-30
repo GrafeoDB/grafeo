@@ -98,15 +98,27 @@ impl Timestamp {
         Self(self.0.saturating_sub(micros))
     }
 
-    /// Returns the duration between this timestamp and another.
+    /// Returns the microseconds between this timestamp and another, at most an `i64`.
+    ///
+    /// Returns a positive value if `other` is before `self`, negative otherwise.
+    #[deprecated(since = "0.6.5", note = "use `checked_duration_since`")]
+    #[must_use]
+    pub const fn duration_since(self, other: Self) -> i64 {
+        self.0.saturating_sub(other.0)
+    }
+
+    /// Returns the duration between this timestamp and another; `None` past the about 292
+    /// years that a duration counts in nanoseconds.
     ///
     /// Returns a positive value if `other` is before `self`, negative otherwise.
     #[must_use]
-    pub const fn duration_since(self, other: Self) -> i64 {
-        self.0 - other.0
+    pub fn checked_duration_since(self, other: Self) -> Option<super::Duration> {
+        let nanos = self.0.checked_sub(other.0)?.checked_mul(1000)?;
+        Some(super::Duration::from_nanos(nanos))
     }
 
-    /// Creates a timestamp from a date and time.
+    /// Creates a timestamp from a date and time in the range of
+    /// [`checked_from_date_time`](Self::checked_from_date_time); any other overflows.
     #[must_use]
     pub fn from_date_time(date: super::Date, time: super::Time) -> Self {
         let day_micros = date.as_days() as i64 * 86_400_000_000;
@@ -116,6 +128,18 @@ impl Timestamp {
         // If the time has an offset, subtract it to get UTC
         let offset_micros = time.offset_seconds().unwrap_or(0) as i64 * 1_000_000;
         Self(day_micros + time_micros - offset_micros)
+    }
+
+    /// Creates a timestamp from a date and time; `None` when its microseconds
+    /// from 1970 do not fit an `i64`, in UTC or on the local clock the time is
+    /// written in: from -290308-12-21T19:59:05.224192 to
+    /// 294247-01-10T04:00:54.775807.
+    #[must_use]
+    pub fn checked_from_date_time(date: super::Date, time: super::Time) -> Option<Self> {
+        let local = local_micros(date, time);
+        let utc = local - i128::from(time.offset_seconds().unwrap_or(0)) * 1_000_000;
+        i64::try_from(local).ok()?;
+        i64::try_from(utc).ok().map(Self)
     }
 
     /// Extracts the date component (UTC).
@@ -181,20 +205,40 @@ impl Timestamp {
         }
     }
 
-    /// Adds a temporal duration to this timestamp.
+    /// Adds a temporal duration to this timestamp; past the range, the first or the last one.
+    #[deprecated(since = "0.6.5", note = "use `checked_add_duration`")]
     #[must_use]
     pub fn add_duration(self, dur: &super::Duration) -> Self {
+        let end = if dur.goes_back() { i64::MIN } else { i64::MAX };
+        self.checked_add_duration(dur).unwrap_or(Self(end))
+    }
+
+    /// Adds a temporal duration to this timestamp; `None` past the first or the last one.
+    #[must_use]
+    pub fn checked_add_duration(self, dur: &super::Duration) -> Option<Self> {
         // Add months via date arithmetic
         let date = self
             .to_date()
-            .add_duration(&super::Duration::from_months(dur.months()));
-        let time = self.to_time();
-        let base = Self::from_date_time(date, time);
+            .checked_add_duration(&super::Duration::from_months(dur.months()))?;
         // Add days and nanos directly
-        let day_micros = dur.days() * 86_400_000_000;
-        let nano_micros = dur.nanos() / 1000;
-        Self(base.0 + day_micros + nano_micros)
+        let micros = local_micros(date, self.to_time())
+            + i128::from(dur.days()) * 86_400_000_000
+            + i128::from(dur.nanos() / 1000);
+        i64::try_from(micros).ok().map(Self)
     }
+
+    /// Subtracts a duration from this timestamp, as
+    /// [`checked_add_duration`](Self::checked_add_duration).
+    #[must_use]
+    pub fn checked_sub_duration(self, dur: &super::Duration) -> Option<Self> {
+        self.checked_add_duration(&dur.checked_neg_for_datetime()?)
+    }
+}
+
+/// The microseconds from 1970 to `time` on `date`, whatever its offset. In `i128`: the midnight
+/// of the first day is below `i64::MIN`.
+fn local_micros(date: super::Date, time: super::Time) -> i128 {
+    i128::from(date.as_days()) * 86_400_000_000 + i128::from(time.as_nanos() / 1000)
 }
 
 impl fmt::Debug for Timestamp {
@@ -283,6 +327,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_date_and_time_past_what_a_timestamp_counts_is_none() {
+        use crate::types::{Date, Time};
+        const HOUR: i64 = 3_600_000_000;
+        // The day and the microsecond of the day of `i64::MAX` and `i64::MIN`.
+        let (last, last_at) = (106_751_991, 14_454_775_807);
+        let (first, first_at) = (-106_751_992, 71_945_224_192);
+        for (day, at, offset_hours, held) in [
+            (last, last_at, 0, Some(i64::MAX)),
+            (last, last_at + 1, 0, None),
+            (first, first_at, 0, Some(i64::MIN)),
+            (first, first_at - 1, 0, None),
+            // Only the UTC count overflows, then only the local one.
+            (last, last_at, -1, None),
+            (last, last_at + 1, 1, None),
+            (first, first_at, 1, None),
+            (first, first_at - 1, -1, None),
+            // Both fit, up to the widest offset.
+            (last, last_at, 1, Some(i64::MAX - HOUR)),
+            (last, last_at, 18, Some(i64::MAX - 18 * HOUR)),
+            (last, last_at - HOUR, -1, Some(i64::MAX)),
+            (first, first_at, -1, Some(i64::MIN + HOUR)),
+            (first, first_at, -18, Some(i64::MIN + 18 * HOUR)),
+            (first, first_at + HOUR, 1, Some(i64::MIN)),
+            (last + 1, 0, 0, None),
+            (first, 0, 0, None),
+            (i32::MAX, 0, 0, None),
+            (i32::MIN, 0, 0, None),
+        ] {
+            let time = Time::from_nanos(u64::try_from(at).unwrap() * 1000)
+                .unwrap()
+                .with_offset(offset_hours * 3600);
+            let timestamp = Timestamp::checked_from_date_time(Date::from_days(day), time);
+            assert_eq!(
+                timestamp.map(|timestamp| timestamp.as_micros()),
+                held,
+                "day {day}, microsecond {at}, offset {offset_hours}"
+            );
+        }
+    }
+
+    #[test]
     fn test_timestamp_creation() {
         let ts = Timestamp::from_secs(1000);
         assert_eq!(ts.as_secs(), 1000);
@@ -314,8 +399,221 @@ mod tests {
         let ts3 = ts.sub_micros(1_000_000);
         assert_eq!(ts3.as_secs(), 999);
 
-        assert_eq!(ts2.duration_since(ts), 1_000_000);
-        assert_eq!(ts.duration_since(ts2), -1_000_000);
+        let second = super::super::Duration::from_seconds;
+        assert_eq!(ts2.checked_duration_since(ts), Some(second(1)));
+        assert_eq!(ts.checked_duration_since(ts2), Some(second(-1)));
+    }
+
+    /// The least nanoseconds have no negative, but a datetime keeps microseconds, and those do.
+    /// Reported by Threadwise in PR #888.
+    #[test]
+    fn a_datetime_minus_the_least_duration_is_exact() {
+        use crate::types::{Duration, ZonedDatetime};
+        let start = Timestamp::from_secs(1_704_067_200); // 2024-01-01T00:00:00Z
+        let zoned = ZonedDatetime::from_timestamp_offset(start, 7200);
+        let micros = i64::MAX / 1000;
+        let (last, fits) = (i64::MAX, i64::MAX - micros);
+        for nanos in [i64::MIN, i64::MIN + 1] {
+            let least = Duration::from_nanos(nanos);
+            let later = start.checked_sub_duration(&least).unwrap();
+            assert_eq!(later.to_local_text(), "2316-04-11T23:47:16.854775");
+            let later = zoned.checked_sub_duration(&least).unwrap();
+            assert_eq!(later.to_string(), "2316-04-12T01:47:16.854775+02:00");
+            // The last datetime, and one microsecond past it
+            let sum = |micros| Timestamp::from_micros(micros).checked_sub_duration(&least);
+            assert_eq!(sum(fits), Some(Timestamp::from_micros(last)));
+            assert_eq!(sum(fits + 1), None);
+        }
+        for least in [
+            Duration::from_months(i64::MIN),
+            Duration::from_days(i64::MIN),
+        ] {
+            for from in [Timestamp::from_micros(i64::MIN), start] {
+                assert_eq!(from.checked_sub_duration(&least), None, "{least}");
+            }
+            assert_eq!(zoned.checked_sub_duration(&least), None, "{least}");
+        }
+        // The other parts go back as for a date: the month first, then the days and the time
+        let part = Duration::new(1, 1, 1_000);
+        let earlier = start.checked_sub_duration(&part).unwrap();
+        assert_eq!(earlier.to_local_text(), "2023-11-29T23:59:59.999999");
+    }
+
+    #[test]
+    fn sums_and_differences_past_the_range_are_none() {
+        use crate::types::{Date, Duration, ZonedDatetime};
+        let micro = Duration::from_nanos(1000);
+        let (first, last) = (
+            Timestamp::from_micros(i64::MIN),
+            Timestamp::from_micros(i64::MAX),
+        );
+        assert_eq!(last.checked_add_duration(&micro), None);
+        assert_eq!(first.checked_add_duration(&micro.neg()), None);
+        assert_eq!(
+            first.checked_add_duration(&Duration::default()),
+            Some(first)
+        );
+        assert_eq!(last.checked_add_duration(&Duration::default()), Some(last));
+        assert_eq!(
+            last.checked_add_duration(&Duration::from_months(i64::MAX)),
+            None
+        );
+        assert_eq!(
+            first.checked_add_duration(&Duration::from_days(i64::MIN)),
+            None
+        );
+
+        // The local clock and the instant must both fit.
+        let hour = Duration::from_seconds(3600);
+        for (instant, offset, step) in
+            [(last, 0, hour), (last, -7200, hour), (first, 0, hour.neg())]
+        {
+            let zoned = ZonedDatetime::from_timestamp_offset(instant, offset);
+            assert_eq!(zoned.checked_add_duration(&step), None, "{offset}");
+        }
+
+        let (first_day, last_day) = (Date::from_days(i32::MIN), Date::from_days(i32::MAX));
+        let day = Duration::from_days(1);
+        assert_eq!(last_day.checked_add_duration(&day), None);
+        assert_eq!(
+            last_day.checked_sub_duration(&Duration::default()),
+            Some(last_day)
+        );
+        assert_eq!(first_day.checked_sub_duration(&day), None);
+        assert_eq!(
+            first_day.checked_add_duration(&Duration::default()),
+            Some(first_day)
+        );
+        for months in [
+            i64::MIN,
+            i64::from(i32::MIN) * 12,
+            i64::from(i32::MAX) * 12,
+            i64::MAX,
+        ] {
+            assert_eq!(
+                first_day.checked_add_duration(&Duration::from_months(months)),
+                None,
+                "{months}"
+            );
+            assert_eq!(
+                last_day.checked_add_duration(&Duration::from_months(months)),
+                None,
+                "{months}"
+            );
+        }
+
+        assert_eq!(last.checked_duration_since(first), None);
+        let longest = i64::MAX / 1000;
+        let zero = Timestamp::from_micros(0);
+        assert!(
+            Timestamp::from_micros(longest)
+                .checked_duration_since(zero)
+                .is_some()
+        );
+        assert_eq!(
+            Timestamp::from_micros(longest + 1).checked_duration_since(zero),
+            None
+        );
+        for (long, one) in [
+            (Duration::from_months(i64::MAX), Duration::from_months(1)),
+            (Duration::from_days(i64::MAX), Duration::from_days(1)),
+            (Duration::from_nanos(i64::MAX), Duration::from_nanos(1)),
+        ] {
+            assert_eq!(long.checked_add(one), None);
+            assert_eq!(
+                long.neg()
+                    .checked_sub(one)
+                    .and_then(|least| least.checked_sub(one)),
+                None
+            );
+            assert_eq!(
+                long.checked_sub(one).and_then(|less| less.checked_add(one)),
+                Some(long)
+            );
+        }
+    }
+
+    /// The names that go in 0.7.0: as the new ones where the result fits, else the first or the
+    /// last value.
+    #[test]
+    #[expect(deprecated, reason = "tests the deprecated names")]
+    fn the_old_sums_and_differences_stop_at_the_ends() {
+        use crate::types::{Date, Duration, ZonedDatetime};
+        let (least, most) = (i64::MIN, i64::MAX);
+        let day = Duration::from_days(1);
+        let (long, back) = (
+            Duration::from_days(1 << 40),
+            Duration::from_days(-(1 << 40)),
+        );
+
+        let date = Date::from_ymd(2024, 2, 29).unwrap();
+        assert_eq!(
+            Some(date.add_duration(&day)),
+            date.checked_add_duration(&day)
+        );
+        assert_eq!(
+            Some(date.sub_duration(&day)),
+            date.checked_sub_duration(&day)
+        );
+        let (first, last) = (Date::from_days(i32::MIN), Date::from_days(i32::MAX));
+        assert_eq!(
+            [date.add_duration(&long), date.sub_duration(&back)],
+            [last; 2]
+        );
+        assert_eq!(
+            [date.add_duration(&back), date.sub_duration(&long)],
+            [first; 2]
+        );
+
+        let noon = Timestamp::from_secs(1_700_000_000);
+        assert_eq!(
+            Some(noon.add_duration(&day)),
+            noon.checked_add_duration(&day)
+        );
+        let (first, last) = (Timestamp::from_micros(least), Timestamp::from_micros(most));
+        assert_eq!(
+            [noon.add_duration(&long), noon.add_duration(&back)],
+            [last, first]
+        );
+        assert_eq!(
+            noon.duration_since(Timestamp::from_secs(1_699_999_999)),
+            1_000_000
+        );
+        assert_eq!(
+            [last.duration_since(first), first.duration_since(last)],
+            [most, least]
+        );
+
+        for (offset, start, end) in [
+            (
+                7200,
+                "-290308-12-21T21:59:05.224192+02:00",
+                "294247-01-10T04:00:54.775807+02:00",
+            ),
+            (
+                -7200,
+                "-290308-12-21T19:59:05.224192-02:00",
+                "294247-01-10T02:00:54.775807-02:00",
+            ),
+        ] {
+            let zoned = ZonedDatetime::from_timestamp_offset(noon, offset);
+            assert_eq!(
+                Some(zoned.add_duration(&day)),
+                zoned.checked_add_duration(&day)
+            );
+            let ends = [zoned.add_duration(&back), zoned.add_duration(&long)];
+            assert_eq!(ends.map(|end| end.to_string()), [start, end]);
+        }
+
+        let (one, two) = (Duration::new(1, 2, 3), Duration::new(4, 6, 8));
+        assert_eq!(Some(one.add(two)), one.checked_add(two));
+        assert_eq!(Some(one.sub(two)), one.checked_sub(two));
+        let (short, long) = (
+            Duration::new(least, least, least),
+            Duration::new(most, most, most),
+        );
+        assert_eq!([long.add(one), long.sub(short)], [long; 2]);
+        assert_eq!([short.sub(one), short.sub(long)], [short; 2]);
     }
 
     #[test]
@@ -389,7 +687,7 @@ mod tests {
         use crate::types::Duration;
         let ts = Timestamp::from_secs(1_700_000_000); // 2023-11-14T22:13:20Z
         let dur = Duration::from_days(1);
-        let result = ts.add_duration(&dur);
+        let result = ts.checked_add_duration(&dur).unwrap();
         // Adding 1 day = 86400 seconds = 86_400_000_000 microseconds
         assert_eq!(result.as_micros() - ts.as_micros(), 86_400_000_000);
     }
@@ -399,7 +697,7 @@ mod tests {
         use crate::types::Duration;
         let ts = Timestamp::from_secs(1_700_000_000); // 2023-11-14
         let dur = Duration::from_months(2);
-        let result = ts.add_duration(&dur);
+        let result = ts.checked_add_duration(&dur).unwrap();
         let result_date = result.to_date();
         // Nov + 2 months = January (next year)
         assert_eq!(result_date.month(), 1);

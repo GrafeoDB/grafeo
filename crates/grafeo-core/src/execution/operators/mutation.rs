@@ -6,7 +6,7 @@
 //! - `CreateOperator`: Creates the nodes and edges of a whole clause
 //! - `DeleteOperator`: Deletes the nodes and edges of a whole clause
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use grafeo_common::types::{EdgeId, LogicalType, NodeId, PropertyKey, Value};
@@ -16,6 +16,7 @@ use super::{GraphWriter, IdKind, Operator, OperatorError, OperatorResult, Sessio
 use crate::execution::chunk::{DataChunk, DataChunkBuilder, copied_column_types};
 use crate::execution::vector::{DEFAULT_VECTOR_CAPACITY, ValueVector};
 use crate::graph::GraphStore;
+use crate::graph::lpg::Node;
 
 /// Trait for validating schema constraints during mutation operations.
 ///
@@ -49,22 +50,27 @@ pub trait ConstraintValidator: Send + Sync {
         properties: &[(String, Value)],
     ) -> Result<(), OperatorError>;
 
-    /// Checks UNIQUE constraint for a node property value.
+    /// Checks UNIQUE constraint for a node property value. `node` is the node
+    /// itself, if it exists already, which the check leaves out: it may have
+    /// the value in another form (`1` and `1.0`).
     ///
     /// # Errors
     ///
-    /// Returns `Err` if a node with the same label already has this value.
+    /// Returns `Err` if another node with the same label already has this value.
     fn check_unique_node_property(
         &self,
         labels: &[String],
         key: &str,
         value: &Value,
+        node: Option<NodeId>,
     ) -> Result<(), OperatorError>;
 
     /// Checks the UNIQUE and NODE KEY constraints on several properties,
     /// which hold for the combination of values, against the full set of
     /// properties a node gets. `node` is the node itself, which the check
-    /// leaves out. ([`check_unique_node_property`](Self::check_unique_node_property)
+    /// leaves out, and `before` the node as a SET finds it: a combination the
+    /// SET does not change needs no check.
+    /// ([`check_unique_node_property`](Self::check_unique_node_property)
     /// covers constraints on one property.)
     ///
     /// # Errors
@@ -76,13 +82,14 @@ pub trait ConstraintValidator: Send + Sync {
         labels: &[String],
         properties: &[(String, Value)],
         node: Option<NodeId>,
+        before: Option<&Node>,
     ) -> Result<(), OperatorError> {
-        let _ = (labels, properties, node);
+        let _ = (labels, properties, node, before);
         Ok(())
     }
 
-    /// Claims the MERGE pattern `key` for the writing transaction, before a
-    /// MERGE creates it: of two transactions that claim one pattern, the
+    /// Claims the MERGE pattern `key` that the writing transaction creates in
+    /// a MERGE: of two transactions that claim one pattern, the
     /// second fails with a retryable write conflict (see
     /// [`merge_claim`](super::merge_claim)). Nothing by default.
     ///
@@ -886,9 +893,11 @@ pub struct CreateOperator {
     steps: Vec<CreateStep>,
     /// Evaluates the computed property values of each step.
     expressions: Vec<PropertyExpressions>,
-    /// The MERGE pattern the steps create, claimed for each row before any
-    /// of them runs; `None` for an INSERT or CREATE.
+    /// The MERGE pattern the steps create, claimed for each row once they ran;
+    /// `None` for an INSERT or CREATE.
     claim: Option<Vec<super::merge_claim::ClaimSource>>,
+    /// The properties that the claim leaves out, by step and place.
+    unclaimed: HashSet<(usize, usize)>,
 }
 
 impl CreateOperator {
@@ -912,18 +921,25 @@ impl CreateOperator {
             steps,
             expressions,
             claim: None,
+            unclaimed: HashSet::new(),
         }
     }
 
     /// Makes the steps the create branch of a MERGE of the pattern `claim`
-    /// lists, in path order: for each row the operator resolves every step's
-    /// properties once, claims the pattern's key with those values (see
-    /// [`GraphWriter::claim_pattern`]), then creates with the same values. A
-    /// row whose bound node is null claims nothing, so the create's own error
-    /// comes out. The steps' properties read the input columns only.
+    /// lists, in path order: the operator creates as for a CREATE, then claims
+    /// the pattern's key for each row with the values it stored (see
+    /// [`GraphWriter::claim_pattern`]); a claim that is lost fails the statement,
+    /// which undoes what it created. `unclaimed` are the properties, by step and
+    /// place in it, whose values read an element the steps create: they may
+    /// differ in each transaction (`id(a)`), so the key leaves them out.
     #[must_use]
-    pub fn with_claim(mut self, claim: Vec<super::merge_claim::ClaimSource>) -> Self {
+    pub fn with_claim(
+        mut self,
+        claim: Vec<super::merge_claim::ClaimSource>,
+        unclaimed: HashSet<(usize, usize)>,
+    ) -> Self {
         self.claim = Some(claim);
+        self.unclaimed = unclaimed;
         self
     }
 
@@ -1010,55 +1026,30 @@ impl Operator for CreateOperator {
         let mut out = DataChunk::new(columns);
         out.set_count(rows.len());
 
-        // A MERGE's create branch: every row's values first, then each row's
-        // claim, before anything is created with those values.
-        let mut resolved = match &self.claim {
-            Some(claim) => {
-                // One list, step by step, a row's values each.
-                let mut resolved = Vec::with_capacity(self.steps.len() * rows.len());
-                for (step, expressions) in self.steps.iter().zip(&mut self.expressions) {
-                    let properties = match step {
-                        CreateStep::Node { properties, .. }
-                        | CreateStep::Edge { properties, .. } => properties,
-                    };
-                    for row in 0..rows.len() {
-                        resolved.push(expressions.resolve_row(
-                            properties,
-                            &out,
-                            row,
-                            &self.writer,
-                        )?);
-                    }
-                }
-                for row in 0..rows.len() {
-                    if let Some(key) = self.claim_key(claim, &resolved, rows.len(), &out, row)? {
-                        self.writer.claim_pattern(&key)?;
-                    }
-                }
-                Some(resolved)
-            }
-            None => None,
+        // A MERGE's create branch keeps the values of every step, a row's each, for its claim.
+        // None may be null: such a row matched nothing, whatever the graph holds.
+        let mut claimed = Vec::new();
+        let mut claim = |step: usize, properties: &[(String, Value)]| {
+            OperatorError::refuse_null_in_merge(properties)?;
+            let part = |(index, (key, value)): (usize, &(String, Value))| {
+                let read = self.unclaimed.contains(&(step, index));
+                (key.clone(), if read { Value::Null } else { value.clone() })
+            };
+            claimed.push(properties.iter().enumerate().map(part).collect::<Vec<_>>());
+            Ok::<_, OperatorError>(())
         };
-        let writer = &self.writer;
-        let mut values = |index: usize,
-                          expressions: &mut PropertyExpressions,
-                          properties: &[(String, PropertySource)],
-                          out: &DataChunk,
-                          row: usize|
-         -> Result<Vec<(String, Value)>, OperatorError> {
-            match &mut resolved {
-                Some(resolved) => Ok(std::mem::take(&mut resolved[index * rows.len() + row])),
-                None => expressions.resolve_row(properties, out, row, writer),
-            }
-        };
-
         for (index, (step, expressions)) in self.steps.iter().zip(&mut self.expressions).enumerate()
         {
             match step {
                 CreateStep::Node { labels, properties } => {
                     let mut ids = ValueVector::with_capacity(LogicalType::Node, rows.len());
                     for row in 0..rows.len() {
-                        let properties = values(index, expressions, properties, &out, row)?;
+                        let mut properties =
+                            expressions.resolve_row(properties, &out, row, &self.writer)?;
+                        if self.claim.is_some() {
+                            self.writer.store_lists_as_vectors(labels, &mut properties);
+                            claim(index, &properties)?;
+                        }
                         ids.push_node_id(self.writer.create_node(labels, properties)?);
                     }
                     out.push_column(ids);
@@ -1075,7 +1066,11 @@ impl Operator for CreateOperator {
                     for row in 0..rows.len() {
                         let from = NodeId(id_at(&out, *from_column, row, START)?);
                         let to = NodeId(id_at(&out, *to_column, row, END)?);
-                        let properties = values(index, expressions, properties, &out, row)?;
+                        let properties =
+                            expressions.resolve_row(properties, &out, row, &self.writer)?;
+                        if self.claim.is_some() {
+                            claim(index, &properties)?;
+                        }
                         let edge_id = self.writer.create_edge(from, to, edge_type, properties)?;
                         if let Some(ids) = &mut ids {
                             ids.push_edge_id(edge_id);
@@ -1084,6 +1079,13 @@ impl Operator for CreateOperator {
                     if let Some(ids) = ids {
                         out.push_column(ids);
                     }
+                }
+            }
+        }
+        if let Some(claim) = &self.claim {
+            for row in 0..rows.len() {
+                if let Some(key) = self.claim_key(claim, &claimed, rows.len(), &out, row)? {
+                    self.writer.claim_pattern(&key)?;
                 }
             }
         }
@@ -2176,7 +2178,7 @@ mod tests {
             MockInput::boxed(node_id_chunk(&[node])),
             0,
             vec![(
-                "*".to_string(),
+                crate::execution::operators::MAP_ASSIGNMENT.to_string(),
                 PropertySource::Constant(Value::Map(Arc::new(map))),
             )],
             vec![LogicalType::Int64],
@@ -2219,7 +2221,7 @@ mod tests {
             MockInput::boxed(node_id_chunk(&[node])),
             0,
             vec![(
-                "*".to_string(),
+                crate::execution::operators::MAP_ASSIGNMENT.to_string(),
                 PropertySource::Constant(Value::Map(Arc::new(map))),
             )],
             vec![LogicalType::Int64],
@@ -2318,6 +2320,7 @@ mod tests {
                 _labels: &[String],
                 _key: &str,
                 _value: &Value,
+                _: Option<NodeId>,
             ) -> Result<(), OperatorError> {
                 Ok(())
             }
@@ -2577,6 +2580,7 @@ mod tests {
             _labels: &[String],
             _key: &str,
             _value: &Value,
+            _: Option<NodeId>,
         ) -> Result<(), OperatorError> {
             Ok(())
         }

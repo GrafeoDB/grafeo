@@ -98,7 +98,8 @@ impl Date {
         };
 
         let parts: Vec<&str> = s.splitn(3, '-').collect();
-        if parts.len() != 3 {
+        // An integer's own parser takes a `+` before the digits
+        if parts.len() != 3 || s.contains('+') {
             return None;
         }
         let year: i32 = parts[0].parse().ok()?;
@@ -121,22 +122,18 @@ impl Date {
         super::Timestamp::from_micros(self.0 as i64 * 86_400_000_000)
     }
 
-    /// Adds a duration to this date.
+    /// Adds a duration to this date; `None` past the first or the last date.
     ///
     /// Month components are added first (clamping day to month's max),
     /// then day components.
     #[must_use]
-    pub fn add_duration(self, dur: &super::Duration) -> Self {
+    pub fn checked_add_duration(self, dur: &super::Duration) -> Option<Self> {
         let (mut y, mut m, mut d) = self.to_ymd();
 
         // Add months
         if dur.months() != 0 {
-            let total_months = y as i64 * 12 + (m as i64 - 1) + dur.months();
-            y = i32::try_from(total_months.div_euclid(12)).unwrap_or(if total_months < 0 {
-                i32::MIN
-            } else {
-                i32::MAX
-            });
+            let total_months = (y as i64 * 12 + (m as i64 - 1)).checked_add(dur.months())?;
+            y = i32::try_from(total_months.div_euclid(12)).ok()?;
             // reason: rem_euclid(12) + 1 is in [1, 12], always fits u32
             #[allow(clippy::cast_possible_truncation)]
             {
@@ -150,14 +147,35 @@ impl Date {
         }
 
         // Add days
-        let days = days_from_civil(y, m, d) as i64 + dur.days();
-        Self(i32::try_from(days).unwrap_or(if days < 0 { i32::MIN } else { i32::MAX }))
+        let days = civil_days(y, m, d).checked_add(dur.days())?;
+        i32::try_from(days).ok().map(Self)
     }
 
-    /// Subtracts a duration from this date.
+    /// Adds a duration to this date; past the range, the first or the last date.
+    #[deprecated(since = "0.6.5", note = "use `checked_add_duration`")]
+    #[must_use]
+    pub fn add_duration(self, dur: &super::Duration) -> Self {
+        let back = dur.months().min(dur.days()) < 0;
+        self.checked_add_duration(dur)
+            .unwrap_or(Self(if back { i32::MIN } else { i32::MAX }))
+    }
+
+    /// Subtracts a duration from this date; past the range, the first or the last date.
+    #[deprecated(since = "0.6.5", note = "use `checked_sub_duration`")]
     #[must_use]
     pub fn sub_duration(self, dur: &super::Duration) -> Self {
-        self.add_duration(&dur.neg())
+        let back = dur.months().min(dur.days()) < 0;
+        self.checked_sub_duration(dur)
+            .unwrap_or(Self(if back { i32::MAX } else { i32::MIN }))
+    }
+
+    /// Subtracts a duration from this date, as
+    /// [`checked_add_duration`](Self::checked_add_duration).
+    #[must_use]
+    pub fn checked_sub_duration(self, dur: &super::Duration) -> Option<Self> {
+        // A date reads no nanoseconds, so theirs need not fit
+        let dur = super::Duration::new(dur.months(), dur.days(), 0);
+        self.checked_add_duration(&dur.checked_neg()?)
     }
 
     /// Truncates this date to the given unit.
@@ -200,14 +218,8 @@ impl fmt::Display for Date {
 // ---------------------------------------------------------------------------
 
 /// Converts (year, month, day) to days since Unix epoch (1970-01-01).
-pub(crate) fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
-    let days = civil_days(year, month, day);
-    i32::try_from(days).unwrap_or(if days < 0 { i32::MIN } else { i32::MAX })
-}
-
-/// [`days_from_civil`] before it is narrowed to an `i32`.
 fn civil_days(year: i32, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year } as i64;
+    let y = i64::from(year) - i64::from(month <= 2);
     let era = y.div_euclid(400);
     // reason: rem_euclid(400) is in [0, 399], always fits u32
     #[allow(clippy::cast_possible_truncation)]
@@ -380,7 +392,7 @@ mod tests {
         // Jan 31 + 1 month should clamp to Feb 28 (non-leap year)
         let d = Date::from_ymd(2025, 1, 31).unwrap();
         let dur = Duration::from_months(1);
-        let result = d.add_duration(&dur);
+        let result = d.checked_add_duration(&dur).unwrap();
         assert_eq!(result.to_string(), "2025-02-28");
     }
 
@@ -390,7 +402,7 @@ mod tests {
         // Jan 31 + 1 month in a leap year should clamp to Feb 29
         let d = Date::from_ymd(2024, 1, 31).unwrap();
         let dur = Duration::from_months(1);
-        let result = d.add_duration(&dur);
+        let result = d.checked_add_duration(&dur).unwrap();
         assert_eq!(result.to_string(), "2024-02-29");
     }
 
@@ -399,7 +411,7 @@ mod tests {
         use crate::types::Duration;
         let d = Date::from_ymd(2025, 3, 1).unwrap();
         let dur = Duration::from_days(10);
-        let result = d.add_duration(&dur);
+        let result = d.checked_add_duration(&dur).unwrap();
         assert_eq!(result.to_string(), "2025-03-11");
     }
 
@@ -408,7 +420,7 @@ mod tests {
         use crate::types::Duration;
         let d = Date::from_ymd(2025, 3, 15).unwrap();
         let dur = Duration::from_months(2);
-        let result = d.sub_duration(&dur);
+        let result = d.checked_sub_duration(&dur).unwrap();
         assert_eq!(result.to_string(), "2025-01-15");
     }
 }

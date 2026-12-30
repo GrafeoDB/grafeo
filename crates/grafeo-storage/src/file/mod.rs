@@ -70,4 +70,4 @@ pub mod v3;
 pub use format::{DbHeader, FileHeader, MAGIC};
 pub use manager::{CheckpointHeader, ChunkReader, GrafeoFileManager, ImageStats};
 pub use space::InsufficientSpace;
-pub use v3::CheckpointStats;
+pub use v3::{CheckpointStats, ReusedChunks};

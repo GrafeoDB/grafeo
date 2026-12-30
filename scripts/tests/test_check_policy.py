@@ -530,6 +530,31 @@ def test_t1_transitive_io_dependency_names_the_path() -> None:
     ]
 
 
+def test_t1_leaves_out_only_the_condition_no_grafeo_build_meets() -> None:
+    edges = {
+        **CLEAN,
+        "grafeo-common": [("js-sys", None)],
+        "js-sys": [("tokio", None)],
+    }
+    chain = "grafeo-core -> grafeo-common -> js-sys -> tokio"
+    unmet = 'cfg(all(target_os = "emscripten", wasm_bindgen_unstable_tokio))'
+    for targets, reached in [
+        ([unmet], False),
+        (['cfg(target_os = "emscripten")'], True),
+        ([unmet, None], True),
+        ([None], True),
+    ]:
+        graph = metadata(edges)
+        for node in graph["resolve"]["nodes"]:
+            for dep in node["deps"]:
+                if dep["name"] == "tokio" and "#js-sys@" in node["id"]:
+                    dep["dep_kinds"] = [{"kind": None, "target": t} for t in targets]
+        messages = [f.message for f in check_policy.boundary_findings(graph)]
+        found = f"grafeo-core reaches tokio through {chain}" in messages
+        assert found is reached, (targets, messages)
+        assert reached or messages == []
+
+
 def test_t1_build_dependencies_count_but_dev_dependencies_do_not() -> None:
     edges = {
         **CLEAN,

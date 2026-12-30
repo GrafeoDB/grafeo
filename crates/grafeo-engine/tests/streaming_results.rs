@@ -552,3 +552,71 @@ fn an_owned_stream_outside_a_transaction_reads_on_after_its_session_drops() {
         assert_eq!(rows, 5, "pulled first {pulled_first}: every row");
     }
 }
+
+/// Which statements stream: a sort, a limit or a skip below a projection runs inside the stream's
+/// source, and one nothing hides is refused, as in 0.6.4. Streamed since #890 reads the RETURN's
+/// properties after the limit: `ORDER BY ... SKIP ... LIMIT`.
+#[test]
+fn what_a_projection_covers_streams() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("UNWIND range(1, 20) AS i INSERT (:P {k: i, s: 't' || toString(i)})")
+        .unwrap();
+    let text = |from: usize, to: usize| -> Vec<Vec<Value>> {
+        (from..=to)
+            .map(|i| vec![Value::from(format!("t{i}"))])
+            .collect()
+    };
+    for (query, want) in [
+        ("RETURN p.s AS s SKIP 5", text(6, 20)),
+        ("WITH p LIMIT 5 RETURN p.s AS s", text(1, 5)),
+        ("WITH p SKIP 5 RETURN p.s AS s", text(6, 20)),
+        ("WITH p SKIP 5 LIMIT 5 RETURN p.s AS s", text(6, 10)),
+        ("WITH p LIMIT 5 RETURN p.s AS s SKIP 2", text(3, 5)),
+        ("WITH p LIMIT 0 RETURN p.s AS s", vec![]),
+        ("WITH p LIMIT 5 MATCH (p) RETURN p.s AS s", text(1, 5)),
+        ("WITH p LIMIT 5 WHERE p.k > 0 RETURN p.s AS s", text(1, 5)),
+        ("WITH p ORDER BY p.k RETURN p.s AS s", text(1, 20)),
+        ("WITH p ORDER BY p.k LIMIT 5 RETURN p.s AS s", text(1, 5)),
+        ("WITH p ORDER BY p.k SKIP 2 RETURN p.s AS s", text(3, 20)),
+        (
+            "WITH p ORDER BY p.k SKIP 2 LIMIT 5 RETURN p.s AS s",
+            text(3, 7),
+        ),
+        (
+            "WITH p ORDER BY p.k LIMIT 5 RETURN p.s AS s SKIP 2",
+            text(3, 5),
+        ),
+        ("RETURN p.s AS s ORDER BY p.k LIMIT 5", text(1, 5)),
+        ("RETURN p.s AS s ORDER BY p.k SKIP 2 LIMIT 5", text(3, 7)),
+    ] {
+        let query = format!("MATCH (p:P) {query}");
+        let streamed = db
+            .execute_streaming(&query)
+            .unwrap_or_else(|error| panic!("{query}: {error}"))
+            .collect()
+            .unwrap();
+        assert_eq!(streamed.rows(), want, "{query}");
+        assert_eq!(
+            db.execute(&query).unwrap().rows(),
+            want,
+            "{query}, not streamed"
+        );
+    }
+    for query in [
+        "RETURN p.s AS s LIMIT 5",
+        "RETURN p.s AS s LIMIT 0",
+        "RETURN p.s AS s ORDER BY p.k",
+        "RETURN p.s AS s, p.k AS k ORDER BY k",
+        "RETURN p.s AS s ORDER BY p.k SKIP 2",
+        "WITH DISTINCT p.s AS s RETURN s",
+        "RETURN DISTINCT p.s AS s",
+    ] {
+        let Err(refused) = db.execute_streaming(&format!("MATCH (p:P) {query}")) else {
+            panic!("{query}: streamed");
+        };
+        assert!(
+            refused.to_string().contains("cannot be streamed"),
+            "{query}: {refused}"
+        );
+    }
+}

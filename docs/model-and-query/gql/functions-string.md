@@ -27,7 +27,7 @@ tags:
 | `left(str, n)` | First n characters |
 | `right(str, n)` | Last n characters |
 | `reverse(str)` | Reverse characters |
-| `normalize(str)` | Unicode normalization |
+| `normalize(str [, form])` | Unicode normal form: `NFC` (the default), `NFD`, `NFKC` or `NFKD` |
 | `string_join(list, sep)` | Join list into string |
 | `toString(expr)` | Convert to string |
 
@@ -102,8 +102,9 @@ RETURN right('hello world', 5)   -- 'world'
 ```sql
 RETURN reverse('hello')    -- 'olleh'
 
--- Unicode normalization (identity for UTF-8 strings)
-RETURN normalize('café')   -- 'café'
+-- Unicode normalization: an accent written as a character of its own joins its letter in NFC
+RETURN normalize('cafe\u0301') = 'café'   -- true
+RETURN char_length(normalize('café', NFD))   -- 5
 ```
 
 ## String Joining

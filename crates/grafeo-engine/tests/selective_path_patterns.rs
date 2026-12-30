@@ -2374,3 +2374,442 @@ fn a_state_within_its_minimum_is_not_dominated() {
         &[&["[r1, r2, r3, r4, s1]"]],
     );
 }
+
+// --- Conditions of the last node that read the path -------------------------------------
+
+/// Edges with a weight `w` between nodes with a number `i`: two edges per pair, the one
+/// of weight 4 inserted first for one pair and last for another, self-loops, and Mia,
+/// whose number is 0 and who is no `P`.
+fn weighted() -> GrafeoDB {
+    let db = graph(
+        &[
+            ("Alix", ":P"),
+            ("Gus", ":P"),
+            ("Jules", ":P"),
+            ("Butch", ":P"),
+            ("Mia", ":Q"),
+        ],
+        &[
+            ("Alix", "R", "Gus", "r1", ", w: 4"),
+            ("Alix", "R", "Gus", "r2", ", w: 1"),
+            ("Gus", "R", "Alix", "r3", ", w: 1"),
+            ("Gus", "R", "Alix", "r4", ", w: 4"),
+            ("Gus", "R", "Jules", "r5", ", w: 2"),
+            ("Gus", "R", "Jules", "r6", ", w: 3"),
+            ("Jules", "R", "Butch", "r7", ", w: 1"),
+            ("Jules", "R", "Butch", "r8", ", w: 4"),
+            ("Butch", "R", "Jules", "r9", ", w: 4"),
+            ("Jules", "R", "Jules", "r10", ", w: 3"),
+            ("Alix", "R", "Alix", "r11", ", w: 1"),
+            ("Alix", "R", "Mia", "r12", ", w: 0"),
+            ("Mia", "R", "Gus", "r13", ", w: 2"),
+            ("Alix", "R", "Butch", "r14", ", w: 4"),
+        ],
+    );
+    for (name, i) in [
+        ("Alix", 1),
+        ("Gus", 2),
+        ("Jules", 3),
+        ("Butch", 4),
+        ("Mia", 0),
+    ] {
+        db.execute(&format!("MATCH (n {{name: '{name}'}}) SET n.i = {i}"))
+            .unwrap();
+    }
+    db
+}
+
+/// Path patterns whose last node has a condition on one element inside the path, each with
+/// the same condition in the `WHERE` of a `MATCH` without a search.
+const CONDITIONS_OF_THE_LAST_NODE: &[(&str, &str)] = &[
+    (
+        "(a)-[e:R]->(b WHERE e.w = 4)",
+        "(a)-[e:R]->(b) WHERE e.w = 4",
+    ),
+    (
+        "(a)-[e:R]->(b WHERE e.w = b.i)",
+        "(a)-[e:R]->(b) WHERE e.w = b.i",
+    ),
+    (
+        "(a)-[e:R]->(b WHERE e.w = a.i)",
+        "(a)-[e:R]->(b) WHERE e.w = a.i",
+    ),
+    ("(a)-[e:R]->(b {i: e.w})", "(a)-[e:R]->(b) WHERE b.i = e.w"),
+    (
+        "(a)-[e:R]->(b:P {i: e.w - 1})",
+        "(a)-[e:R]->(b:P) WHERE b.i = e.w - 1",
+    ),
+    (
+        "(a)-[e:R]->(b WHERE b.i > 1 AND e.w = 4)",
+        "(a)-[e:R]->(b) WHERE b.i > 1 AND e.w = 4",
+    ),
+    (
+        "(a)-[e:R]->(b WHERE e.w = 4 OR b.i = 3)",
+        "(a)-[e:R]->(b) WHERE e.w = 4 OR b.i = 3",
+    ),
+    (
+        "(a)-[e:R WHERE e.w > 1]->(b WHERE e.w < 4)",
+        "(a)-[e:R]->(b) WHERE e.w > 1 AND e.w < 4",
+    ),
+    (
+        "(a)<-[e:R]-(b WHERE e.w = 4)",
+        "(a)<-[e:R]-(b) WHERE e.w = 4",
+    ),
+    (
+        "(a)<-[e:R]-(b WHERE e.w = b.i)",
+        "(a)<-[e:R]-(b) WHERE e.w = b.i",
+    ),
+    ("(a)-[e:R]-(b WHERE e.w = 4)", "(a)-[e:R]-(b) WHERE e.w = 4"),
+    (
+        "(a)-[e:R]-(b WHERE e.w = b.i)",
+        "(a)-[e:R]-(b) WHERE e.w = b.i",
+    ),
+    (
+        "(a)-[e:R]->(a WHERE e.w = 3)",
+        "(a)-[e:R]->(a) WHERE e.w = 3",
+    ),
+    (
+        "(a)-[e:R]->(m)-[f:R]->(b WHERE e.w = 4)",
+        "(a)-[e:R]->(m)-[f:R]->(b) WHERE e.w = 4",
+    ),
+    (
+        "(a)-[e:R]->(m)-[f:R]->(b WHERE f.w = 4)",
+        "(a)-[e:R]->(m)-[f:R]->(b) WHERE f.w = 4",
+    ),
+    (
+        "(a)-[e:R]->(m)-[f:R]->(b WHERE m.i = 2)",
+        "(a)-[e:R]->(m)-[f:R]->(b) WHERE m.i = 2",
+    ),
+    (
+        "(a)-[e:R]->(m)-[f:R]->(b WHERE e.w = 4 AND f.w = 4)",
+        "(a)-[e:R]->(m)-[f:R]->(b) WHERE e.w = 4 AND f.w = 4",
+    ),
+    (
+        "(a)-[e:R]->(m:P)-[f:R]->(b WHERE f.w = b.i AND m.i = 2)",
+        "(a)-[e:R]->(m:P)-[f:R]->(b) WHERE f.w = b.i AND m.i = 2",
+    ),
+    (
+        "(a)-[e:R]->(m)-[f:R]->(b WHERE e.w = b.i)",
+        "(a)-[e:R]->(m)-[f:R]->(b) WHERE e.w = b.i",
+    ),
+    (
+        "(a)-[e:R]->(m)-[f:R]->(b WHERE m.i = b.i)",
+        "(a)-[e:R]->(m)-[f:R]->(b) WHERE m.i = b.i",
+    ),
+    (
+        "(a)-[:R]->{1,2}(m)-[f:R]->(b WHERE f.w = 4)",
+        "(a)-[:R]->{1,2}(m)-[f:R]->(b) WHERE f.w = 4",
+    ),
+    (
+        "(a)-[e:R]->(b WHERE e.w = 4 AND EXISTS { MATCH (b)-[:R]->(b) })",
+        "(a)-[e:R]->(b) WHERE e.w = 4 AND EXISTS { MATCH (b)-[:R]->(b) }",
+    ),
+];
+
+/// A condition of the last node that reads one edge or one node of the path is the
+/// pattern's: the selection takes its paths among those that meet it.
+#[test]
+fn a_condition_of_the_last_node_reads_an_element_of_the_path() {
+    let db = weighted();
+    for (pattern, oracle) in CONDITIONS_OF_THE_LAST_NODE {
+        check_all(&db, pattern, oracle);
+        check(&db, Any(1), "TRAIL", pattern, oracle);
+        check(&db, Shortest(2), "ACYCLIC", pattern, oracle);
+    }
+}
+
+/// How many rows each `a` has in the rows of `query`, which returns the name of `a`.
+fn rows_per_name(db: &GrafeoDB, query: &str) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for mut row in rows(db, query) {
+        *counts.entry(row.remove(0)).or_default() += 1;
+    }
+    counts
+}
+
+/// Checks the pattern `searched` in the bodies of `EXISTS`, `NOT EXISTS`, `COUNT` and `VALUE`,
+/// and in the statement `call` if there is one, against how many rows each `a` has.
+fn check_in_bodies(
+    db: &GrafeoDB,
+    searched: &str,
+    call: Option<String>,
+    counts: &BTreeMap<String, usize>,
+) {
+    let names = ["Alix", "Butch", "Gus", "Jules", "Mia"];
+    let keep = |matched: bool| {
+        names
+            .iter()
+            .filter(|name| counts.contains_key(**name) == matched)
+            .map(|name| vec![(*name).to_string()])
+            .collect::<Vec<_>>()
+    };
+    for (body, matched) in [("EXISTS", true), ("NOT EXISTS", false)] {
+        let query = format!("MATCH (a) WHERE {body} {{ MATCH {searched} }} RETURN a.name");
+        assert_eq!(rows(db, &query), keep(matched), "{query}");
+    }
+    let counted: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let count = counts.get(*name).copied().unwrap_or_default();
+            vec![(*name).to_string(), count.to_string()]
+        })
+        .collect();
+    for query in [
+        format!("MATCH (a) RETURN a.name, COUNT {{ MATCH {searched} }} AS c"),
+        format!("MATCH (a) RETURN a.name, VALUE {{ MATCH {searched} RETURN count(*) AS q }} AS c"),
+    ]
+    .into_iter()
+    .chain(call)
+    {
+        assert_eq!(rows(db, &query), counted, "{query}");
+    }
+}
+
+/// `searched` in the body of a `CALL`, counted per `a`.
+fn in_call(searched: &str) -> String {
+    format!("MATCH (a) CALL (a) {{ MATCH {searched} RETURN count(*) AS c }} RETURN a.name, c")
+}
+
+/// In the body of a subquery the same conditions hold, where they were null: `NOT EXISTS`
+/// was true for every row, also before a `DELETE`.
+#[test]
+fn a_condition_of_the_last_node_reads_the_path_in_a_subquery_too() {
+    let db = weighted();
+    for (pattern, _) in CONDITIONS_OF_THE_LAST_NODE {
+        for selection in SELECTIONS {
+            let searched = format!("{} {pattern}", selection.prefix());
+            let counts = rows_per_name(&db, &format!("MATCH {searched} RETURN a.name"));
+            check_in_bodies(&db, &searched, Some(in_call(&searched)), &counts);
+        }
+    }
+}
+
+/// The first node may read the last, which `ANY` binds with its search: in a statement, in the
+/// body of a `CALL`, and in `EXISTS`, `COUNT` and `VALUE`.
+#[test]
+fn a_condition_of_the_first_node_reads_the_last() {
+    let db = weighted();
+    for (pattern, oracle) in [
+        (
+            "(a WHERE b.i = 3)-[e:R]->(b)",
+            "(a)-[e:R]->(b) WHERE b.i = 3",
+        ),
+        (
+            "(a {i: b.i - 1})-[e:R]->(b)",
+            "(a)-[e:R]->(b) WHERE a.i = b.i - 1",
+        ),
+        (
+            "(a WHERE a.i < b.i)-[:R]->{1,2}(b:P)",
+            "(a)-[:R]->{1,2}(b:P) WHERE a.i < b.i",
+        ),
+    ] {
+        // One row per pair
+        let counts = rows_per_name(
+            &db,
+            &format!("MATCH {oracle} RETURN DISTINCT a.name, b.name"),
+        );
+        for selection in [Any(1), Shortest(1)] {
+            let searched = format!("{} {pattern}", selection.prefix());
+            check_in_bodies(&db, &searched, Some(in_call(&searched)), &counts);
+            let query = format!("MATCH {searched} RETURN a.name");
+            assert_eq!(rows_per_name(&db, &query), counts, "{query}");
+        }
+    }
+}
+
+/// SQL/PGQ's `MATCH` has the same conditions.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn a_condition_of_the_last_node_reads_the_path_in_sql_pgq() {
+    let db = weighted();
+    for (pattern, count) in [
+        ("(a)-[e:R]->(b WHERE e.w = 4)", 5),
+        ("(a)-[e:R]->(b WHERE e.w = b.i)", 8),
+        ("(a)-[e:R]->(m)-[f:R]->(b WHERE e.w = 4 AND f.w = 4)", 6),
+    ] {
+        for prefix in ["ANY", "ANY SHORTEST"] {
+            let query = format!(
+                "SELECT * FROM GRAPH_TABLE (MATCH {prefix} {pattern} COLUMNS (a.name AS a, b.name AS b))"
+            );
+            let result = db
+                .execute_language(&query, "sql-pgq", None)
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert_eq!(result.rows().len(), count, "{query}");
+        }
+    }
+}
+
+/// The last node may be bound before the search, by a clause or by a pattern of the same
+/// `MATCH`, and an `OPTIONAL MATCH` keeps a row whose search finds nothing.
+#[test]
+fn a_condition_of_a_bound_last_node_reads_the_path() {
+    let db = weighted();
+    for query in [
+        "MATCH (b {name: 'Gus'}) MATCH ANY (a)-[e:R]->(b WHERE e.w = 4) RETURN a.name, e.k",
+        "MATCH (b {name: 'Gus'}), ANY (a)-[e:R]->(b WHERE e.w = 4) RETURN a.name, e.k",
+        "MATCH (b {name: 'Gus'}) MATCH ANY SHORTEST (a)-[e:R]->(b WHERE e.w = 4) RETURN a.name, e.k",
+    ] {
+        assert_rows(&db, query, &[&["Alix", "r1"]]);
+    }
+    assert_rows(
+        &db,
+        "MATCH (a) OPTIONAL MATCH ANY (a)-[e:R]->(b WHERE e.w = 4) RETURN a.name, b.name, e.k",
+        &[
+            &["Alix", "Gus", "r1"],
+            &["Alix", "Butch", "r14"],
+            &["Gus", "Alix", "r4"],
+            &["Jules", "Butch", "r8"],
+            &["Butch", "Jules", "r9"],
+            &["Mia", "null", "null"],
+        ],
+    );
+}
+
+/// What may raise an error runs after the conditions written before it, wherever they are
+/// checked: Mia's number and the weight of the edge to Mia are 0.
+#[test]
+fn a_condition_that_may_fail_runs_after_those_before_it() {
+    let db = weighted();
+    for (pattern, oracle) in [
+        (
+            "(a)-[e:R]->(b WHERE b.i <> 0 AND 4 / b.i = e.w)",
+            "(a)-[e:R]->(b) WHERE b.i <> 0 AND 4 / b.i = e.w",
+        ),
+        (
+            "(a)-[e:R]->(b:P WHERE 4 / b.i = e.w)",
+            "(a)-[e:R]->(b:P) WHERE 4 / b.i = e.w",
+        ),
+        (
+            "(a)-[e:R]->(b IS P|S WHERE 4 / b.i = e.w)",
+            "(a)-[e:R]->(b IS P|S) WHERE 4 / b.i = e.w",
+        ),
+        (
+            "(a)-[e:R]->(b WHERE e.w <> 0 AND 4 / e.w = 1)",
+            "(a)-[e:R]->(b) WHERE e.w <> 0 AND 4 / e.w = 1",
+        ),
+        (
+            "(a)-[e:R WHERE e.w <> 0]->(b WHERE 4 / e.w = 1)",
+            "(a)-[e:R]->(b) WHERE e.w <> 0 AND 4 / e.w = 1",
+        ),
+        // Only the edge of weight 0 leads to Mia
+        (
+            "(a)-[e:R]->(b WHERE e.w = 4 AND 4 / b.i = 1)",
+            "(a)-[e:R]->(b) WHERE e.w = 4 AND 4 / b.i = 1",
+        ),
+        (
+            "(a)-[e:R]->(m)-[f:R]->(b WHERE b.i <> 0 AND m.i <> 0 AND 4 / m.i = b.i)",
+            "(a)-[e:R]->(m)-[f:R]->(b) WHERE b.i <> 0 AND m.i <> 0 AND 4 / m.i = b.i",
+        ),
+    ] {
+        check_all(&db, pattern, oracle);
+    }
+    // One element cannot check what another must have checked before
+    for condition in [
+        "e.w <> 0 AND 4 / f.w = 1",
+        "EXISTS { MATCH (b)-[:R]->(b) } AND 4 / f.w = 1",
+    ] {
+        let query = format!("MATCH ANY (a)-[e:R]->(m)-[f:R]->(b WHERE {condition}) RETURN a.name");
+        let error = db.execute(&query).expect_err(&query).to_string();
+        assert!(
+            error.contains("GRAFEO-Q004") && error.contains("may fail"),
+            "{query}: {error}"
+        );
+    }
+}
+
+/// A condition of the last node that reads the path as a whole, a list of edges, two
+/// elements, or one element in a subquery is an error, in a statement and in each body.
+#[test]
+fn a_condition_of_the_last_node_on_more_than_one_element_is_refused() {
+    let db = weighted();
+    for pattern in [
+        "p = {} (a)-[e:R]->{1,3}(b WHERE length(p) = 2)",
+        "{} (a)-[e:R]->{1,3}(b WHERE size(e) = 2)",
+        "{} (a)-[e:R]->(m)-[f:R]->(b WHERE e.w = f.w)",
+        "{} (a)-[e:R]->(b WHERE EXISTS { MATCH (x:P) WHERE x.i = e.w })",
+        "{} (a)-[e:R]->(b WHERE e.w = 4 AND EXISTS { MATCH (x:P) WHERE x.i = e.w })",
+    ] {
+        for selection in SELECTIONS {
+            let searched = pattern.replacen("{}", &selection.prefix(), 1);
+            for query in [
+                format!("MATCH {searched} RETURN a.name"),
+                format!("MATCH (a) WHERE EXISTS {{ MATCH {searched} }} RETURN a.name"),
+                format!("MATCH (a) WHERE NOT EXISTS {{ MATCH {searched} }} DETACH DELETE a"),
+                format!("MATCH (a) RETURN COUNT {{ MATCH {searched} }} AS c"),
+                format!("MATCH (a) RETURN VALUE {{ MATCH {searched} RETURN count(*) AS q }} AS c"),
+            ] {
+                let error = db.execute(&query).expect_err(&query).to_string();
+                assert!(error.contains("GRAFEO-Q004"), "{query}: {error}");
+                // The way out has the pairs of ANY, not the paths of the others
+                assert_eq!(
+                    error.contains("the pattern without ANY, with RETURN DISTINCT"),
+                    matches!(selection, Any(1)),
+                    "{query}: {error}"
+                );
+            }
+        }
+    }
+}
+
+/// `ANY` with a condition of its last edge that reads the last node is one search per
+/// first node, not one per pair: its expansions are the edges, not the edges times the
+/// nodes.
+#[test]
+fn a_condition_of_the_last_edge_on_the_last_node_is_one_search_per_source() {
+    let db = GrafeoDB::with_config(Config::in_memory().with_path_expansion_limit(1_000)).unwrap();
+    db.execute("UNWIND range(0, 99) AS i INSERT (:N {i: i})")
+        .unwrap();
+    db.execute("MATCH (a:N), (b:N) WHERE b.i = a.i + 1 INSERT (a)-[:R {w: b.i}]->(b)")
+        .unwrap();
+    for pattern in [
+        "(a)-[e:R WHERE e.w = b.i]->(b)",
+        "(a)-[e:R]->(b WHERE e.w = b.i)",
+        "(a)-[e:R]->(b {i: e.w})",
+        "(a)-[:R]->(m)-[e:R]->(b WHERE e.w = b.i)",
+    ] {
+        let query = format!("MATCH ANY {pattern} RETURN count(*) AS c");
+        let pairs = if pattern.contains("(m)") { "98" } else { "99" };
+        assert_rows(&db, &query, &[&[pairs]]);
+    }
+}
+
+/// The two forms of Cypher that read the first node's or the path's values: a list of
+/// relationships is refused, and the last node read by the first holds in a body.
+#[cfg(feature = "cypher")]
+#[test]
+fn cypher_shortest_paths_with_conditions_between_their_ends() {
+    let db = weighted();
+    for function in ["shortestPath", "allShortestPaths"] {
+        let error = db
+            .execute_language(
+                &format!(
+                    "MATCH q = {function}((a)-[r:R*1..3]->(b:P {{i: size(r) + 1}})) RETURN a.name"
+                ),
+                "cypher",
+                None,
+            )
+            .expect_err(function)
+            .to_string();
+        assert!(error.contains("GRAFEO-Q004"), "{function}: {error}");
+
+        let counted = |body: &str| {
+            db.execute_language(
+                &format!("MATCH (a) RETURN a.name, COUNT {{ MATCH {body} }} AS c ORDER BY a.name"),
+                "cypher",
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{body}: {error}"))
+            .rows()
+            .to_vec()
+        };
+        assert_eq!(
+            counted(&format!(
+                "q = {function}((a {{i: b.i - 1}})-[r:R*1..3]->(b:P))"
+            )),
+            counted(&format!(
+                "q = {function}((a)-[r:R*1..3]->(b:P)) WHERE a.i = b.i - 1"
+            )),
+            "{function}"
+        );
+    }
+}

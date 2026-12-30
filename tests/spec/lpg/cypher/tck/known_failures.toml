@@ -437,147 +437,22 @@ s10_should_construct_date_time_with_named_time_zone_6 = { issue = "#801", note =
 s10_should_construct_date_time_with_named_time_zone_7 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s10_should_construct_date_time_with_named_time_zone_8 = { issue = "#801", note = "temporal functions and values; needs a named time zone and nanoseconds in datetimes (#806)" }
 s10_should_construct_date_time_with_named_time_zone_9 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s11_should_construct_date_time_from_epoch = { issue = "#805", note = "temporal functions and values" }
-s12_should_construct_duration_2 = { issue = "#805", note = "temporal functions and values" }
-s12_should_construct_duration_3 = { issue = "#805", note = "temporal functions and values" }
-s12_should_construct_duration_4 = { issue = "#805", note = "temporal functions and values" }
-s12_should_construct_duration_6 = { issue = "#805", note = "temporal functions and values" }
-s12_should_construct_duration_7 = { issue = "#805", note = "temporal functions and values" }
-s12_should_construct_duration_9 = { issue = "#805", note = "temporal functions and values" }
-s13_should_construct_temporal_with_time_offset_with_second_precision_1 = { issue = "#805", note = "temporal functions and values" }
-s13_should_construct_temporal_with_time_offset_with_second_precision_2 = { issue = "#805", note = "temporal functions and values" }
-s13_should_construct_temporal_with_time_offset_with_second_precision_3 = { issue = "#805", note = "temporal functions and values" }
-s13_should_construct_temporal_with_time_offset_with_second_precision_4 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_10 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_11 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_12 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_13 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_14 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_15 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s1_should_construct_week_date_2 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_3 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_4 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_5 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_6 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_7 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_8 = { issue = "#805", note = "temporal functions and values" }
-s1_should_construct_week_date_9 = { issue = "#805", note = "temporal functions and values" }
-s2_should_construct_week_localdatetime_10 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_11 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_12 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_13 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_14 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_15 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_2 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_3 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_4 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_5 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_6 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_7 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_8 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_construct_week_localdatetime_9 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s3_should_construct_week_datetime_10 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_11 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_12 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_13 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_14 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_15 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_2 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_3 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_4 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_5 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_6 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_7 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_8 = { issue = "#805", note = "temporal functions and values" }
-s3_should_construct_week_datetime_9 = { issue = "#805", note = "temporal functions and values" }
-s4_should_construct_date_3 = { issue = "#805", note = "temporal functions and values" }
-s4_should_construct_date_4 = { issue = "#805", note = "temporal functions and values" }
-s4_should_construct_date_6 = { issue = "#805", note = "temporal functions and values" }
-s4_should_construct_date_7 = { issue = "#805", note = "temporal functions and values" }
-s4_should_construct_date_8 = { issue = "#805", note = "temporal functions and values" }
-s5_should_construct_local_time_1 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s5_should_construct_local_time_3 = { issue = "#805", note = "temporal functions and values" }
-s5_should_construct_local_time_4 = { issue = "#805", note = "temporal functions and values" }
-s6_should_construct_time_1 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s6_should_construct_time_10 = { issue = "#805", note = "temporal functions and values" }
-s6_should_construct_time_11 = { issue = "#805", note = "temporal functions and values" }
-s6_should_construct_time_4 = { issue = "#805", note = "temporal functions and values" }
-s6_should_construct_time_5 = { issue = "#805", note = "temporal functions and values" }
+s11_should_construct_date_time_from_epoch = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s7_should_construct_local_date_time_1 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s7_should_construct_local_date_time_10 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s7_should_construct_local_date_time_11 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_12 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_13 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_14 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_15 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_16 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s7_should_construct_local_date_time_17 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s7_should_construct_local_date_time_18 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_19 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s7_should_construct_local_date_time_2 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s7_should_construct_local_date_time_20 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_21 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_22 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_23 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s7_should_construct_local_date_time_24 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s7_should_construct_local_date_time_25 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_26 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_27 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_28 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_29 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s7_should_construct_local_date_time_3 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s7_should_construct_local_date_time_30 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_4 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_construct_local_date_time_5 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s8_should_construct_date_time_with_default_time_zone_1 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s8_should_construct_date_time_with_default_time_zone_10 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_11 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_12 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_13 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_14 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_15 = { issue = "#805", note = "temporal functions and values" }
 s8_should_construct_date_time_with_default_time_zone_16 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s8_should_construct_date_time_with_default_time_zone_17 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_18 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_19 = { issue = "#805", note = "temporal functions and values" }
 s8_should_construct_date_time_with_default_time_zone_2 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s8_should_construct_date_time_with_default_time_zone_20 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_21 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_22 = { issue = "#805", note = "temporal functions and values" }
 s8_should_construct_date_time_with_default_time_zone_23 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s8_should_construct_date_time_with_default_time_zone_24 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_25 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_26 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_27 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_28 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_29 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_3 = { issue = "#805", note = "temporal functions and values" }
-s8_should_construct_date_time_with_default_time_zone_4 = { issue = "#805", note = "temporal functions and values" }
 s8_should_construct_date_time_with_default_time_zone_9 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s9_should_construct_date_time_with_offset_time_zone_1 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s9_should_construct_date_time_with_offset_time_zone_10 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_11 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_12 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_13 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_14 = { issue = "#805", note = "temporal functions and values" }
 s9_should_construct_date_time_with_offset_time_zone_15 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s9_should_construct_date_time_with_offset_time_zone_16 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_17 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_18 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_19 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_2 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_20 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_21 = { issue = "#805", note = "temporal functions and values" }
 s9_should_construct_date_time_with_offset_time_zone_22 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s9_should_construct_date_time_with_offset_time_zone_23 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_24 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_25 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_26 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_27 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_28 = { issue = "#805", note = "temporal functions and values" }
-s9_should_construct_date_time_with_offset_time_zone_3 = { issue = "#805", note = "temporal functions and values" }
 s9_should_construct_date_time_with_offset_time_zone_8 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s9_should_construct_date_time_with_offset_time_zone_9 = { issue = "#805", note = "temporal functions and values" }
 
 [Temporal10]
 s10_should_handle_large_durations_in_seconds = { issue = "#804", note = "temporal functions and values" }
@@ -592,53 +467,14 @@ s8_should_handle_durations_at_daylight_saving_time_day_6 = { issue = "#804", not
 s9_should_handle_large_durations = { issue = "#804", note = "temporal functions and values" }
 
 [Temporal2]
-s1_should_parse_date_from_string_10 = { issue = "#805", note = "temporal functions and values" }
-s1_should_parse_date_from_string_11 = { issue = "#805", note = "temporal functions and values" }
-s1_should_parse_date_from_string_2 = { issue = "#805", note = "temporal functions and values" }
-s1_should_parse_date_from_string_3 = { issue = "#805", note = "temporal functions and values" }
-s1_should_parse_date_from_string_4 = { issue = "#805", note = "temporal functions and values" }
-s1_should_parse_date_from_string_5 = { issue = "#805", note = "temporal functions and values" }
-s1_should_parse_date_from_string_6 = { issue = "#805", note = "temporal functions and values" }
-s1_should_parse_date_from_string_7 = { issue = "#805", note = "temporal functions and values" }
-s1_should_parse_date_from_string_8 = { issue = "#805", note = "temporal functions and values" }
-s1_should_parse_date_from_string_9 = { issue = "#805", note = "temporal functions and values" }
-s2_should_parse_local_time_from_string_2 = { issue = "#805", note = "temporal functions and values" }
-s2_should_parse_local_time_from_string_4 = { issue = "#805", note = "temporal functions and values" }
-s2_should_parse_local_time_from_string_6 = { issue = "#805", note = "temporal functions and values" }
-s2_should_parse_local_time_from_string_7 = { issue = "#805", note = "temporal functions and values" }
-s3_should_parse_time_from_string_2 = { issue = "#805", note = "temporal functions and values" }
-s3_should_parse_time_from_string_4 = { issue = "#805", note = "temporal functions and values" }
-s3_should_parse_time_from_string_6 = { issue = "#805", note = "temporal functions and values" }
-s3_should_parse_time_from_string_7 = { issue = "#805", note = "temporal functions and values" }
-s3_should_parse_time_from_string_8 = { issue = "#805", note = "temporal functions and values" }
-s4_should_parse_local_date_time_from_string_2 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_parse_local_date_time_from_string_3 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_parse_local_date_time_from_string_4 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_parse_local_date_time_from_string_5 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_parse_local_date_time_from_string_6 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_parse_local_date_time_from_string_7 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s5_should_parse_date_time_from_string_2 = { issue = "#805", note = "temporal functions and values" }
-s5_should_parse_date_time_from_string_3 = { issue = "#805", note = "temporal functions and values" }
-s5_should_parse_date_time_from_string_4 = { issue = "#805", note = "temporal functions and values" }
-s5_should_parse_date_time_from_string_5 = { issue = "#805", note = "temporal functions and values" }
-s5_should_parse_date_time_from_string_6 = { issue = "#805", note = "temporal functions and values" }
-s5_should_parse_date_time_from_string_7 = { issue = "#805", note = "temporal functions and values" }
-s5_should_parse_date_time_from_string_8 = { issue = "#805", note = "temporal functions and values" }
 s6_should_parse_date_time_with_named_time_zone_from_string_1 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s6_should_parse_date_time_with_named_time_zone_from_string_2 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s6_should_parse_date_time_with_named_time_zone_from_string_3 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s6_should_parse_date_time_with_named_time_zone_from_string_4 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s6_should_parse_date_time_with_named_time_zone_from_string_5 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s7_should_parse_duration_from_string_2 = { issue = "#805", note = "temporal functions and values" }
-s7_should_parse_duration_from_string_3 = { issue = "#805", note = "temporal functions and values" }
-s7_should_parse_duration_from_string_4 = { issue = "#805", note = "temporal functions and values" }
-s7_should_parse_duration_from_string_5 = { issue = "#805", note = "temporal functions and values" }
-s7_should_parse_duration_from_string_7 = { issue = "#805", note = "temporal functions and values" }
 
 [Temporal3]
 s10_should_select_date_and_time_into_date_time_1 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s10_should_select_date_and_time_into_date_time_10 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s10_should_select_date_and_time_into_date_time_11 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s10_should_select_date_and_time_into_date_time_12 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and a named time zone (#806)" }
 s10_should_select_date_and_time_into_date_time_13 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s10_should_select_date_and_time_into_date_time_14 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
@@ -649,13 +485,7 @@ s10_should_select_date_and_time_into_date_time_18 = { issue = "#801", note = "te
 s10_should_select_date_and_time_into_date_time_19 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s10_should_select_date_and_time_into_date_time_2 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s10_should_select_date_and_time_into_date_time_20 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and a named time zone and nanoseconds in datetimes (#806)" }
-s10_should_select_date_and_time_into_date_time_21 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s10_should_select_date_and_time_into_date_time_22 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s10_should_select_date_and_time_into_date_time_23 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s10_should_select_date_and_time_into_date_time_24 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and a named time zone (#806)" }
-s10_should_select_date_and_time_into_date_time_25 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s10_should_select_date_and_time_into_date_time_26 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s10_should_select_date_and_time_into_date_time_27 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s10_should_select_date_and_time_into_date_time_28 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and a named time zone (#806)" }
 s10_should_select_date_and_time_into_date_time_29 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and a named time zone (#806)" }
 s10_should_select_date_and_time_into_date_time_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
@@ -666,141 +496,37 @@ s10_should_select_date_and_time_into_date_time_33 = { issue = "#801", note = "te
 s10_should_select_date_and_time_into_date_time_34 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s10_should_select_date_and_time_into_date_time_35 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s10_should_select_date_and_time_into_date_time_36 = { issue = "#801", note = "temporal functions and values; needs a named time zone and nanoseconds in datetimes (#806)" }
-s10_should_select_date_and_time_into_date_time_37 = { issue = "#805", note = "temporal functions and values" }
-s10_should_select_date_and_time_into_date_time_38 = { issue = "#805", note = "temporal functions and values" }
-s10_should_select_date_and_time_into_date_time_39 = { issue = "#805", note = "temporal functions and values" }
 s10_should_select_date_and_time_into_date_time_4 = { issue = "#801", note = "temporal functions and values; needs a named time zone and nanoseconds in datetimes (#806)" }
 s10_should_select_date_and_time_into_date_time_40 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s10_should_select_date_and_time_into_date_time_41 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s10_should_select_date_and_time_into_date_time_42 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s10_should_select_date_and_time_into_date_time_43 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s10_should_select_date_and_time_into_date_time_44 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and a named time zone (#806)" }
 s10_should_select_date_and_time_into_date_time_45 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s10_should_select_date_and_time_into_date_time_46 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s10_should_select_date_and_time_into_date_time_47 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s10_should_select_date_and_time_into_date_time_48 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s10_should_select_date_and_time_into_date_time_5 = { issue = "#805", note = "temporal functions and values" }
-s10_should_select_date_and_time_into_date_time_6 = { issue = "#805", note = "temporal functions and values" }
-s10_should_select_date_and_time_into_date_time_7 = { issue = "#805", note = "temporal functions and values" }
 s10_should_select_date_and_time_into_date_time_8 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s10_should_select_date_and_time_into_date_time_9 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s11_should_datetime_into_date_time_1 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s11_should_datetime_into_date_time_10 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s11_should_datetime_into_date_time_2 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s11_should_datetime_into_date_time_3 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s11_should_datetime_into_date_time_4 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s11_should_datetime_into_date_time_5 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and a named time zone (#806)" }
 s11_should_datetime_into_date_time_6 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s11_should_datetime_into_date_time_7 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s11_should_datetime_into_date_time_8 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s11_should_datetime_into_date_time_9 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s1_should_select_date_10 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s1_should_select_date_11 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s1_should_select_date_12 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s1_should_select_date_13 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s1_should_select_date_14 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s1_should_select_date_16 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_17 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_18 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_19 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_2 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_20 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_21 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_3 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_4 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_5 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_6 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_7 = { issue = "#805", note = "temporal functions and values" }
-s1_should_select_date_9 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s2_should_select_local_time_10 = { issue = "#805", note = "temporal functions and values" }
-s2_should_select_local_time_11 = { issue = "#805", note = "temporal functions and values" }
-s2_should_select_local_time_12 = { issue = "#805", note = "temporal functions and values" }
-s2_should_select_local_time_2 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s2_should_select_local_time_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s2_should_select_local_time_4 = { issue = "#805", note = "temporal functions and values" }
-s2_should_select_local_time_5 = { issue = "#805", note = "temporal functions and values" }
-s2_should_select_local_time_6 = { issue = "#805", note = "temporal functions and values" }
-s2_should_select_local_time_7 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_select_local_time_8 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s2_should_select_local_time_9 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s3_should_select_time_10 = { issue = "#805", note = "temporal functions and values" }
-s3_should_select_time_11 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s3_should_select_time_12 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s3_should_select_time_13 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s3_should_select_time_14 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s3_should_select_time_15 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s3_should_select_time_16 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s3_should_select_time_17 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s3_should_select_time_18 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s3_should_select_time_19 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s3_should_select_time_2 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s3_should_select_time_20 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s3_should_select_time_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s3_should_select_time_4 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s3_should_select_time_5 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s3_should_select_time_6 = { issue = "#805", note = "temporal functions and values" }
-s3_should_select_time_7 = { issue = "#805", note = "temporal functions and values" }
-s3_should_select_time_8 = { issue = "#805", note = "temporal functions and values" }
-s3_should_select_time_9 = { issue = "#805", note = "temporal functions and values" }
-s4_should_select_date_into_local_date_time_1 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_select_date_into_local_date_time_2 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_select_date_into_local_date_time_3 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_select_date_into_local_date_time_4 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_select_date_into_local_date_time_5 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s4_should_select_date_into_local_date_time_6 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s5_should_select_time_into_local_date_time_1 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s5_should_select_time_into_local_date_time_2 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s5_should_select_time_into_local_date_time_3 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s5_should_select_time_into_local_date_time_4 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s5_should_select_time_into_local_date_time_5 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s5_should_select_time_into_local_date_time_6 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s5_should_select_time_into_local_date_time_7 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s5_should_select_time_into_local_date_time_8 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s6_should_select_date_and_time_into_local_date_time_1 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s6_should_select_date_and_time_into_local_date_time_10 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s6_should_select_date_and_time_into_local_date_time_11 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_12 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_13 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_14 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_15 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_16 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s6_should_select_date_and_time_into_local_date_time_17 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s6_should_select_date_and_time_into_local_date_time_18 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s6_should_select_date_and_time_into_local_date_time_19 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s6_should_select_date_and_time_into_local_date_time_2 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s6_should_select_date_and_time_into_local_date_time_20 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_21 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_22 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_23 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_24 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_3 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_4 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_5 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_6 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_7 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s6_should_select_date_and_time_into_local_date_time_8 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s6_should_select_date_and_time_into_local_date_time_9 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
-s7_should_select_datetime_into_local_date_time_1 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_select_datetime_into_local_date_time_2 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_select_datetime_into_local_date_time_3 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_select_datetime_into_local_date_time_4 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_select_datetime_into_local_date_time_5 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s7_should_select_datetime_into_local_date_time_6 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s8_should_select_date_into_date_time_1 = { issue = "#805", note = "temporal functions and values" }
-s8_should_select_date_into_date_time_10 = { issue = "#805", note = "temporal functions and values" }
-s8_should_select_date_into_date_time_11 = { issue = "#805", note = "temporal functions and values" }
 s8_should_select_date_into_date_time_12 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s8_should_select_date_into_date_time_2 = { issue = "#805", note = "temporal functions and values" }
-s8_should_select_date_into_date_time_3 = { issue = "#805", note = "temporal functions and values" }
 s8_should_select_date_into_date_time_4 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s8_should_select_date_into_date_time_5 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s8_should_select_date_into_date_time_6 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s8_should_select_date_into_date_time_7 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s8_should_select_date_into_date_time_8 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and a named time zone (#806)" }
-s8_should_select_date_into_date_time_9 = { issue = "#805", note = "temporal functions and values" }
 s9_should_select_time_into_date_time_1 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s9_should_select_time_into_date_time_10 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
-s9_should_select_time_into_date_time_11 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 s9_should_select_time_into_date_time_12 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and a named time zone (#806)" }
 s9_should_select_time_into_date_time_13 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
 s9_should_select_time_into_date_time_14 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
@@ -809,46 +535,25 @@ s9_should_select_time_into_date_time_16 = { issue = "#801", note = "temporal fun
 s9_should_select_time_into_date_time_2 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s9_should_select_time_into_date_time_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s9_should_select_time_into_date_time_4 = { issue = "#801", note = "temporal functions and values; needs a named time zone and nanoseconds in datetimes (#806)" }
-s9_should_select_time_into_date_time_5 = { issue = "#805", note = "temporal functions and values" }
-s9_should_select_time_into_date_time_6 = { issue = "#805", note = "temporal functions and values" }
-s9_should_select_time_into_date_time_7 = { issue = "#805", note = "temporal functions and values" }
 s9_should_select_time_into_date_time_8 = { issue = "#801", note = "temporal functions and values; needs a named time zone (#806)" }
-s9_should_select_time_into_date_time_9 = { issue = "#801", note = "temporal functions and values; needs a local datetime value (#806)" }
 
 [Temporal5]
-s1_should_provide_accessors_for_date = { issue = "#805", note = "temporal functions and values" }
-s2_should_provide_accessors_for_date_in_last_weekyear = { issue = "#805", note = "temporal functions and values" }
 s5_should_provide_accessors_for_local_date_time = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s6_should_provide_accessors_for_date_time = { issue = "#801", note = "temporal functions and values; needs a named time zone and nanoseconds in datetimes (#806)" }
 
 [Temporal6]
 s4_should_serialize_local_date_time = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s5_should_serialize_date_time = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s6_should_serialize_duration_10 = { issue = "#805", note = "temporal functions and values" }
-s6_should_serialize_duration_11 = { issue = "#805", note = "temporal functions and values" }
-s6_should_serialize_duration_4 = { issue = "#805", note = "temporal functions and values" }
-s6_should_serialize_duration_5 = { issue = "#805", note = "temporal functions and values" }
-s6_should_serialize_duration_6 = { issue = "#805", note = "temporal functions and values" }
-s6_should_serialize_duration_7 = { issue = "#805", note = "temporal functions and values" }
-s6_should_serialize_duration_8 = { issue = "#805", note = "temporal functions and values" }
-s6_should_serialize_duration_9 = { issue = "#805", note = "temporal functions and values" }
 s7_should_serialize_timezones_correctly = { issue = "#801", note = "temporal functions and values; needs a named time zone and nanoseconds in datetimes (#806)" }
 
 [Temporal8]
 s1_should_add_or_subtract_duration_to_or_from_date_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s2_should_add_or_subtract_duration_to_or_from_local_time_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s3_should_add_or_subtract_duration_to_or_from_time_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s4_should_add_or_subtract_duration_to_or_from_local_date_time_1 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s4_should_add_or_subtract_duration_to_or_from_local_date_time_2 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s4_should_add_or_subtract_duration_to_or_from_local_date_time_3 = { issue = "#801", note = "temporal functions and values; needs a local datetime value and nanoseconds in datetimes (#806)" }
 s5_should_add_or_subtract_duration_to_or_from_date_time_1 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s5_should_add_or_subtract_duration_to_or_from_date_time_2 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s5_should_add_or_subtract_duration_to_or_from_date_time_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s6_should_add_or_subtract_durations_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s6_should_add_or_subtract_durations_6 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s6_should_add_or_subtract_durations_7 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s6_should_add_or_subtract_durations_8 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
-s6_should_add_or_subtract_durations_9 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s7_should_multiply_or_divide_durations_by_numbers_2 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 s7_should_multiply_or_divide_durations_by_numbers_3 = { issue = "#801", note = "temporal functions and values; needs nanoseconds in datetimes (#806)" }
 

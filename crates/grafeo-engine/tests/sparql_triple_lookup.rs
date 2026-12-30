@@ -12,7 +12,8 @@
 //! - a term a BIND computes (an IRI and a literal), a term no triple has,
 //!   a term of another datatype or language;
 //! - two triple patterns (the lookup side chosen by the estimates);
-//! - an OPTIONAL left side that holds the free variable (the plain join);
+//! - an OPTIONAL left side that holds the free variable (the plain join), and
+//!   a UNION left side that binds it in one branch only (the plain join);
 //! - a constant GRAPH, FROM over two graphs that share a triple (its
 //!   duplicates as before), GRAPH ?g (the plain join);
 //! - a transaction's pending inserts and deletes, in both modes;
@@ -394,6 +395,35 @@ fn an_optional_left_side_holding_the_free_variable() {
         text.matches("RdfTripleLookup").count(),
         1,
         "only the OPTIONAL looks up: {text}"
+    );
+}
+
+/// A UNION left side binds ?p in both branches and ?n in one only, so it
+/// holds ?n without always binding it: the plain join for `?p e:name ?n`.
+#[test]
+fn a_union_left_side_binding_the_free_variable_in_one_branch() {
+    let db = database();
+    db.execute_sparql(&format!(
+        "{PREFIX} INSERT DATA {{ e:p8 e:nick \"n8\" . e:p9 e:nick \"x\" . }}"
+    ))
+    .unwrap();
+    let left = "{ ?p e:age 7 } UNION { ?p e:nick ?n }";
+    let rows = agree(&db, "?p ?n", left, "?p e:name ?n .", "?p ?n");
+    assert_eq!(
+        rows.len(),
+        41,
+        "40 people of age 7 with their names, p8 whose nick is its name"
+    );
+    assert!(rows.contains(&"p8 n8".to_string()), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.starts_with("p9 ")), "{rows:?}");
+    let text = profile(
+        &db,
+        "SELECT ?p ?n WHERE { { ?p e:age 7 } UNION { ?p e:nick ?n } ?p e:name ?n . }",
+    );
+    assert_eq!(
+        text.matches("RdfTripleLookup").count(),
+        0,
+        "the UNION leaves ?n unbound in one branch: {text}"
     );
 }
 

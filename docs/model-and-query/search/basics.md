@@ -40,9 +40,12 @@ db = grafeo.GrafeoDB()
 embedding = get_embedding_from_model("Machine Learning Basics")  # Your embedding model
 db.execute(
     "INSERT (:Document {title: $title, embedding: $embedding})",
-    {"title": "Machine Learning Basics", "embedding": embedding}
+    {"title": "Machine Learning Basics", "embedding": grafeo.vector(embedding)}
 )
 ```
+
+`grafeo.vector` takes a list, a tuple or a NumPy array. A property with a vector index does not need
+it, as the next section explains.
 
 ### Lists and Vectors
 
@@ -56,8 +59,16 @@ written: a list literal like the ones above, a parameter (a JavaScript array, a 
   refused with an error naming the index.
 - Adding the label later converts the list too, and so does creating the index: the lists already
   on its label and property become vectors first. Create such an index outside a transaction.
-- A list on a property without a vector index stays a list. The Python binding is the exception: it
-  stores any list of floats as a vector.
+- A list on a property without a vector index stays a list of 64-bit numbers. For embeddings that
+  takes several times the memory of a vector, and distance functions read it more slowly: write
+  `vector([...])` in the query, or pass `grafeo.vector([...])` from Python.
+- Python stored every list of only floats as a vector before 0.6.5, which cut its numbers to 32
+  bits (`19.99` came back as `19.989999771118164`). Such a value keeps those digits until it is
+  written again.
+- `=`, `<>`, `IN`, a property map in a pattern and `MERGE` compare a list of numbers with a vector
+  as the vector that list would be stored as, so `MATCH (d:Document {embedding: $embedding})` finds
+  the document with either form. So do the filters of a search and a `UNIQUE` constraint, which
+  refuses the list beside its vector. `DISTINCT` and grouping keep the two apart.
 
 ## Distance Functions
 
@@ -212,7 +223,7 @@ for doc in documents:
     embedding = embedding_model.encode(doc.text)
     db.execute(
         "INSERT (:Document {title: $title, embedding: $embedding})",
-        {"title": doc.title, "embedding": embedding.tolist()}
+        {"title": doc.title, "embedding": grafeo.vector(embedding.tolist())}
     )
 ```
 
@@ -255,4 +266,4 @@ db.execute(f"MATCH (d:Document) WHERE cosine_similarity(d.embedding, {embedding}
 ## Next Steps
 
 - [**HNSW Index**](hnsw-index.md) - Speed up search with approximate nearest neighbors
-- [**Quantization**](quantization.md) - Reduce memory usage for large datasets
+- [**Quantization**](quantization.md) - Compress vectors into codes

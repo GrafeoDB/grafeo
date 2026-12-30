@@ -1,0 +1,138 @@
+# A subquery in a WHERE after the ORDER BY, SKIP or LIMIT of a WITH that names a variable
+# the WITH leaves out is an error: it took the name for a new variable, so a DELETE after it
+# removed nodes it should keep.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: A subquery in a WHERE after the ORDER BY of a WITH
+  dataset: empty
+
+tests:
+  - name: exists_right_after_the_with_reads_the_row
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q WHERE EXISTS { MATCH (p {k: 2})-[:R]->() } RETURN q.k"
+    expect:
+      rows:
+        - [3]
+
+  - name: delete_after_exists_right_after_the_with
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+      - "MATCH (p:P)-[:R]->(q:P) WITH q WHERE EXISTS { MATCH (p {k: 2})-[:R]->() } DETACH DELETE q"
+    query: "MATCH (n:P) RETURN n.k"
+    expect:
+      rows:
+        - [1]
+        - [2]
+
+  - name: exists_after_order_by_names_a_variable_the_with_drops
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q ORDER BY q.k WHERE EXISTS { MATCH (p {k: 2})-[:R]->() } DETACH DELETE q"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: exists_after_skip_names_a_variable_the_with_drops
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q SKIP 0 WHERE EXISTS { MATCH (p {k: 2})-[:R]->() } DETACH DELETE q"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: exists_after_limit_names_a_variable_the_with_drops
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q LIMIT 9 WHERE EXISTS { MATCH (p {k: 2})-[:R]->() } DETACH DELETE q"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: pattern_right_after_the_with_reads_the_row
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q WHERE (p)-[:R]->(:P {k: 3}) AND (p)<-[:R]-() RETURN q.k"
+    expect:
+      rows:
+        - [3]
+
+  - name: delete_after_pattern_right_after_the_with
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+      - "MATCH (p:P)-[:R]->(q:P) WITH q WHERE (p)-[:R]->(:P {k: 3}) AND (p)<-[:R]-() DETACH DELETE q"
+    query: "MATCH (n:P) RETURN n.k"
+    expect:
+      rows:
+        - [1]
+        - [2]
+
+  - name: pattern_after_order_by_names_a_variable_the_with_drops
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q ORDER BY q.k WHERE (p)-[:R]->(:P {k: 3}) AND (p)<-[:R]-() DETACH DELETE q"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: pattern_after_skip_names_a_variable_the_with_drops
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q SKIP 0 WHERE (p)-[:R]->(:P {k: 3}) AND (p)<-[:R]-() DETACH DELETE q"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: pattern_after_limit_names_a_variable_the_with_drops
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q LIMIT 9 WHERE (p)-[:R]->(:P {k: 3}) AND (p)<-[:R]-() DETACH DELETE q"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: exists_after_the_with_beside_an_alias
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q, p.k AS n WHERE EXISTS { MATCH (p)-[:R]->(:P {k: 2}) } RETURN n, q.k"
+    expect:
+      rows:
+        - [1, 2]
+        - [1, 3]
+
+  - name: exists_after_order_by_of_a_variable_the_with_gives
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH p, q ORDER BY q.k WHERE EXISTS { MATCH (p {k: 2})-[:R]->() } RETURN q.k"
+    expect:
+      rows:
+        - [3]
+
+  - name: exists_after_order_by_with_a_new_variable
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q ORDER BY q.k WHERE EXISTS { MATCH (q)<-[:R]-(z {k: 2}) } RETURN q.k"
+    expect:
+      rows:
+        - [3]
+        - [3]
+
+  - name: exists_after_an_aggregate_and_order_by_with_a_new_variable
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH q, count(*) AS c ORDER BY q.k WHERE EXISTS { MATCH (p {k: 2})-[:R]->(q) } RETURN q.k, c"
+    expect:
+      rows:
+        - [3, 2]
+
+  - name: exists_after_distinct_and_order_by_names_a_variable_the_with_drops
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH DISTINCT q ORDER BY q.k WHERE EXISTS { MATCH (p {k: 2})-[:R]->() } DETACH DELETE q"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: exists_after_distinct_and_order_by_with_a_new_variable
+    setup:
+      - "CREATE (a:P {k: 1})-[:R]->(b:P {k: 2}), (a)-[:R]->(c:P {k: 3}), (b)-[:R]->(c)"
+    query: "MATCH (p:P)-[:R]->(q:P) WITH DISTINCT q ORDER BY q.k WHERE EXISTS { MATCH (z {k: 2})-[:R]->(q) } RETURN q.k"
+    expect:
+      rows:
+        - [3]

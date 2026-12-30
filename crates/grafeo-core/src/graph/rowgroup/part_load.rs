@@ -1207,7 +1207,7 @@ impl super::NodeGroup {
     fn parts_may_go(&self, whole: bool, published: u64) -> bool {
         let unlisted = self.listed == 0;
         !self.diverged
-            && !self.marks.rows
+            && self.marks.rows.is_empty()
             && self.dead.is_empty()
             && (self.parked.is_empty() || published > self.parked_at)
             && if self.whole.is_some() {
@@ -1277,7 +1277,7 @@ impl super::EdgeGroup {
     fn parts_may_go(&self, whole: bool, published: u64) -> bool {
         let unlisted = self.listed == 0;
         !self.diverged
-            && !self.marks.rows
+            && self.marks.rows.is_empty()
             && self.dead.is_empty()
             && (self.parked.is_empty() || published > self.parked_at)
             && if self.whole.is_some() {

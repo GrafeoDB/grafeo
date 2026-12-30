@@ -155,7 +155,7 @@ RETURN stddev_pop(p.age)
 ## Percentiles
 
 ```sql
--- Discrete percentile (returns the nearest actual value)
+-- Discrete percentile (returns an actual value: position 1 + p * (n - 1), cut off)
 MATCH (p:Person)
 RETURN percentile_disc(p.salary, 0.5) AS median_salary
 

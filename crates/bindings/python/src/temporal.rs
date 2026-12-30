@@ -81,7 +81,7 @@ pub struct PyGrafeoTime(pub(crate) Time);
 temporal_class!(PyGrafeoTime, "Time", Time, {
     #[new]
     fn new(text: &str) -> PyResult<Self> {
-        Time::parse(text)
+        Time::parse_display(text)
             .map(Self)
             .ok_or_else(|| PyValueError::new_err(format!("not a time: {text:?}")))
     }
@@ -177,7 +177,7 @@ pub struct PyGrafeoZonedDateTime(pub(crate) ZonedDatetime);
 temporal_class!(PyGrafeoZonedDateTime, "ZonedDateTime", ZonedDatetime, {
     #[new]
     fn new(text: &str) -> PyResult<Self> {
-        ZonedDatetime::parse(text)
+        ZonedDatetime::parse_display(text)
             .map(Self)
             .ok_or_else(|| PyValueError::new_err(format!("not a zoned datetime: {text:?}")))
     }

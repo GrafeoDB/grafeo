@@ -372,7 +372,8 @@ mod subqueries_through_a_bound_edge {
 
     /// The pattern reads the row's edge from the ends it names: forward from
     /// the source, backward into the target, and both ways when undirected
-    /// with free ends. Mia's self-loop is both her source and her target.
+    /// with free ends. Mia's self-loop is both her source and her target, and one
+    /// match either way, as a `MATCH` gives one row for it.
     #[test]
     fn the_edge_is_read_from_the_ends_the_pattern_names() {
         let db = people();
@@ -391,7 +392,7 @@ mod subqueries_through_a_bound_edge {
         let rows: Vec<Vec<Value>> = result.rows().to_vec();
         assert_eq!(
             rows,
-            [("Alix", [1, 0, 1, 2]), ("Mia", [1, 1, 1, 2])]
+            [("Alix", [1, 0, 1, 2]), ("Mia", [1, 1, 1, 1])]
                 .map(|(name, counts)| {
                     let mut row = vec![Value::from(name)];
                     row.extend(counts.map(Value::Int64));
@@ -407,14 +408,15 @@ mod subqueries_through_a_bound_edge {
     #[test]
     fn a_compared_count_counts_the_edge_both_ways() {
         let db = people();
-        let result = db
-            .execute(
-                "MATCH (a)-[r]->(b) WHERE COUNT { MATCH (x)-[r]-(y) } = 2 \
-                 RETURN a.name ORDER BY a.name",
-            )
-            .unwrap();
-        let names: Vec<Value> = result.rows().iter().map(|row| row[0].clone()).collect();
-        assert_eq!(names, [Value::from("Alix"), Value::from("Mia")]);
+        for (count, name) in [(2, "Alix"), (1, "Mia")] {
+            let result = db
+                .execute(&format!(
+                    "MATCH (a)-[r]->(b) WHERE COUNT {{ MATCH (x)-[r]-(y) }} = {count} \
+                     RETURN a.name"
+                ))
+                .unwrap();
+            assert_eq!(result.rows(), [[Value::from(name)]], "{count}");
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 """Tests for vector support in Python bindings.
 
-Covers: list[float] → Vector conversion, vector() function,
+Covers: vectors as properties, the vector() function,
 cosine_similarity/distance functions, and create_vector_index().
 """
 
@@ -24,25 +24,22 @@ def db():
 
 
 class TestVectorConversion:
-    """Test Python list[float] → Value::Vector auto-conversion."""
+    """What a stored list or vector reads back as (see also test_float_lists.py)."""
 
-    def test_list_float_stored_as_vector(self, db):
-        """A Python list of floats should be stored as Value::Vector."""
-        node = db.create_node(["Doc"], {"embedding": [1.0, 0.0, 0.0]})
+    def test_a_stored_vector_reads_back_as_a_list(self, db):
+        """A vector comes back as a plain list of floats."""
+        node = db.create_node(["Doc"], {"embedding": grafeo.vector([1.0, 0.0, 0.0])})
         result = db.execute(f"MATCH (n:Doc) WHERE id(n) = {node.id} RETURN n.embedding AS emb")
         rows = list(result)
         assert len(rows) == 1
         emb = rows[0]["emb"]
         assert emb is not None
-        assert isinstance(emb, list)
-        assert len(emb) == 3
-        assert abs(emb[0] - 1.0) < 0.001
-        assert abs(emb[1]) < 0.001
-        assert abs(emb[2]) < 0.001
+        assert type(emb) is list
+        assert emb == [1.0, 0.0, 0.0]
 
     def test_vector_roundtrip(self, db):
         """Vectors should survive store → retrieve roundtrip."""
-        original = [0.1, 0.2, 0.3, 0.4, 0.5]
+        original = grafeo.vector([0.1, 0.2, 0.3, 0.4, 0.5])
         db.create_node(["Vec"], {"data": original})
         result = db.execute("MATCH (n:Vec) RETURN n.data AS d")
         rows = list(result)

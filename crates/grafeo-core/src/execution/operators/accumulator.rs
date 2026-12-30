@@ -7,7 +7,7 @@
 // Re-export AggregateState so both pull and push operators import from one place.
 pub use super::aggregate::AggregateState;
 
-use grafeo_common::types::{TemporalComparison, Value};
+use grafeo_common::types::{TemporalComparison, Value, map_of_entries};
 
 use crate::execution::DataChunk;
 
@@ -41,8 +41,12 @@ pub enum AggregateFunction {
     Variance,
     /// Population variance (VAR_POP).
     VariancePop,
-    /// Discrete percentile (PERCENTILE_DISC).
+    /// Discrete percentile of SQL/PGQ and Cypher (PERCENTILE_DISC): the first value that at
+    /// least that share of the values reaches (ISO/IEC 9075-2), as it was read.
     PercentileDisc,
+    /// Discrete percentile of GQL: the value at position `1 + p * (n - 1)`, cut off, as a
+    /// float (ISO/IEC 39075, 20.9).
+    GqlPercentileDisc,
     /// Continuous percentile (PERCENTILE_CONT).
     PercentileCont,
     /// Concatenate values with separator (GROUP_CONCAT).
@@ -524,11 +528,11 @@ fn representative(value: &Value) -> Value {
         ),
         Value::Time(time) => Value::Time(representative_time(*time)),
         Value::List(items) => Value::List(items.iter().map(representative).collect()),
-        Value::Map(map) => Value::Map(std::sync::Arc::new(
+        Value::Map(map) => Value::Map(std::sync::Arc::new(map_of_entries(
             map.iter()
                 .map(|(key, item)| (key.clone(), representative(item)))
                 .collect(),
-        )),
+        ))),
         Value::Path { nodes, edges } => Value::Path {
             nodes: nodes.iter().map(representative).collect(),
             edges: edges.iter().map(representative).collect(),

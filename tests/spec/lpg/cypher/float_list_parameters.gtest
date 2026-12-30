@@ -1,0 +1,101 @@
+# A list of floats in a parameter is a list of 64-bit floats, in every binding
+#
+# 19.99 is no 32-bit float, so a list that became a vector on its way in reads
+# back as 19.989999771118164 and misses 19.99 in an IN. A vector is asked for:
+# `vector($v)`, or a vector index on the property. A list of numbers equals the
+# vector it would be stored as, so `=`, `IN`, a property map and MERGE find a
+# value stored either way.
+
+meta:
+  language: cypher
+  model: lpg
+  section: "5"
+  title: Lists of floats in parameters
+  dataset: empty
+
+tests:
+
+  - name: a_stored_list_of_floats_keeps_its_digits
+    params:
+      v: [19.99, 5.25]
+    statements:
+      - "CREATE (:Receipt {name: 'Alix', prices: $v})"
+      - "MATCH (o:Receipt) RETURN o.prices AS prices, o.prices[0] = 19.99 AS same, size(o.prices) AS n"
+    expect:
+      rows:
+        - ["[19.99, 5.25]", true, 2]
+
+  - name: an_item_of_a_list_of_floats_keeps_its_digits
+    params:
+      v: [19.99, 5.25]
+    query: "RETURN $v[0] AS first, $v[0] = 19.99 AS same, size($v) AS n"
+    expect:
+      rows:
+        - [19.99, true, 2]
+
+  - name: a_float_is_in_the_list_that_holds_it
+    params:
+      v: [19.99, 5.25]
+    query: "RETURN 19.99 IN $v AS a, 5.25 IN $v AS b, 19.98 IN $v AS c"
+    expect:
+      rows:
+        - [true, true, false]
+
+  - name: a_float_property_is_in_the_list_that_holds_it
+    setup:
+      - "CREATE (:Item {name: 'Hoodie', price: 19.99}), (:Item {name: 'Mug', price: 5.25}), (:Item {name: 'Pen', price: 1.5})"
+    params:
+      v: [19.99, 5.25]
+    query: "MATCH (n:Item) WHERE n.price IN $v RETURN n.name AS name"
+    expect:
+      rows:
+        - [Hoodie]
+        - [Mug]
+
+  - name: a_list_inside_a_map_keeps_its_digits
+    params:
+      v: {"prices": [19.99, 5.25]}
+    query: "RETURN $v.prices[0] = 19.99 AS same, 19.99 IN $v.prices AS found"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: each_float_of_the_list_keeps_its_digits
+    params:
+      v: [19.99, 5.25]
+    query: "UNWIND $v AS x RETURN x, x = 19.99 AS same"
+    expect:
+      rows:
+        - [19.99, true]
+        - [5.25, false]
+
+  - name: a_list_of_floats_equals_the_stored_vector
+    params:
+      v: [19.99, 5.25]
+    statements:
+      - "CREATE (:Doc {name: 'Alix', emb: vector($v)})"
+      - "MATCH (d:Doc) WHERE d.emb = $v AND d.emb IN [$v] AND NOT d.emb <> $v RETURN d.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: a_property_map_with_the_list_finds_the_stored_vector
+    params:
+      v: [19.99, 5.25]
+    statements:
+      - "CREATE (:Doc {name: 'Alix', emb: vector($v)})"
+      - "MATCH (d:Doc {emb: $v}) RETURN d.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: merge_with_the_list_finds_the_stored_vector
+    params:
+      v: [19.99, 5.25]
+    statements:
+      - "CREATE (:Doc {name: 'Alix', emb: vector($v)})"
+      - "MERGE (:Doc {emb: $v})"
+      - "MATCH (d:Doc) RETURN count(d) AS docs"
+    expect:
+      rows:
+        - [1]

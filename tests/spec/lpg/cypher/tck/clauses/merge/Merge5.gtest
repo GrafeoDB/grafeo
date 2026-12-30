@@ -492,9 +492,6 @@ tests:
   # [29] Fail on merging relationship with null property
   # TCK: SemanticError at runtime: MergeReadOwnWrites
   - name: s29_fail_on_merging_relationship_with_null_property
-    xfail:
-      spec: "openCypher TCK 2024.3 Merge5: [29] Fail on merging relationship with null property"
-      issue: "#797"
     query: |
       CREATE (a), (b)
       MERGE (a)-[r:X {num: null}]->(b)

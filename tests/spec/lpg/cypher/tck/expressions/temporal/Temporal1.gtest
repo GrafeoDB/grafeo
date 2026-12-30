@@ -57,9 +57,6 @@ tests:
 
   # [1] Should construct week date #2
   - name: s1_should_construct_week_date_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -74,9 +71,6 @@ tests:
 
   # [1] Should construct week date #3
   - name: s1_should_construct_week_date_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -91,9 +85,6 @@ tests:
 
   # [1] Should construct week date #4
   - name: s1_should_construct_week_date_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -108,9 +99,6 @@ tests:
 
   # [1] Should construct week date #5
   - name: s1_should_construct_week_date_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -125,9 +113,6 @@ tests:
 
   # [1] Should construct week date #6
   - name: s1_should_construct_week_date_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -142,9 +127,6 @@ tests:
 
   # [1] Should construct week date #7
   - name: s1_should_construct_week_date_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -159,9 +141,6 @@ tests:
 
   # [1] Should construct week date #8
   - name: s1_should_construct_week_date_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #8"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -176,9 +155,6 @@ tests:
 
   # [1] Should construct week date #9
   - name: s1_should_construct_week_date_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #9"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -193,9 +169,6 @@ tests:
 
   # [1] Should construct week date #10
   - name: s1_should_construct_week_date_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #10"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -210,9 +183,6 @@ tests:
 
   # [1] Should construct week date #11
   - name: s1_should_construct_week_date_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #11"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -227,9 +197,6 @@ tests:
 
   # [1] Should construct week date #12
   - name: s1_should_construct_week_date_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #12"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -244,9 +211,6 @@ tests:
 
   # [1] Should construct week date #13
   - name: s1_should_construct_week_date_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #13"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -261,9 +225,6 @@ tests:
 
   # [1] Should construct week date #14
   - name: s1_should_construct_week_date_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #14"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -278,9 +239,6 @@ tests:
 
   # [1] Should construct week date #15
   - name: s1_should_construct_week_date_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [1] Should construct week date #15"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -309,9 +267,6 @@ tests:
 
   # [2] Should construct week localdatetime #2
   - name: s2_should_construct_week_localdatetime_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #2"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -326,9 +281,6 @@ tests:
 
   # [2] Should construct week localdatetime #3
   - name: s2_should_construct_week_localdatetime_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #3"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -343,9 +295,6 @@ tests:
 
   # [2] Should construct week localdatetime #4
   - name: s2_should_construct_week_localdatetime_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #4"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -360,9 +309,6 @@ tests:
 
   # [2] Should construct week localdatetime #5
   - name: s2_should_construct_week_localdatetime_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #5"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -377,9 +323,6 @@ tests:
 
   # [2] Should construct week localdatetime #6
   - name: s2_should_construct_week_localdatetime_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #6"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -394,9 +337,6 @@ tests:
 
   # [2] Should construct week localdatetime #7
   - name: s2_should_construct_week_localdatetime_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #7"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -411,9 +351,6 @@ tests:
 
   # [2] Should construct week localdatetime #8
   - name: s2_should_construct_week_localdatetime_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #8"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -428,9 +365,6 @@ tests:
 
   # [2] Should construct week localdatetime #9
   - name: s2_should_construct_week_localdatetime_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #9"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -445,9 +379,6 @@ tests:
 
   # [2] Should construct week localdatetime #10
   - name: s2_should_construct_week_localdatetime_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #10"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -462,9 +393,6 @@ tests:
 
   # [2] Should construct week localdatetime #11
   - name: s2_should_construct_week_localdatetime_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #11"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -479,9 +407,6 @@ tests:
 
   # [2] Should construct week localdatetime #12
   - name: s2_should_construct_week_localdatetime_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #12"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -496,9 +421,6 @@ tests:
 
   # [2] Should construct week localdatetime #13
   - name: s2_should_construct_week_localdatetime_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #13"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -513,9 +435,6 @@ tests:
 
   # [2] Should construct week localdatetime #14
   - name: s2_should_construct_week_localdatetime_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #14"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -530,9 +449,6 @@ tests:
 
   # [2] Should construct week localdatetime #15
   - name: s2_should_construct_week_localdatetime_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [2] Should construct week localdatetime #15"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -561,9 +477,6 @@ tests:
 
   # [3] Should construct week datetime #2
   - name: s3_should_construct_week_datetime_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -578,9 +491,6 @@ tests:
 
   # [3] Should construct week datetime #3
   - name: s3_should_construct_week_datetime_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -595,9 +505,6 @@ tests:
 
   # [3] Should construct week datetime #4
   - name: s3_should_construct_week_datetime_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -612,9 +519,6 @@ tests:
 
   # [3] Should construct week datetime #5
   - name: s3_should_construct_week_datetime_5
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #5"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -629,9 +533,6 @@ tests:
 
   # [3] Should construct week datetime #6
   - name: s3_should_construct_week_datetime_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -646,9 +547,6 @@ tests:
 
   # [3] Should construct week datetime #7
   - name: s3_should_construct_week_datetime_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -663,9 +561,6 @@ tests:
 
   # [3] Should construct week datetime #8
   - name: s3_should_construct_week_datetime_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #8"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -680,9 +575,6 @@ tests:
 
   # [3] Should construct week datetime #9
   - name: s3_should_construct_week_datetime_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #9"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -697,9 +589,6 @@ tests:
 
   # [3] Should construct week datetime #10
   - name: s3_should_construct_week_datetime_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #10"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -714,9 +603,6 @@ tests:
 
   # [3] Should construct week datetime #11
   - name: s3_should_construct_week_datetime_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #11"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -731,9 +617,6 @@ tests:
 
   # [3] Should construct week datetime #12
   - name: s3_should_construct_week_datetime_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #12"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -748,9 +631,6 @@ tests:
 
   # [3] Should construct week datetime #13
   - name: s3_should_construct_week_datetime_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #13"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -765,9 +645,6 @@ tests:
 
   # [3] Should construct week datetime #14
   - name: s3_should_construct_week_datetime_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #14"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -782,9 +659,6 @@ tests:
 
   # [3] Should construct week datetime #15
   - name: s3_should_construct_week_datetime_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [3] Should construct week datetime #15"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -827,9 +701,6 @@ tests:
 
   # [4] Should construct date #3
   - name: s4_should_construct_date_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [4] Should construct date #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -844,9 +715,6 @@ tests:
 
   # [4] Should construct date #4
   - name: s4_should_construct_date_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [4] Should construct date #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -875,9 +743,6 @@ tests:
 
   # [4] Should construct date #6
   - name: s4_should_construct_date_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [4] Should construct date #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -892,9 +757,6 @@ tests:
 
   # [4] Should construct date #7
   - name: s4_should_construct_date_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [4] Should construct date #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -909,9 +771,6 @@ tests:
 
   # [4] Should construct date #8
   - name: s4_should_construct_date_8
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [4] Should construct date #8"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1372,9 +1231,6 @@ tests:
 
   # [7] Should construct local date time #11
   - name: s7_should_construct_local_date_time_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #11"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1389,9 +1245,6 @@ tests:
 
   # [7] Should construct local date time #12
   - name: s7_should_construct_local_date_time_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #12"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1406,9 +1259,6 @@ tests:
 
   # [7] Should construct local date time #13
   - name: s7_should_construct_local_date_time_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #13"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1423,9 +1273,6 @@ tests:
 
   # [7] Should construct local date time #14
   - name: s7_should_construct_local_date_time_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #14"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1440,9 +1287,6 @@ tests:
 
   # [7] Should construct local date time #15
   - name: s7_should_construct_local_date_time_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #15"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1457,9 +1301,6 @@ tests:
 
   # [7] Should construct local date time #16
   - name: s7_should_construct_local_date_time_16
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #16"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1491,9 +1332,6 @@ tests:
 
   # [7] Should construct local date time #18
   - name: s7_should_construct_local_date_time_18
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #18"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1508,9 +1346,6 @@ tests:
 
   # [7] Should construct local date time #19
   - name: s7_should_construct_local_date_time_19
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #19"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1525,9 +1360,6 @@ tests:
 
   # [7] Should construct local date time #20
   - name: s7_should_construct_local_date_time_20
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #20"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1542,9 +1374,6 @@ tests:
 
   # [7] Should construct local date time #21
   - name: s7_should_construct_local_date_time_21
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #21"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1559,9 +1388,6 @@ tests:
 
   # [7] Should construct local date time #22
   - name: s7_should_construct_local_date_time_22
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #22"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1576,9 +1402,6 @@ tests:
 
   # [7] Should construct local date time #23
   - name: s7_should_construct_local_date_time_23
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #23"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1610,9 +1433,6 @@ tests:
 
   # [7] Should construct local date time #25
   - name: s7_should_construct_local_date_time_25
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #25"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1627,9 +1447,6 @@ tests:
 
   # [7] Should construct local date time #26
   - name: s7_should_construct_local_date_time_26
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #26"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1644,9 +1461,6 @@ tests:
 
   # [7] Should construct local date time #27
   - name: s7_should_construct_local_date_time_27
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #27"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1661,9 +1475,6 @@ tests:
 
   # [7] Should construct local date time #28
   - name: s7_should_construct_local_date_time_28
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #28"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1678,9 +1489,6 @@ tests:
 
   # [7] Should construct local date time #29
   - name: s7_should_construct_local_date_time_29
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #29"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1695,9 +1503,6 @@ tests:
 
   # [7] Should construct local date time #30
   - name: s7_should_construct_local_date_time_30
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [7] Should construct local date time #30"
-      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1861,9 +1666,6 @@ tests:
 
   # [8] Should construct date time with default time zone #10
   - name: s8_should_construct_date_time_with_default_time_zone_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #10"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1878,9 +1680,6 @@ tests:
 
   # [8] Should construct date time with default time zone #11
   - name: s8_should_construct_date_time_with_default_time_zone_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #11"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1895,9 +1694,6 @@ tests:
 
   # [8] Should construct date time with default time zone #12
   - name: s8_should_construct_date_time_with_default_time_zone_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #12"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1912,9 +1708,6 @@ tests:
 
   # [8] Should construct date time with default time zone #13
   - name: s8_should_construct_date_time_with_default_time_zone_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #13"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1929,9 +1722,6 @@ tests:
 
   # [8] Should construct date time with default time zone #14
   - name: s8_should_construct_date_time_with_default_time_zone_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #14"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1946,9 +1736,6 @@ tests:
 
   # [8] Should construct date time with default time zone #15
   - name: s8_should_construct_date_time_with_default_time_zone_15
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #15"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1980,9 +1767,6 @@ tests:
 
   # [8] Should construct date time with default time zone #17
   - name: s8_should_construct_date_time_with_default_time_zone_17
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #17"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -1997,9 +1781,6 @@ tests:
 
   # [8] Should construct date time with default time zone #18
   - name: s8_should_construct_date_time_with_default_time_zone_18
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #18"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2014,9 +1795,6 @@ tests:
 
   # [8] Should construct date time with default time zone #19
   - name: s8_should_construct_date_time_with_default_time_zone_19
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #19"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2031,9 +1809,6 @@ tests:
 
   # [8] Should construct date time with default time zone #20
   - name: s8_should_construct_date_time_with_default_time_zone_20
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #20"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2048,9 +1823,6 @@ tests:
 
   # [8] Should construct date time with default time zone #21
   - name: s8_should_construct_date_time_with_default_time_zone_21
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #21"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2065,9 +1837,6 @@ tests:
 
   # [8] Should construct date time with default time zone #22
   - name: s8_should_construct_date_time_with_default_time_zone_22
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #22"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2099,9 +1868,6 @@ tests:
 
   # [8] Should construct date time with default time zone #24
   - name: s8_should_construct_date_time_with_default_time_zone_24
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #24"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2116,9 +1882,6 @@ tests:
 
   # [8] Should construct date time with default time zone #25
   - name: s8_should_construct_date_time_with_default_time_zone_25
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #25"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2133,9 +1896,6 @@ tests:
 
   # [8] Should construct date time with default time zone #26
   - name: s8_should_construct_date_time_with_default_time_zone_26
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #26"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2150,9 +1910,6 @@ tests:
 
   # [8] Should construct date time with default time zone #27
   - name: s8_should_construct_date_time_with_default_time_zone_27
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #27"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2167,9 +1924,6 @@ tests:
 
   # [8] Should construct date time with default time zone #28
   - name: s8_should_construct_date_time_with_default_time_zone_28
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #28"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2184,9 +1938,6 @@ tests:
 
   # [8] Should construct date time with default time zone #29
   - name: s8_should_construct_date_time_with_default_time_zone_29
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [8] Should construct date time with default time zone #29"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2333,9 +2084,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #9
   - name: s9_should_construct_date_time_with_offset_time_zone_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #9"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2350,9 +2098,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #10
   - name: s9_should_construct_date_time_with_offset_time_zone_10
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #10"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2367,9 +2112,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #11
   - name: s9_should_construct_date_time_with_offset_time_zone_11
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #11"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2384,9 +2126,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #12
   - name: s9_should_construct_date_time_with_offset_time_zone_12
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #12"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2401,9 +2140,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #13
   - name: s9_should_construct_date_time_with_offset_time_zone_13
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #13"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2418,9 +2154,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #14
   - name: s9_should_construct_date_time_with_offset_time_zone_14
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #14"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2452,9 +2185,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #16
   - name: s9_should_construct_date_time_with_offset_time_zone_16
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #16"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2469,9 +2199,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #17
   - name: s9_should_construct_date_time_with_offset_time_zone_17
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #17"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2486,9 +2213,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #18
   - name: s9_should_construct_date_time_with_offset_time_zone_18
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #18"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2503,9 +2227,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #19
   - name: s9_should_construct_date_time_with_offset_time_zone_19
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #19"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2520,9 +2241,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #20
   - name: s9_should_construct_date_time_with_offset_time_zone_20
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #20"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2537,9 +2255,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #21
   - name: s9_should_construct_date_time_with_offset_time_zone_21
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #21"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2571,9 +2286,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #23
   - name: s9_should_construct_date_time_with_offset_time_zone_23
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #23"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2588,9 +2300,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #24
   - name: s9_should_construct_date_time_with_offset_time_zone_24
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #24"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2605,9 +2314,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #25
   - name: s9_should_construct_date_time_with_offset_time_zone_25
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #25"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2622,9 +2328,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #26
   - name: s9_should_construct_date_time_with_offset_time_zone_26
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #26"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2639,9 +2342,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #27
   - name: s9_should_construct_date_time_with_offset_time_zone_27
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #27"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -2656,9 +2356,6 @@ tests:
 
   # [9] Should construct date time with offset time zone #28
   - name: s9_should_construct_date_time_with_offset_time_zone_28
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [9] Should construct date time with offset time zone #28"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3182,7 +2879,7 @@ tests:
   - name: s11_should_construct_date_time_from_epoch
     xfail:
       spec: "openCypher TCK 2024.3 Temporal1: [11] Should construct date time from epoch"
-      issue: "#805"
+      issue: "#801"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3212,9 +2909,6 @@ tests:
 
   # [12] Should construct duration #2
   - name: s12_should_construct_duration_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [12] Should construct duration #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3229,9 +2923,6 @@ tests:
 
   # [12] Should construct duration #3
   - name: s12_should_construct_duration_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [12] Should construct duration #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3246,9 +2937,6 @@ tests:
 
   # [12] Should construct duration #4
   - name: s12_should_construct_duration_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [12] Should construct duration #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3277,9 +2965,6 @@ tests:
 
   # [12] Should construct duration #6
   - name: s12_should_construct_duration_6
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [12] Should construct duration #6"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3294,9 +2979,6 @@ tests:
 
   # [12] Should construct duration #7
   - name: s12_should_construct_duration_7
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [12] Should construct duration #7"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3325,9 +3007,6 @@ tests:
 
   # [12] Should construct duration #9
   - name: s12_should_construct_duration_9
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [12] Should construct duration #9"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3342,9 +3021,6 @@ tests:
 
   # [13] Should construct temporal with time offset with second precision #1
   - name: s13_should_construct_temporal_with_time_offset_with_second_precision_1
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [13] Should construct temporal with time offset with second precision #1"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3359,9 +3035,6 @@ tests:
 
   # [13] Should construct temporal with time offset with second precision #2
   - name: s13_should_construct_temporal_with_time_offset_with_second_precision_2
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [13] Should construct temporal with time offset with second precision #2"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3376,9 +3049,6 @@ tests:
 
   # [13] Should construct temporal with time offset with second precision #3
   - name: s13_should_construct_temporal_with_time_offset_with_second_precision_3
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [13] Should construct temporal with time offset with second precision #3"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"
@@ -3393,9 +3063,6 @@ tests:
 
   # [13] Should construct temporal with time offset with second precision #4
   - name: s13_should_construct_temporal_with_time_offset_with_second_precision_4
-    xfail:
-      spec: "openCypher TCK 2024.3 Temporal1: [13] Should construct temporal with time offset with second precision #4"
-      issue: "#805"
     runner_gap:
       runners: [wasm]
       issue: "fix in 0.7.0"

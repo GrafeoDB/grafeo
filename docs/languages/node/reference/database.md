@@ -572,9 +572,14 @@ async registerEmbeddingModel(
   name: string,
   modelPath: string,
   tokenizerPath: string,
-  batchSize?: number
+  batchSize?: number,        // texts per run of the model, 32 by default
+  pooling?: 'mean' | 'cls',  // how the token vectors become the vector of a text
+  normalize?: boolean        // scale each vector to length 1, false by default
 ): Promise<void>
 ```
+
+A model that gives one vector per token needs `pooling`: its model card says which. A model that gives one vector per
+text ignores it.
 
 ### embedText()
 

@@ -101,6 +101,10 @@ SET p += {city: 'NYC', role: 'engineer'}
 -- Existing properties like name and age are preserved
 ```
 
+The property and map items of one `SET` on the same variable apply in the order written: `SET p = {age: 31}, p.name = 'Alix'` leaves both `age` and `name`.
+
+A value set on another variable reads the graph as it was before the map, unless a property of the map's own variable follows the map: `SET p = {age: 31}, q.other = p.age` stores the old age. A `UNIQUE` property is checked when its item is written, so `SET p = {email: 'a'}, q.email = 'b'` is refused while `q` holds `'a'`; write the item that frees the value first.
+
 With either form, a null map (`SET p = null`, or a parameter that is null) changes nothing, and a value that is neither a map nor null (`SET p += 5`) raises an invalid value type error (`22G12`).
 
 ## Label Operations
@@ -246,7 +250,9 @@ ON CREATE SET p.name = person.name, p.created = timestamp()
 ON MATCH SET p.lastSeen = timestamp()
 ```
 
-A node bound earlier in the query cannot be merged again: `MATCH (a) MERGE (a)` and `MERGE (m) MERGE (m)` are refused, with or without labels or properties. Merge a pattern around the bound node instead, as `MERGE (a)-[r:KNOWS]->(b)` does.
+A null in the pattern is an error (`GRAFEO-Q002`), and the statement writes nothing. In `MERGE (t:T {id: r.id, nick: r.nick})`, take a property that may be null out of the pattern and set it after (`MERGE (t:T {id: r.id}) SET t.nick = r.nick`), and leave out rows without a key first (`WITH r WHERE r.id IS NOT NULL`). An empty field of a CSV file is null.
+
+A node bound earlier in the query cannot be merged again: `MATCH (a) MERGE (a)` and `MERGE (m) MERGE (m)` are refused, with or without labels or properties. Merge a pattern around the bound node instead, as `MERGE (a)-[r:KNOWS]->(b)` does. In that pattern a bound node is written by its name alone: a label or a property on it is refused, and so is a bound name for the relationship.
 
 When the pattern matches more than one existing node or relationship, `MERGE` binds each of them, one row per
 match, and `ON MATCH` and a later `SET` apply to all of them.

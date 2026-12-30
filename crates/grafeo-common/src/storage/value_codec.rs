@@ -47,6 +47,7 @@ use arcstr::ArcStr;
 use crate::types::rdf::Term;
 use crate::types::{
     Date, Decimal, Duration, Point, PropertyKey, Time, Timestamp, Value, ZonedDatetime,
+    counts_by_replica,
 };
 use crate::utils::error::{Error, Result};
 
@@ -289,8 +290,7 @@ fn put_values(values: &[Value], what: &str, out: &mut Vec<u8>, depth: usize) -> 
 /// Writes the entries sorted by replica, so equal counters give equal bytes
 /// whatever order their map iterates in.
 fn put_counter(counts: &HashMap<String, u64>, out: &mut Vec<u8>) -> Result<()> {
-    let mut entries: Vec<(&String, &u64)> = counts.iter().collect();
-    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    let entries = counts_by_replica(counts);
     put_length(entries.len(), "counter", out)?;
     for (replica, count) in entries {
         put_str(replica, "counter replica", out)?;

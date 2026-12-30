@@ -589,13 +589,11 @@ impl SpillableSortPushOperator {
             ctx.release(&mut self.grant);
         }
     }
-}
 
-#[cfg(feature = "spill")]
-impl PushOperator for SpillableSortPushOperator {
-    fn push(&mut self, chunk: DataChunk, _sink: &mut dyn Sink) -> Result<bool, OperatorError> {
+    /// Takes the rows of `chunk`, and spills where the statement's memory ends.
+    pub(crate) fn add(&mut self, chunk: DataChunk) -> Result<(), OperatorError> {
         if chunk.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
 
         // Initialize column count
@@ -656,8 +654,62 @@ impl PushOperator for SpillableSortPushOperator {
         }
 
         // Check if we should spill
-        self.maybe_spill()?;
+        self.maybe_spill()
+    }
 
+    /// Every row it took, in order, read from its runs a batch at a time; `None` for no row.
+    pub(crate) fn into_rows(mut self) -> Result<Option<SpilledRows>, OperatorError> {
+        self.merge()
+    }
+
+    /// The merge of its runs and the rows it holds, which it writes as the last run: they came
+    /// after every other. Needs a spill manager.
+    fn merge(&mut self) -> Result<Option<SpilledRows>, OperatorError> {
+        self.spill_buffer()?;
+        // The buffer's grant goes back before the merge counts its own.
+        self.unregister_consumer();
+        let Some(runs) = self.runs.take() else {
+            return Ok(None);
+        };
+        let memory = self.memory_ctx.clone().map_or_else(
+            crate::execution::memory::OperatorMemory::unbudgeted,
+            crate::execution::memory::OperatorMemory::new,
+        );
+        Ok(Some(SpilledRows {
+            merge: runs.merge(memory, crate::execution::chunk::DEFAULT_CHUNK_SIZE)?,
+            width: output_width(self.num_columns.unwrap_or(0), self.output_width),
+            column_types: std::mem::take(&mut self.column_types),
+            spilled: self.spilled,
+        }))
+    }
+}
+
+/// The rows of a spilled sort in order, a batch at a time. Its run files go with it.
+#[cfg(feature = "spill")]
+pub(crate) struct SpilledRows {
+    merge: crate::execution::spill::RunMerge<GqlRowOrder>,
+    column_types: ColumnTypes,
+    width: usize,
+    spilled: super::spill_state::Spilled,
+}
+
+#[cfg(feature = "spill")]
+impl SpilledRows {
+    pub(crate) fn next(&mut self) -> crate::execution::operators::OperatorResult {
+        let batch = self.merge.next_batch()?;
+        Ok(batch.map(|rows| output_chunk_taking(rows, &self.column_types, self.width)))
+    }
+
+    /// What the sort spilled, for `PROFILE`.
+    pub(crate) fn note(&self) -> Option<String> {
+        self.spilled.note("run")
+    }
+}
+
+#[cfg(feature = "spill")]
+impl PushOperator for SpillableSortPushOperator {
+    fn push(&mut self, chunk: DataChunk, _sink: &mut dyn Sink) -> Result<bool, OperatorError> {
+        self.add(chunk)?;
         Ok(true)
     }
 
@@ -670,20 +722,11 @@ impl PushOperator for SpillableSortPushOperator {
 
         let width = output_width(num_cols, self.output_width);
         if self.runs.is_some() {
-            // The held rows are the last run: they came after every other.
-            self.spill_buffer()?;
-        }
-        if let Some(runs) = self.runs.take() {
-            // The buffer's grant goes back before the merge counts its own.
-            self.unregister_consumer();
-            let memory = self.memory_ctx.clone().map_or_else(
-                crate::execution::memory::OperatorMemory::unbudgeted,
-                crate::execution::memory::OperatorMemory::new,
-            );
-            let mut merge = runs.merge(memory, crate::execution::chunk::DEFAULT_CHUNK_SIZE)?;
-            while let Some(batch) = merge.next_batch()? {
-                if !sink.consume(output_chunk_taking(batch, &self.column_types, width))? {
-                    break;
+            if let Some(mut rows) = self.merge()? {
+                while let Some(chunk) = rows.next()? {
+                    if !sink.consume(chunk)? {
+                        break;
+                    }
                 }
             }
             return Ok(());

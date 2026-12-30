@@ -1861,6 +1861,32 @@ fn test_parameters_convert_from_the_javascript_value() {
     );
 }
 
+/// An offset with seconds, as openCypher has them, goes in and comes back whole.
+#[wasm_bindgen_test]
+fn test_an_offset_with_seconds_is_kept() {
+    let db = Database::new().expect("create db");
+    let rows = db
+        .execute_with_params(
+            "RETURN $t IS TYPED TIME AS typed, $t AS t, $z AS z",
+            object(&[
+                ("t", object(&[("$time", "12:34:56+02:05:59".into())])),
+                (
+                    "z",
+                    object(&[("$zoned_datetime", "2024-03-15T12:34:56-02:05:07".into())]),
+                ),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        json(&rows),
+        serde_json::json!([{
+            "typed": true,
+            "t": "12:34:56+02:05:59",
+            "z": "2024-03-15T12:34:56-02:05:07",
+        }])
+    );
+}
+
 /// An invalid `Date` (its time is NaN) is refused, never read as the epoch.
 #[wasm_bindgen_test]
 fn test_an_invalid_date_parameter_is_refused() {

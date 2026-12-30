@@ -572,28 +572,23 @@ fn a_type_two_graph_types_list_applies_in_both() {
     }
 }
 
-/// A named constraint on a listed label follows the type: it holds in the bound graph, and is no
-/// rule in the others.
+/// A named constraint on a listed label is a rule by label: it holds in the bound graph and in the
+/// others, where the type's own rules do not.
 #[test]
-fn a_named_constraint_on_a_listed_label_follows_the_type() {
+fn a_named_constraint_on_a_listed_label_holds_everywhere() {
     let db = GrafeoDB::new_in_memory();
     let session = typed_with(&db, REQUIRED);
     session
         .execute("CREATE CONSTRAINT one_name FOR (p:Person) ON (p.name) UNIQUE")
         .unwrap();
-    for _ in 0..2 {
+    session.execute("INSERT (:Person {age: 'old'})").unwrap();
+    for graph in ["default", "typed"] {
+        session.execute(&format!("USE GRAPH {graph}")).unwrap();
         session
             .execute("INSERT (:Person {name: 'Gus', age: 1})")
-            .unwrap_or_else(|error| panic!("the default graph: {error}"));
+            .unwrap();
+        breaks_a_type(&session, "INSERT (:Person {name: 'Gus', age: 2})", graph);
     }
-    session.execute("USE GRAPH typed").unwrap();
-    session
-        .execute("INSERT (:Person {name: 'Gus', age: 1})")
-        .unwrap();
-    let error = session
-        .execute("INSERT (:Person {name: 'Gus', age: 2})")
-        .expect_err("the constraint, in the bound graph");
-    assert!(error.to_string().contains("GRAFEO-V001"), "{error}");
 }
 
 /// A constraint on a label no graph type lists stays a rule by label, in every graph.
@@ -790,28 +785,22 @@ fn an_unlisted_types_check_reads_every_graph() {
     assert!(error.to_string().contains("GRAFEO-V001"), "{error}");
 }
 
-/// A named constraint on a listed label reads the bound graph only.
+/// A named constraint on a listed label reads every graph, bound or not.
 #[test]
-fn a_constraint_on_a_listed_label_checks_the_bound_graph_only() {
-    let db = GrafeoDB::new_in_memory();
-    let session = typed_with(&db, REQUIRED);
-    for _ in 0..2 {
-        session.execute("INSERT (:Person {name: 'Gus'})").unwrap();
+fn a_constraint_on_a_listed_label_checks_every_graph() {
+    for graph in ["default", "typed"] {
+        let db = GrafeoDB::new_in_memory();
+        let session = typed_with(&db, REQUIRED);
+        session.execute(&format!("USE GRAPH {graph}")).unwrap();
+        for _ in 0..2 {
+            session.execute("INSERT (:Person {name: 'Gus'})").unwrap();
+        }
+        breaks_a_type(
+            &session,
+            "CREATE CONSTRAINT one_name FOR (p:Person) ON (p.name) UNIQUE",
+            graph,
+        );
     }
-    session
-        .execute("CREATE CONSTRAINT one_name FOR (p:Person) ON (p.name) UNIQUE")
-        .unwrap_or_else(|error| panic!("the duplicates are in another graph: {error}"));
-
-    let db = GrafeoDB::new_in_memory();
-    let session = typed_with(&db, REQUIRED);
-    session.execute("USE GRAPH typed").unwrap();
-    for _ in 0..2 {
-        session.execute("INSERT (:Person {name: 'Gus'})").unwrap();
-    }
-    let error = session
-        .execute("CREATE CONSTRAINT one_name FOR (p:Person) ON (p.name) UNIQUE")
-        .expect_err("the duplicates are in the bound graph");
-    assert!(error.to_string().contains("GRAFEO-V001"), "{error}");
 }
 
 /// A rule of each kind after a reopen: a type the graph type declares stays in its graph, an
@@ -1157,8 +1146,8 @@ fn a_named_constraint_on_such_a_type_refuses_the_drop() {
     assert_eq!(GqlStatus::from(&error).as_str(), "42000", "{error}");
     assert!(
         error.to_string().contains(
-            "node type 'City' goes with its graph type, and constraint 'city_names' is on it: \
-             drop the constraint first"
+            "node type 'City' would go, and constraint 'city_names' is on it: drop the constraint \
+             first"
         ),
         "{error}"
     );
@@ -1172,6 +1161,116 @@ fn a_named_constraint_on_such_a_type_refuses_the_drop() {
     run_all(&session, &["DROP CONSTRAINT city_names"]);
     let status = dropped(&session, "DROP GRAPH TYPE atlas");
     assert!(status.contains("City"), "{status}");
+}
+
+/// `statement` is refused for the constraint `rule`, as `DROP GRAPH TYPE` is.
+fn refused_for(session: &Session, statement: &str, rule: &str) {
+    let error = session.execute(statement).expect_err(statement);
+    assert_eq!(GqlStatus::from(&error).as_str(), "42000", "{error}");
+    let why = format!("constraint '{rule}' is on it: drop the constraint first");
+    assert!(error.to_string().contains(&why), "{statement}: {error}");
+}
+
+/// `DROP NODE TYPE` under a named constraint of each kind is refused, and type and rule stay in
+/// force. Once the constraint is dropped the type goes, and made again it holds nothing to the rule.
+#[test]
+fn a_named_constraint_refuses_the_drop_of_its_node_type() {
+    for (kind, breaks) in [
+        ("UNIQUE", "INSERT (:Stop {name: 'a'})"),
+        ("NODE KEY", "INSERT (:Stop {name: 'a'})"),
+        ("NOT NULL", "INSERT (:Stop)"),
+    ] {
+        for typed in [true, false] {
+            let db = GrafeoDB::new_in_memory();
+            let session = db.session();
+            if typed {
+                run_all(&session, &["CREATE NODE TYPE Stop (name STRING)"]);
+            }
+            run_all(
+                &session,
+                &[
+                    &format!("CREATE CONSTRAINT rule FOR (n:Stop) ON (n.name) {kind}"),
+                    "INSERT (:Stop {name: 'a'})",
+                ],
+            );
+            refused_for(&session, "DROP NODE TYPE Stop", "rule");
+            refused_for(&session, "DROP NODE TYPE IF EXISTS Stop", "rule");
+            assert!(shows(&session, "SHOW NODE TYPES", "Stop"), "{kind}");
+            assert!(shows(&session, "SHOW CONSTRAINTS", "rule"), "{kind}");
+            breaks_a_type(&session, breaks, kind);
+            run_all(
+                &session,
+                &[
+                    "DROP CONSTRAINT rule",
+                    "DROP NODE TYPE Stop",
+                    "CREATE NODE TYPE Stop (name STRING)",
+                    breaks,
+                ],
+            );
+        }
+    }
+}
+
+/// A constraint on another label is none of the type's business, nor is one on the label outside
+/// the schema that the type is in.
+#[test]
+fn a_constraint_on_another_type_does_not_refuse_the_drop() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    run_all(
+        &session,
+        &[
+            "CREATE NODE TYPE Stop (name STRING)",
+            "CREATE NODE TYPE Halt (name STRING)",
+            "CREATE CONSTRAINT halts FOR (n:Halt) ON (n.name) UNIQUE",
+            "DROP NODE TYPE Stop",
+            "CREATE SCHEMA line",
+            "SESSION SET SCHEMA line",
+            "CREATE NODE TYPE Halt (name STRING)",
+            "DROP NODE TYPE Halt",
+            "SESSION RESET SCHEMA",
+        ],
+    );
+    refused_for(&session, "DROP NODE TYPE Halt", "halts");
+}
+
+/// A transaction sees the constraints it made and dropped itself.
+#[test]
+fn a_type_drop_in_a_transaction_reads_its_own_constraints() {
+    let db = GrafeoDB::new_in_memory();
+    let mut session = db.session();
+    run_all(&session, &["CREATE NODE TYPE Stop (name STRING)"]);
+    session.begin_transaction().unwrap();
+    run_all(
+        &session,
+        &["CREATE CONSTRAINT rule FOR (n:Stop) ON (n.name) UNIQUE"],
+    );
+    refused_for(&session, "DROP NODE TYPE Stop", "rule");
+    run_all(&session, &["DROP CONSTRAINT rule", "DROP NODE TYPE Stop"]);
+    session.commit().unwrap();
+    assert!(!shows(&session, "SHOW NODE TYPES", "Stop"));
+}
+
+/// A rule another session makes on the type after the drop's statement and before its commit: the
+/// commit fails, and type and rule stay in force.
+#[test]
+fn a_type_drop_beside_a_new_constraint_fails_at_the_commit() {
+    let db = GrafeoDB::new_in_memory();
+    let mut session = db.session();
+    run_all(&session, &["CREATE NODE TYPE Stop (name STRING)"]);
+    session.begin_transaction().unwrap();
+    run_all(&session, &["DROP NODE TYPE Stop"]);
+    run_all(
+        &db.session(),
+        &["CREATE CONSTRAINT rule FOR (n:Stop) ON (n.name) UNIQUE"],
+    );
+    let error = session.commit().expect_err("the rule needs the type");
+    assert!(error.to_string().contains("GRAFEO-T001"), "{error}");
+    let session = db.session();
+    assert!(shows(&session, "SHOW NODE TYPES", "Stop"));
+    assert!(shows(&session, "SHOW CONSTRAINTS", "rule"));
+    run_all(&session, &["INSERT (:Stop {name: 'a'})"]);
+    breaks_a_type(&session, "INSERT (:Stop {name: 'a'})", "the rule");
 }
 
 /// A standalone type the graph type lists does not go with it (#764), so a named constraint on it

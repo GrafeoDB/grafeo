@@ -554,7 +554,7 @@ fn timestamp(text: &str) -> Option<Timestamp> {
     let split = text.find(['T', 't', ' '])?;
     let date = Date::parse(&text[..split])?;
     let time = Time::parse(&text[split + 1..])?;
-    Some(Timestamp::from_date_time(date, time))
+    Timestamp::checked_from_date_time(date, time)
 }
 
 /// The records of a CSV text, each with the line it starts on.

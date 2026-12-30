@@ -53,6 +53,7 @@ mod tags {
     pub const SPARQL_NUMBERS: u8 = 32;
     pub const SPARQL_ERROR: u8 = 33;
     pub const COLLECT_KEEPING_NULLS: u8 = 34;
+    pub const GQL_PERCENTILE_DISC: u8 = 35;
 }
 
 fn invalid(message: &str) -> std::io::Error {
@@ -229,6 +230,7 @@ fn write_accumulator(w: &mut dyn Write, accumulator: &AggregateState) -> std::io
         AggregateState::Variance { .. } => tags::VARIANCE,
         AggregateState::VariancePop { .. } => tags::VARIANCE_POP,
         AggregateState::PercentileDisc { .. } => tags::PERCENTILE_DISC,
+        AggregateState::GqlPercentileDisc { .. } => tags::GQL_PERCENTILE_DISC,
         AggregateState::PercentileCont { .. } => tags::PERCENTILE_CONT,
         AggregateState::GroupConcat(..) => tags::GROUP_CONCAT,
         AggregateState::GroupConcatDistinct(..) => tags::GROUP_CONCAT_DISTINCT,
@@ -283,6 +285,13 @@ fn write_accumulator(w: &mut dyn Write, accumulator: &AggregateState) -> std::io
                 serialize_value(value, w)?;
             }
         }
+        AggregateState::PercentileDisc { values, percentile } => {
+            write_len(w, values.len())?;
+            for value in values {
+                serialize_value(value, w)?;
+            }
+            w.write_all(&percentile.to_le_bytes())?;
+        }
         AggregateState::GroupConcat(values, separator)
         | AggregateState::GroupConcatDistinct(values, separator, _) => {
             write_len(w, values.len())?;
@@ -299,7 +308,7 @@ fn write_accumulator(w: &mut dyn Write, accumulator: &AggregateState) -> std::io
             w.write_all(&mean.to_le_bytes())?;
             w.write_all(&m2.to_le_bytes())?;
         }
-        AggregateState::PercentileDisc { values, percentile }
+        AggregateState::GqlPercentileDisc { values, percentile }
         | AggregateState::PercentileCont { values, percentile } => {
             write_len(w, values.len())?;
             for value in values {
@@ -468,11 +477,15 @@ fn read_tagged_accumulator(r: &mut dyn Read, tag: u8) -> std::io::Result<Aggrega
                 _ => AggregateState::VariancePop { count, mean, m2 },
             }
         }
-        tags::PERCENTILE_DISC | tags::PERCENTILE_CONT => {
+        tags::PERCENTILE_DISC => AggregateState::PercentileDisc {
+            values: read_values(r)?,
+            percentile: read_f64(r)?,
+        },
+        tags::GQL_PERCENTILE_DISC | tags::PERCENTILE_CONT => {
             let values = read_list(r, read_f64)?;
             let percentile = read_f64(r)?;
-            if tag == tags::PERCENTILE_DISC {
-                AggregateState::PercentileDisc { values, percentile }
+            if tag == tags::GQL_PERCENTILE_DISC {
+                AggregateState::GqlPercentileDisc { values, percentile }
             } else {
                 AggregateState::PercentileCont { values, percentile }
             }
@@ -566,7 +579,11 @@ mod tests {
                 ),
                 (
                     "percentile values",
-                    group(&[&[tags::PERCENTILE_DISC], &len, &[0; 8]]),
+                    group(&[&[tags::PERCENTILE_CONT], &len, &[0; 8]]),
+                ),
+                (
+                    "discrete percentile values",
+                    group(&[&[tags::PERCENTILE_DISC], &len, &null]),
                 ),
             ];
             for (name, bytes) in cases {

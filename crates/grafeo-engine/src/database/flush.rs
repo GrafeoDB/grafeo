@@ -18,7 +18,7 @@ use grafeo_common::types::EpochId;
 use grafeo_common::utils::error::Result;
 
 #[cfg(feature = "grafeo-file")]
-use grafeo_storage::file::{CheckpointHeader, GrafeoFileManager};
+use grafeo_storage::file::{CheckpointHeader, GrafeoFileManager, ReusedChunks};
 
 #[cfg(all(feature = "wal", feature = "grafeo-file"))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -380,7 +380,7 @@ fn write_sections(
         release,
         published,
         &context.checkpoint_header(checkpoint_lsn),
-        image.is_some_and(|image| image.compacts),
+        image.map_or_default(|image| image.reused),
     ) {
         Ok(_) => {}
         Err(error) => {
@@ -668,7 +668,7 @@ fn write_copy_into(
         release,
         |_| Ok(()),
         &image.context.checkpoint_header(checkpoint_lsn),
-        false,
+        ReusedChunks::InPlace,
     )?;
     maybe_crash("copy:after_write");
     Ok(CopyWritten {

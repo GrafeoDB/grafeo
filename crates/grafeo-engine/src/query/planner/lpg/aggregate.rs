@@ -1,6 +1,8 @@
 //! Aggregate and factorized aggregate planning.
 
-use grafeo_core::execution::operators::MAX_COUNTED_DIFFERENT_HOPS;
+use grafeo_core::execution::operators::{
+    AggregateFunction as PhysicalAggregateFunction, MAX_COUNTED_DIFFERENT_HOPS,
+};
 
 use super::{
     AggregateOp, Arc, Direction, EntityValue, Error, ExpandDirection, ExpandOp, ExpandStep,
@@ -179,6 +181,20 @@ impl super::Planner {
                 self.aggregate_over(agg, input_op, input_columns)
             }
         }
+    }
+
+    /// The physical form of `function`: the discrete percentile has a rule of its own in GQL,
+    /// and a float as its result.
+    pub(super) fn aggregate_function(
+        &self,
+        function: LogicalAggregateFunction,
+    ) -> PhysicalAggregateFunction {
+        if function == LogicalAggregateFunction::PercentileDisc
+            && self.session_context.language == StatementLanguage::Gql
+        {
+            return PhysicalAggregateFunction::GqlPercentileDisc;
+        }
+        convert_aggregate_function(function)
     }
 
     /// The percentile of a `PERCENTILE_DISC` or `PERCENTILE_CONT`, evaluated
@@ -605,17 +621,13 @@ impl super::Planner {
         let key_names: Vec<String> = agg.group_by.iter().map(expression_to_string).collect();
         let input_writes = agg.input.has_mutations();
         let lifted_aggregate;
-        let agg = if agg
-            .group_by
-            .iter()
-            .chain(
-                agg.aggregates.iter().flat_map(|aggregate| {
-                    aggregate.expression.iter().chain(&aggregate.expression2)
-                }),
-            )
-            .any(|expression| {
-                self.has_subquery_to_lift(expression, Some(&input_columns), input_writes)
-            }) {
+        let arguments = (agg.aggregates.iter())
+            .flat_map(|aggregate| aggregate.expression.iter().chain(&aggregate.expression2));
+        let mut read = agg.group_by.iter().chain(arguments);
+        (read.clone()).try_for_each(|read| self.check_names_beside_calls(read, &input_columns))?;
+        let agg = if read.any(|expression| {
+            self.has_subquery_to_lift(expression, Some(&input_columns), input_writes)
+        }) {
             let mut owned = agg.clone();
             let expressions =
                 owned
@@ -627,13 +639,12 @@ impl super::Planner {
                             .iter_mut()
                             .chain(aggregate.expression2.iter_mut())
                     }));
+            let mut steps = grafeo_core::execution::operators::Steps::over(input_op);
             for expression in expressions {
-                let (lifted, lifted_input, lifted_columns) =
-                    self.lift_subqueries(expression, input_op, input_columns, input_writes)?;
-                *expression = lifted;
-                input_op = lifted_input;
-                input_columns = lifted_columns;
+                *expression =
+                    self.lift_subqueries(expression, &mut steps, &mut input_columns, input_writes)?;
             }
+            input_op = steps.into_operator();
             lifted_aggregate = owned;
             &lifted_aggregate
         } else {
@@ -646,6 +657,21 @@ impl super::Planner {
             .enumerate()
             .map(|(i, name)| (name.clone(), i))
             .collect();
+
+        // `SUM(a.age)` and `GROUP BY a.age` over the `COLUMNS (a.age AS years)` of
+        // SQL/PGQ read that column, unless a column is called `a`
+        if let LogicalOperator::Return(ret) = agg.input.as_ref() {
+            super::project::register_return_properties(
+                &agg.input,
+                &mut variable_columns,
+                |_, variable, _| {
+                    ret.items.iter().any(|item| match &item.alias {
+                        Some(alias) => alias == variable,
+                        None => expression_to_string(&item.expression) == variable,
+                    })
+                },
+            );
+        }
 
         // Collect all extra projections (property access and complex expressions)
         // in a single ordered list so that column index assignment matches the
@@ -826,7 +852,7 @@ impl super::Planner {
                     .transpose()?;
 
                 Ok(PhysicalAggregateExpr {
-                    function: convert_aggregate_function(agg_expr.function),
+                    function: self.aggregate_function(agg_expr.function),
                     column,
                     column2,
                     distinct: agg_expr.distinct,
@@ -882,6 +908,12 @@ impl super::Planner {
                 LogicalAggregateFunction::Sum => LogicalType::Any,
                 // A float, or a decimal for decimals and integers.
                 LogicalAggregateFunction::Avg => LogicalType::Any,
+                // One of the numbers read, whatever its type; in GQL a float.
+                LogicalAggregateFunction::PercentileDisc
+                    if self.session_context.language != StatementLanguage::Gql =>
+                {
+                    LogicalType::Any
+                }
                 LogicalAggregateFunction::Min | LogicalAggregateFunction::Max => {
                     // MIN/MAX preserve input type: the result can be any type
                     // (Int64, Float64, String, Date, etc.), so use Any/Generic
@@ -1574,6 +1606,7 @@ mod tests {
                 input: None,
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         let scan = LogicalOperator::NodeScan(NodeScanOp {
             variable: "h".to_string(),

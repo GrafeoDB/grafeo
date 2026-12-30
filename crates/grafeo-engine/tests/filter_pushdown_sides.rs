@@ -709,3 +709,113 @@ fn a_condition_without_variables_filters_the_row_a_query_starts_from() {
         );
     }
 }
+
+/// Four `P` nodes, `a`, `c` and `t` each with an `R` edge to `b`, and a `City`.
+fn cities() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:City {n: 'Prague'}), (b:P {n: 'b'}), (:P {n: 'a'})-[:R]->(b), \
+                (:P {n: 'c'})-[:R]->(b), (:P {n: 't'})-[:R]->(b)",
+    )
+    .unwrap();
+    db
+}
+
+/// A condition before an `OPTIONAL MATCH` narrows the optional side too, but
+/// one with a subquery does not: `OPTIONAL MATCH` may bind a name that is the
+/// subquery's own (`@`, written `t` and `other`), or not have one it reads.
+#[test]
+fn a_condition_with_a_subquery_does_not_move_into_an_optional_match() {
+    let db = cities();
+    let session = db.session();
+    let conditions = [
+        "COUNT { MATCH (@:City) } = 1",
+        "EXISTS { MATCH (a)-[:R]->(@) }",
+        "NOT EXISTS { MATCH (a)-[:R]->(@) }",
+        "COUNT { MATCH (@)-[:R]->(a) } = 3",
+        "(a.n = 'x' OR EXISTS { MATCH (@:City) })",
+    ];
+    let later = [
+        "OPTIONAL MATCH (a)-[:R]->(t)",
+        "OPTIONAL MATCH (t)-[:R]->(a)",
+        "OPTIONAL MATCH (t:City)",
+        "OPTIONAL MATCH (a)-[:R]->(b) OPTIONAL MATCH (t)-[:R]->(b)",
+        "MATCH (a)-[:R]->(b), (t)-[:R]->(b)",
+    ];
+    for language in LANGUAGES {
+        for condition in conditions {
+            for clause in later {
+                for order in ["a.n >= 'a' AND #", "# AND a.n >= 'a'"] {
+                    let read = |name: &str| {
+                        let condition = order.replace('#', &condition.replace('@', name));
+                        let query =
+                            format!("MATCH (a:P) WHERE {condition} {clause} RETURN a.n, t.n");
+                        sorted(&session, language, &query)
+                    };
+                    assert_eq!(
+                        read("t"),
+                        read("other"),
+                        "{language:?} {condition} {clause}"
+                    );
+                }
+            }
+        }
+        // `m` is bound before the OPTIONAL MATCH only
+        let matched = "OPTIONAL MATCH (a)-[:R]->(t) RETURN a.n, t.n";
+        let reads_m = "COUNT { MATCH (x:City) WHERE x.n = m.n } = 1";
+        assert_eq!(
+            sorted(
+                &session,
+                language,
+                &format!("MATCH (m:City), (a:P) WHERE a.n >= 'a' AND {reads_m} {matched}"),
+            ),
+            sorted(&session, language, &format!("MATCH (a:P) {matched}")),
+            "{language:?}"
+        );
+    }
+}
+
+/// The same before a write: only `b` has no edge out of it.
+#[test]
+fn a_delete_after_an_optional_match_removes_the_unmatched_nodes_only() {
+    for (language, filter) in [
+        (Language::Gql, "FILTER t IS NULL"),
+        (Language::Cypher, "WITH a, t WHERE t IS NULL"),
+    ] {
+        let db = cities();
+        let session = db.session();
+        run(
+            &session,
+            language,
+            &format!(
+                "MATCH (a:P) WHERE a.n >= 'a' AND EXISTS {{ MATCH (t:City) }} \
+                 OPTIONAL MATCH (a)-[:R]->(t) {filter} DETACH DELETE a"
+            ),
+        );
+        assert_eq!(
+            sorted(&session, language, "MATCH (a:P) RETURN a.n"),
+            rows(&[&["a"], &["c"], &["t"]]),
+            "{language:?}"
+        );
+    }
+}
+
+/// A volatile condition is drawn once per row, not again for the nodes of the
+/// optional side.
+#[test]
+fn a_volatile_condition_does_not_move_into_an_optional_match() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    session
+        .execute("UNWIND range(1, 200) AS k INSERT (:P {k: k})-[:R]->(:Q {k: k})")
+        .unwrap();
+    for language in LANGUAGES {
+        let drawn = run(
+            &session,
+            language,
+            "MATCH (a:P) WHERE a.k > 0 AND rand() < 0.5 OPTIONAL MATCH (a)-[:R]->(t) \
+             RETURN count(*), count(t)",
+        );
+        assert_eq!(drawn[0][0], drawn[0][1], "{language:?}");
+    }
+}

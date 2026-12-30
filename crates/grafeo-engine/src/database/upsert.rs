@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use grafeo_common::types::{NodeId, PropertyKey, ReadView, TemporalComparison, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
-use grafeo_core::execution::operators::value_utils::equals;
+use grafeo_core::execution::operators::value_utils::{equals, holds_vector};
 use grafeo_core::execution::operators::{HashKey, OperatorError};
 use grafeo_core::graph::GraphStore;
 
@@ -250,7 +250,55 @@ fn update_nodes(
 }
 
 /// The nodes of each label of a list, by their value of a key property.
-type NodesByKey = HashMap<HashKey, Vec<(NodeId, Value)>>;
+struct NodesByKey {
+    /// By ascending id under each key.
+    nodes: HashMap<HashKey, Vec<(NodeId, Value)>>,
+    /// Whether a value is or holds a vector, a node's or one looked up: the keys then are
+    /// [`for_equality_beside_vectors_in`](HashKey::for_equality_beside_vectors_in).
+    beside_vectors: bool,
+}
+
+impl NodesByKey {
+    /// `nodes`, by ascending id, by their values.
+    fn of(nodes: Vec<(NodeId, Value)>) -> Self {
+        let beside_vectors = nodes.iter().any(|(_, value)| holds_vector(value));
+        Self::keyed(nodes, beside_vectors)
+    }
+
+    fn keyed(nodes: Vec<(NodeId, Value)>, beside_vectors: bool) -> Self {
+        let mut keyed = Self {
+            nodes: HashMap::new(),
+            beside_vectors,
+        };
+        for (node, value) in nodes {
+            if let Some(key) = keyed.key(&value) {
+                keyed.nodes.entry(key).or_default().push((node, value));
+            }
+        }
+        keyed
+    }
+
+    fn key(&self, value: &Value) -> Option<HashKey> {
+        let comparison = TemporalComparison::default();
+        if self.beside_vectors {
+            HashKey::for_equality_beside_vectors_in(value, comparison)
+        } else {
+            HashKey::for_equality_in(value, comparison)
+        }
+    }
+
+    /// The nodes `=` may find equal to `value`: every one it finds, and maybe others.
+    fn get(&mut self, value: &Value) -> &[(NodeId, Value)] {
+        if !self.beside_vectors && holds_vector(value) {
+            let mut nodes: Vec<_> = self.nodes.drain().flat_map(|(_, nodes)| nodes).collect();
+            nodes.sort_unstable_by_key(|(node, _)| *node);
+            *self = Self::keyed(nodes, true);
+        }
+        self.key(value)
+            .and_then(|key| self.nodes.get(&key))
+            .map_or(&[], Vec::as_slice)
+    }
+}
 
 /// How [`update_nodes`] finds the nodes a row's key matches, chosen as the
 /// planner chooses for `UNWIND $rows AS r MATCH (n:Labels {key: r.key})`
@@ -295,9 +343,6 @@ impl KeyFinder {
         key: &str,
         value: &Value,
     ) -> std::result::Result<Vec<NodeId>, OperatorError> {
-        let Some(hash) = HashKey::for_equality(value) else {
-            return Ok(Vec::new());
-        };
         if matches!(self, Self::Seek) {
             if let Some(candidates) =
                 store.find_indexed_maybe_equal(&label_names(labels), key, value, view)?
@@ -320,13 +365,12 @@ impl KeyFinder {
         let Self::Map(map) = self else {
             unreachable!("a seek returned above");
         };
-        if map.is_none() {
-            *map = Some(nodes_by_key(store, view, labels, key)?);
-        }
-        let Some(nodes) = map.as_ref().and_then(|map| map.get(&hash)) else {
-            return Ok(Vec::new());
+        let map = match map {
+            Some(map) => map,
+            None => map.insert(nodes_by_key(store, view, labels, key)?),
         };
-        Ok(nodes
+        Ok(map
+            .get(value)
             .iter()
             .filter(|(_, stored)| equal(stored, value))
             .map(|(node, _)| *node)
@@ -346,18 +390,18 @@ fn nodes_by_key(
         Some(first) => store.nodes_by_label(first, view)?,
         None => store.node_ids(view)?,
     };
-    let mut by_key = NodesByKey::new();
+    let mut nodes = Vec::new();
     for node in candidates {
         if !has_labels(store, node, labels.get(1..).unwrap_or(&[]), view)? {
             continue;
         }
         if let Some(value) = store.node_property(node, key, view)?
-            && let Some(hash) = HashKey::for_equality(&value)
+            && !value.is_null()
         {
-            by_key.entry(hash).or_default().push((node, value));
+            nodes.push((node, value));
         }
     }
-    Ok(by_key)
+    Ok(NodesByKey::of(nodes))
 }
 
 /// Whether `node` has every one of `labels` as `view` sees it.
@@ -378,8 +422,8 @@ fn has_labels(
 /// Whether the query's `=` is True of the stored value and the row's key
 /// (`5 = 5.0`; a string never equals a number, and a key that holds a null
 /// equals nothing), with a local datetime read in UTC against a zoned one, as
-/// GQL reads it by default and as [`HashKey::for_equality`] files the keys:
-/// values it finds equal share a key there.
+/// GQL reads it by default and as [`NodesByKey`] files the keys: values it
+/// finds equal share a key there.
 fn equal(stored: &Value, value: &Value) -> bool {
     equals(stored, value, TemporalComparison::default()) == Some(true)
 }

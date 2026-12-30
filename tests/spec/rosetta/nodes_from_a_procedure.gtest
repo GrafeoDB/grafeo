@@ -1,0 +1,67 @@
+# A stored procedure that returns nodes yields nodes: compared, matched from and read for
+# their labels.
+
+meta:
+  language: gql
+  model: lpg
+  title: Nodes from a procedure
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: labels_of_the_node
+    setup_gql:
+      - "CREATE PROCEDURE colleagues() RETURNS (n NODE) AS { MATCH (n:Person)-[:WORKS_AT]->() RETURN n }"
+    variants:
+      gql: "CALL colleagues() YIELD n RETURN n.name AS name, 'Person' IN labels(n) AS v"
+      cypher: "CALL colleagues() YIELD n RETURN n.name AS name, 'Person' IN labels(n) AS v"
+    expect:
+      rows:
+        - [Richard, true]
+        - [Dinesh, true]
+
+  - name: the_node_compared
+    setup_gql:
+      - "CREATE PROCEDURE colleagues() RETURNS (n NODE) AS { MATCH (n:Person)-[:WORKS_AT]->() RETURN n }"
+    variants:
+      gql: "MATCH (z:Person) CALL colleagues() YIELD n WITH z, n WHERE z = n RETURN z.name AS name"
+      cypher: "MATCH (z:Person) CALL colleagues() YIELD n WITH z, n WHERE z = n RETURN z.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+
+  - name: a_match_from_the_node
+    setup_gql:
+      - "CREATE PROCEDURE colleagues() RETURNS (n NODE) AS { MATCH (n:Person)-[:WORKS_AT]->() RETURN n }"
+    variants:
+      gql: "MATCH (c:Company) CALL colleagues() YIELD n MATCH (n)-[:KNOWS]->(x) RETURN n.name AS n, x.name AS x"
+      cypher: "MATCH (c:Company) CALL colleagues() YIELD n MATCH (n)-[:KNOWS]->(x) RETURN n.name AS n, x.name AS x"
+    expect:
+      rows:
+        - [Richard, Dinesh]
+        - [Richard, Dinesh]
+        - [Dinesh, Gilfoyle]
+
+  - name: an_exists_from_the_node
+    setup_gql:
+      - "CREATE PROCEDURE colleagues() RETURNS (n NODE) AS { MATCH (n:Person)-[:WORKS_AT]->() RETURN n }"
+    variants:
+      gql: "MATCH (c:Company) CALL colleagues() YIELD n WITH n WHERE EXISTS { MATCH (n)-[:KNOWS]->(:Person {name: 'Gilfoyle'}) } RETURN n.name AS name"
+      cypher: "MATCH (c:Company) CALL colleagues() YIELD n WITH n WHERE EXISTS { MATCH (n)-[:KNOWS]->(:Person {name: 'Gilfoyle'}) } RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: a_node_of_a_union_with_a_procedure
+    setup_gql:
+      - "CREATE PROCEDURE colleagues() RETURNS (n NODE) AS { MATCH (n:Person)-[:WORKS_AT]->() RETURN n }"
+    variants:
+      gql: "CALL { MATCH (n:Person {name: 'Erlich'}) RETURN n UNION ALL CALL colleagues() YIELD n RETURN * } MATCH (z:Person) WHERE z = n RETURN z.name AS name"
+      cypher: "CALL { MATCH (n:Person {name: 'Erlich'}) RETURN n UNION ALL CALL colleagues() YIELD n RETURN n } MATCH (z:Person) WHERE z = n RETURN z.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Richard]

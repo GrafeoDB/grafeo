@@ -310,6 +310,19 @@ pub fn encode_column_chunk(
     values: &[(u32, Value)],
     epochs: Option<&[u64]>,
 ) -> Result<(ChunkCodec, Vec<u8>)> {
+    let mut out = Vec::new();
+    let codec = encode_column_chunk_into(row_count, values, epochs, &mut out)?;
+    Ok((codec, out))
+}
+
+/// [`encode_column_chunk`] into `out`, whose content it replaces and whose
+/// room it uses.
+pub(crate) fn encode_column_chunk_into(
+    row_count: u32,
+    values: &[(u32, Value)],
+    epochs: Option<&[u64]>,
+    out: &mut Vec<u8>,
+) -> Result<ChunkCodec> {
     check_rows(row_count, values)?;
     if let Some(epochs) = epochs
         && epochs.len() != values.len()
@@ -335,7 +348,7 @@ pub fn encode_column_chunk(
     if epochs.is_some() {
         flags |= FLAG_EPOCHS;
     }
-    let mut out = Vec::new();
+    out.clear();
     out.push(codec.to_byte());
     out.push(flags);
     out.extend_from_slice(&[0, 0]);
@@ -351,13 +364,13 @@ pub fn encode_column_chunk(
         }
     }
     if let Some(zone_map) = &zone_map {
-        encode_zone_map(zone_map, &mut out)?;
+        encode_zone_map(zone_map, out)?;
     }
     if let Some(epochs) = epochs {
-        write_bitpacked_body(&BitPackedInts::pack(epochs), &mut out)?;
+        write_bitpacked_body(&BitPackedInts::pack(epochs), out)?;
     }
-    write_values(codec, values, &mut out)?;
-    Ok((codec, out))
+    write_values(codec, values, out)?;
+    Ok(codec)
 }
 
 /// Decodes a chunk whose directory entry says `codec` and `row_count`;

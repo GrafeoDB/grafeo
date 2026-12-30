@@ -271,6 +271,13 @@ tests:
       rows:
         - [Gus, Alix, 88]
 
+  - name: merge_relationship_null_key_is_an_error
+    setup:
+      - "INSERT (:N {id: 1})-[:T]->(:N {id: 2})"
+    query: "MATCH (a:N {id: 1}), (b:N {id: 2}) MERGE (a)-[:T {k: null}]->(b)"
+    expect:
+      error: "MERGE cannot match on a null: property 'k' of its pattern is null"
+
   # ON CREATE and ON MATCH write the element the MERGE binds: an assignment to
   # another variable is an error (it used to be written to the merged edge).
   # ON CREATE and ON MATCH may set any element of the pattern (it was

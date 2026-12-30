@@ -74,10 +74,18 @@ Degrees
 Radians
 Date
 Time
+LocalTime
 Datetime
+LocalDatetime
 Duration
 ZonedDatetime
 ZonedTime
+OpenCypherDate
+OpenCypherLocalTime
+OpenCypherTime
+OpenCypherLocalDatetime
+OpenCypherDatetime
+OpenCypherDuration
 CurrentDate
 CurrentTime
 Now
@@ -140,3 +148,4 @@ HomeGraph
 Info
 Schema
 Nullif
+SortKeyError

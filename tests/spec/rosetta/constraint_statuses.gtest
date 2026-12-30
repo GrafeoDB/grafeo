@@ -89,6 +89,29 @@ tests:
       error: "missing required property 'name' on :Person"
       gql_status: "G2000"
 
+  - name: a_unique_constraint_on_a_label_a_graph_type_declares
+    setup:
+      - "CREATE GRAPH TYPE circle { (:Person {email STRING}) }"
+      - "CREATE CONSTRAINT unique_email FOR (p:Person) ON (p.email) UNIQUE"
+      - "INSERT (:Person {name: 'Alix', email: 'alix@example.org'})"
+    variants:
+      gql: "INSERT (:Person {name: 'Gus', email: 'alix@example.org'})"
+      cypher: "CREATE (:Person {name: 'Gus', email: 'alix@example.org'})"
+    expect:
+      error: "UNIQUE constraint violation"
+      gql_status: "G2000"
+
+  - name: a_required_property_on_a_label_a_graph_type_declares
+    setup:
+      - "CREATE GRAPH TYPE circle { (:Person {email STRING}) }"
+      - "CREATE CONSTRAINT FOR (p:Person) ON (p.name) NOT NULL"
+    variants:
+      gql: "INSERT (:Person {email: 'gus@example.org'})"
+      cypher: "CREATE (:Person {email: 'gus@example.org'})"
+    expect:
+      error: "missing required property 'name' on :Person"
+      gql_status: "G2000"
+
   # ---------------------------------------------------------------------------
   # G1001: a node to delete still has edges
   # ---------------------------------------------------------------------------

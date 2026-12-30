@@ -188,6 +188,7 @@ pub(crate) fn constant_seek<'a>(
 }
 
 /// The node scan a filter's seek replaces, with the filters between them.
+#[derive(Clone)]
 pub(crate) struct CheckedScan<'a> {
     /// The scan below the filter.
     pub scan: &'a NodeScanOp,
@@ -657,8 +658,9 @@ impl super::Planner {
     pub(super) fn node_seek_route<'a, R: super::filter::FilterRouteReads>(
         reads: &R,
         filter: &'a FilterOp,
+        checked: Option<&CheckedScan<'a>>,
     ) -> super::filter::Guarded<'a, R> {
-        let below = checked_scan(filter)?;
+        let below = checked?;
         let scan = below.scan;
         // A seek looks a key up when its input row arrives: after a write in
         // the input it would miss what the input writes for later rows (the
@@ -678,7 +680,7 @@ impl super::Planner {
         // Many rows against a small label join faster than they seek.
         let seek = chain_seek(
             filter,
-            &below,
+            below,
             &labels,
             planner.store.as_ref(),
             planner.rules,
@@ -689,7 +691,7 @@ impl super::Planner {
                 .is_none_or(|writes| writes.per_row),
         )?;
         Some(Ok(FilterRoute::NodeSeek {
-            below,
+            below: below.clone(),
             labels,
             seek,
         }))

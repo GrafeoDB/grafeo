@@ -6,8 +6,9 @@ same changes make in memory, and not the one a build from the same rows makes. E
 `vectors.grafeo`, with its WAL `vectors.grafeo.wal/`:
 
 - `0.6.4/`: written by a 0.6.4 development build (2026-12-03), the first release that saves vector indexes.
+- `0.6.4-scalar/`: written by the published 0.6.4 (see [below](#a-scalar-index-of-064)).
 
-The database went through these steps, in a persistent database (`Config::persistent`) of a build with
+The database of `0.6.4/` went through these steps, in a persistent database (`Config::persistent`) of a build with
 `vector-index`:
 
 1. `CREATE GRAPH trips`.
@@ -29,4 +30,18 @@ FIXTURE=$PWD/crates/grafeo-engine/tests/fixtures/saved-vector-indexes/0.6.4/vect
 rm -rf "$FIXTURE" "$FIXTURE.wal"
 GRAFEO_WRITE_SAVED_VECTOR_INDEX_FIXTURE=$FIXTURE \
   cargo test -p grafeo-engine --all-features --test main saved_vector_index_fixture::write_the_fixture
+```
+
+## A scalar index of 0.6.4
+
+`0.6.4-scalar/` holds what only 0.6.4 wrote: a `scalar` index with a fitted quantizer and a code of every vector. It has
+one index, `:Doc(emb)` of 4 dimensions, over 1,100 docs (`n` 0 to 1,099, the last hundred with the vectors of the first).
+Doc 500, whose numbers lie far below all others, was there when the quantizer was fitted and was deleted before the
+checkpoint, so the quantizer's least numbers are its own. The WAL holds three new docs, a new vector for doc 7 and the
+delete of doc 12. The answers in the tests are those 0.6.4 gave for a copy of this file.
+
+No later build can write it. `write_scalar.py` did, in a Python environment with `grafeo==0.6.4`:
+
+```bash
+uv run --no-project --with grafeo==0.6.4 python write_scalar.py 0.6.4-scalar/vectors.grafeo
 ```

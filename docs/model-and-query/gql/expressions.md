@@ -97,8 +97,15 @@ A cast of text to an integer, a float or a decimal trims the spaces around it an
 integer it is truncated toward zero (`CAST(' 4.7 ' AS INT)` is 4). Text that spells no number fails with `22018`
 (`CAST('Alix' AS INT)`), as SQL does, where `toInteger('Alix')` is `NULL`. A float outside the integer range, an
 infinity or NaN cast to an integer fails with `22003`, and so does a value with more integer digits than a declared
-decimal holds (`CAST(12345.6 AS DECIMAL(5, 2))`). A value that cannot convert otherwise, such as a date cast to an
+decimal holds (`CAST(12345.6 AS DECIMAL(5, 2))`). Text that gives no date, time or datetime, a field out of range
+included (`CAST('2024-13-01' AS DATE)`), fails with `22007`, and text that gives no duration with `22G0H`, where
+`toDate('2024-13-01')` is `NULL`. A value that cannot convert otherwise, such as a date cast to an
 integer, is `NULL`.
+
+`CAST(... AS LIST<type>)` converts each item by the same rules and keeps a null item: `CAST(['1', null] AS LIST<INT>)`
+is `[1, NULL]`, and `CAST(['Alix'] AS LIST<INT>)` fails with `22018`. `LIST<type>` with another type than those above,
+such as `LIST<MAP>`, keeps the items that are of the type already; any other item, and a node, an edge or a vector,
+fails with `42000`.
 
 ## Dynamic Parameters
 
@@ -250,6 +257,18 @@ RETURN p.name,
         MATCH (p)-[:KNOWS]->(friend)
         RETURN count(friend)
     } AS friend_count
+```
+
+A node or an edge it returns can be used as one, for example to match from it:
+
+```sql
+MATCH (p:Person)
+LET oldest = VALUE {
+    MATCH (p)-[:KNOWS]->(friend)
+    RETURN friend ORDER BY friend.age DESC LIMIT 1
+}
+MATCH (oldest)-[:LIVES_IN]->(city:City)
+RETURN p.name, oldest.name, city.name
 ```
 
 ## Index Access

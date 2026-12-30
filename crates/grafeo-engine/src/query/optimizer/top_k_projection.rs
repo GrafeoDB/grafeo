@@ -5,7 +5,10 @@ use std::collections::HashSet;
 use super::Optimizer;
 use crate::query::plan::{
     LimitOp, LogicalExpression, LogicalOperator, ProjectOp, Projection, ReturnItem, ReturnOp,
+    SortKey, has_subquery, reads_a_record,
 };
+use crate::query::planner::common::{output_column_name, resolved_column_name};
+use crate::query::sort_by_column::read_returned_columns;
 
 impl Optimizer {
     /// Moves the items of the `RETURN` under the statement's `ORDER BY ... LIMIT`
@@ -14,13 +17,24 @@ impl Optimizer {
     /// null), a literal, a parameter. They are then read for the rows the limit
     /// keeps instead of for every row. The `RETURN` below keeps the sort keys,
     /// every other item, and the variables the moved items read; the one above
-    /// gives the columns in their order and with their names.
+    /// gives the columns in their order and with their names. A `SKIP` may stand between
+    /// the two.
     ///
-    /// Nothing moves under `DISTINCT` (its set needs every item), for an item
-    /// without a name, when a sort key reads a name the `RETURN` does not make,
-    /// or when no property moves (nothing to gain): an unaliased property
-    /// (`RETURN m.content ORDER BY ...`) and a `SKIP` under the `LIMIT` (which
-    /// puts no sort right under it) keep today's plan. A function call or a
+    /// A sort key may read a variable the `RETURN` does not give (`RETURN n.text AS t
+    /// ORDER BY n.at LIMIT 50`, #890) where it is a property of a node or an edge the
+    /// pattern binds, which cannot raise: the `RETURN` below passes the variable on.
+    ///
+    /// Nothing moves under `DISTINCT` (its set needs every item), in a `RETURN` whose
+    /// rows go on to another query (one above would make records of its nodes and
+    /// edges), beside an item without a name that has to stay, when any other sort key reads a
+    /// name the `RETURN` does not make or one has a subquery (which may read any variable of the
+    /// row, #868), when one reads what only the record of a returned node or edge has
+    /// (`ORDER BY m._id`, #882),
+    /// when one repeats an item beside a column that hides a variable (`RETURN p.name AS p ORDER BY
+    /// p.name`: the planner knows which columns need no check in each row),
+    /// or when no property moves (nothing to gain). With a key that is not returned, an item
+    /// without a name or a `SKIP`, nothing moves above a write either, nor when each property
+    /// that moves is a sort key, read before the limit anyway. A function call or a
     /// property of a value `WITH` or `UNWIND` binds stays: it may raise, and an
     /// error must neither move nor disappear.
     ///
@@ -48,37 +62,60 @@ impl Optimizer {
 
     /// [`project_after_top_k`](Self::project_after_top_k) of one limit.
     fn defer_past(mut limit: LimitOp) -> LogicalOperator {
-        let LogicalOperator::Sort(sort) = limit.input.as_mut() else {
+        let (sorted, skips) = match limit.input.as_mut() {
+            LogicalOperator::Skip(skip) => (skip.input.as_mut(), true),
+            sorted => (sorted, false),
+        };
+        let LogicalOperator::Sort(sort) = sorted else {
             return LogicalOperator::Limit(limit);
         };
+        let passes_on = sort.passes_on;
         let LogicalOperator::Return(ret) = sort.input.as_mut() else {
             return LogicalOperator::Limit(limit);
         };
         // Only a property read gains anything: nothing is built for a `RETURN`
         // without one (an aggregate's columns, plain variables).
-        if ret.distinct
+        if passes_on
+            || ret.distinct
             || !ret
                 .items
                 .iter()
                 .any(|item| matches!(item.expression, LogicalExpression::Property { .. }))
+            || sort.keys.iter().any(|key| has_subquery(&key.expression))
+            || reads_a_record(&sort.keys, ret)
         {
             return LogicalOperator::Limit(limit);
         }
-        let name = |item: &ReturnItem| -> Option<String> {
-            item.alias.clone().or_else(|| match &item.expression {
-                LogicalExpression::Variable(variable) => Some(variable.clone()),
-                _ => None,
-            })
+        let names: Vec<String> = (ret.items.iter())
+            .map(|item| output_column_name(item.alias.as_deref(), &item.expression))
+            .collect();
+        let keys = read_returned_columns(ret, &sort.keys, false, None, &|_| false).1;
+        let repeats = |(written, key): (&SortKey, &SortKey)| {
+            let written = resolved_column_name(&written.expression);
+            let mut items = ret.items.iter();
+            written != resolved_column_name(&key.expression)
+                && items.any(|item| resolved_column_name(&item.expression) == written)
         };
-        let mut sorted = HashSet::new();
-        for key in &sort.keys {
-            Self::collect_variables(&key.expression, &mut sorted);
+        if sort.keys.iter().zip(&keys).any(repeats) {
+            return LogicalOperator::Limit(limit);
         }
-        let Some(names) = ret.items.iter().map(name).collect::<Option<Vec<_>>>() else {
-            return LogicalOperator::Limit(limit);
-        };
-        if !sorted.iter().all(|variable| names.contains(variable)) {
-            return LogicalOperator::Limit(limit);
+        // What the sort keys read: columns, and variables that are none.
+        let mut sorted = HashSet::new();
+        let mut unreturned: Vec<&String> = Vec::new();
+        for key in &keys {
+            let mut read = HashSet::new();
+            Self::collect_variables(&key.expression, &mut read);
+            if !read.iter().all(|variable| names.contains(variable)) {
+                match &key.expression {
+                    LogicalExpression::Property { variable, .. }
+                        if binds_entity(&ret.input, variable) =>
+                    {
+                        unreturned.push(variable);
+                    }
+                    _ => return LogicalOperator::Limit(limit),
+                }
+            }
+            sorted.extend(read);
         }
         let moves: Vec<bool> = ret
             .items
@@ -95,6 +132,13 @@ impl Optimizer {
                     }
             })
             .collect();
+        // One above gives the item's name only where it is the item that moves.
+        let unnamed = |item: &ReturnItem| {
+            item.alias.is_none() && !matches!(item.expression, LogicalExpression::Variable(_))
+        };
+        if (ret.items.iter().zip(&moves)).any(|(item, moved)| !moved && unnamed(item)) {
+            return LogicalOperator::Limit(limit);
+        }
         // The variables the moved properties read, passed through below; a
         // kept item of that name must be the variable itself.
         let mut passed: Vec<String> = Vec::new();
@@ -108,6 +152,26 @@ impl Optimizer {
         if passed.is_empty() {
             return LogicalOperator::Limit(limit);
         }
+        if skips || !unreturned.is_empty() || ret.items.iter().any(unnamed) {
+            let is_a_key = |item: &ReturnItem| {
+                (sort.keys.iter()).any(|key| {
+                    resolved_column_name(&key.expression) == resolved_column_name(&item.expression)
+                })
+            };
+            let gains = (ret.items.iter().zip(&moves)).any(|(item, moved)| {
+                *moved
+                    && matches!(item.expression, LogicalExpression::Property { .. })
+                    && !is_a_key(item)
+            });
+            if !gains || ret.input.has_mutations() {
+                return LogicalOperator::Limit(limit);
+            }
+        }
+        for variable in unreturned {
+            if !passed.contains(variable) {
+                passed.push(variable.clone());
+            }
+        }
         let clashes = ret.items.iter().zip(&names).zip(&moves).any(|((item, name), moved)| {
             !moved
                 && passed.contains(name)
@@ -116,6 +180,7 @@ impl Optimizer {
         if clashes {
             return LogicalOperator::Limit(limit);
         }
+        sort.keys = keys;
 
         let mut below = Vec::with_capacity(ret.items.len() + passed.len());
         let mut above = Vec::with_capacity(ret.items.len());
@@ -164,6 +229,7 @@ impl Optimizer {
                 .collect(),
             input,
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         LogicalOperator::Return(ReturnOp {
             items: above,
@@ -193,6 +259,7 @@ fn binds_entity(op: &LogicalOperator, variable: &str) -> bool {
         }
         LogicalOperator::Filter(filter) => binds_entity(&filter.input, variable),
         LogicalOperator::Join(join) => join.passed_on().any(|side| binds_entity(side, variable)),
+        LogicalOperator::SubqueryJoin(join) => binds_entity(&join.left, variable),
         LogicalOperator::LeftJoin(join) => {
             binds_entity(&join.left, variable) || binds_entity(&join.right, variable)
         }

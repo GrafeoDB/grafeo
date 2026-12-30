@@ -335,7 +335,7 @@ pub extern "C" fn grafeo_version() -> *const c_char {
 /// database keeps it while it is open.
 ///
 /// While the setting is stored on, the database keeps its WAL for the
-/// durable change feed, which only the Rust API reads in 0.6.4, up to the
+/// durable change feed, which only the Rust API reads, up to the
 /// retention limit (1 GiB by default): `<path>.wal` stays after
 /// `grafeo_close`. Turning it off releases that WAL at the next checkpoint.
 ///

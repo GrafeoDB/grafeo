@@ -763,3 +763,26 @@ fn test_cypher_error_names_bad_token() {
         "Cypher error should include position or name bad token, got: {err}"
     );
 }
+
+/// A line of any length shows where its error is, also past column 65,536.
+#[test]
+fn a_syntax_error_far_along_a_line_is_shown_at_its_column() {
+    let db = GrafeoDB::new_in_memory();
+    for column in [65_534, 65_535, 65_536, 65_537, 70_000] {
+        // The `)` is the error; the character of two bytes counts as one column.
+        let text = |start: &str| {
+            let filler = "a".repeat(column - start.chars().count() - 3);
+            format!("{start}é{filler}')")
+        };
+        let mut errors = vec![db.execute(&text("RETURN '"))];
+        #[cfg(feature = "cypher")]
+        errors.push(db.execute_cypher(&text("RETURN '")));
+        #[cfg(all(feature = "sparql", feature = "triple-store"))]
+        errors.push(db.execute_sparql(&text("ASK { ?s ?p '")));
+        for error in errors {
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains(&format!("--> query:1:{column}\n")));
+            assert!(error.contains(&format!("\n   | {}^", " ".repeat(column - 1))));
+        }
+    }
+}

@@ -15,12 +15,14 @@ use grafeo_common::utils::error::Error;
 use parking_lot::Mutex;
 
 use super::*;
-use crate::graph::rowgroup::index::saved::read_listed;
+use crate::graph::rowgroup::index::saved::tests::with_scalar_codes;
+use crate::graph::rowgroup::index::saved::{holds_scalar_codes, read_listed};
 use crate::graph::rowgroup::index::slots::{Kind, Step, assert_writes_get_turns, hooked};
 use crate::graph::rowgroup::section::{
     LPG_SECTION_VERSION, RowGroupStoreSection, write_lpg_snapshot,
 };
 use crate::graph::rowgroup::{IndexNotice, IndexSearch};
+use crate::index::vector::ScalarQuantizer;
 
 /// What a section's chunks are and where each is.
 type Placed = Vec<(ChunkMeta, ChunkPlace)>;
@@ -138,6 +140,47 @@ impl File {
         let chunks = section.metas.iter().enumerate();
         let own = chunks.filter(|(_, chunk)| meta.indexes[0].owns(chunk));
         own.map(|(at, _)| at).collect()
+    }
+
+    /// Makes the scalar indexes of the active image, those of `root` and its named graphs, what
+    /// 0.6.4 wrote of them once their quantizers were fitted.
+    fn write_scalar_codes(self: &Arc<Self>, root: &Arc<RowGroupStore>) {
+        let section = self.section(SectionType::VectorStore);
+        let meta = read_meta(&section).unwrap();
+        for graph in graphs(root) {
+            let latest = ReadView::latest();
+            let vector = |id| match graph.node_property(id, "emb", latest).unwrap() {
+                Some(Value::Vector(vector)) => vector,
+                other => panic!("{other:?}"),
+            };
+            let ids = graph.nodes_by_label("Doc", latest).unwrap();
+            let vectors: Vec<Arc<[f32]>> = ids.iter().map(|&id| vector(id)).collect();
+            let quantizer =
+                ScalarQuantizer::train(&vectors.iter().map(AsRef::as_ref).collect::<Vec<_>>());
+            let mut own = meta.indexes.iter();
+            let own = own
+                .find(|index| index.graph_id == graph.graph_id())
+                .unwrap();
+            let mut pages = self.pages.lock();
+            for (at, chunk) in section.metas.iter().enumerate() {
+                if own.owns(chunk) {
+                    let offset = section.places[at].offset;
+                    let old = with_scalar_codes(chunk, &pages.bytes[&offset], &quantizer, vector);
+                    pages.vectors[at].1.length = old.len() as u64;
+                    pages.bytes.insert(offset, old);
+                }
+            }
+        }
+    }
+
+    /// Whether each saved index of the active image has scalar codes.
+    fn scalar_codes(self: &Arc<Self>) -> Vec<bool> {
+        let section = self.section(SectionType::VectorStore);
+        let meta = read_meta(&section).unwrap();
+        let indexes = meta.indexes.iter();
+        indexes
+            .map(|index| holds_scalar_codes(&section, index).unwrap())
+            .collect()
     }
 
     /// How many vector indexes the active image holds.
@@ -731,6 +774,12 @@ fn a_damaged_saved_graph_is_built_from_the_rows() {
             for decodes in [false, true] {
                 let case = format!("{build:?}, chunk {at}, read: {decodes}");
                 let (file, _) = docs_file(build);
+                let chunk = file.section(SectionType::VectorStore).metas[at];
+                // The centroids past the first chunk of a product quantizer decode to others, so
+                // only the read's checksum tells of them.
+                if decodes && chunk.kind == ChunkKind::Stream && chunk.row_start != 0 {
+                    continue;
+                }
                 let store = open(&file, build);
                 set(&store, 5, 65);
                 if decodes {
@@ -1096,7 +1145,9 @@ fn a_compaction_restores_the_indexes_whose_docs_changed() {
             let reads = file.reads();
             store.load_changed_vector_indexes().unwrap();
             assert!(waits(&store), "{case}: unchanged");
-            assert_eq!(file.reads(), reads, "{case}");
+            // Of a scalar index it reads the quantizer, to tell whether 0.6.4 wrote it.
+            let quantizers = usize::from(matches!(build, Build::Scalar { .. }));
+            assert_eq!(file.reads(), reads + quantizers, "{case}");
 
             immediately(&store, &DataOp::DeleteNode { id: deleted });
             store.collect(store.current_epoch());
@@ -1117,6 +1168,47 @@ fn a_compaction_restores_the_indexes_whose_docs_changed() {
             assert_holds_the_rows(&store, &case);
         }
     }
+}
+
+/// What 0.6.4 learned from the vectors of a scalar index leaves the file at the first compaction,
+/// of a named graph too, though no doc changed and nothing searched it. A checkpoint alone copies
+/// it with the index, and a compaction that finds none reads the index no more.
+#[test]
+fn a_compaction_writes_a_scalar_index_of_0_6_4_without_its_codes() {
+    let build = Build::Scalar { threshold: 10 };
+    let (root, _) = docs(build);
+    root.create_graph("hooli").unwrap();
+    let hooli = root.graph("hooli").unwrap();
+    hooli
+        .add_vector_index("Doc", "emb", Arc::new(empty(build, 4)))
+        .unwrap();
+    for doc in 1..=30 {
+        insert(&hooli, doc, 200 + doc);
+    }
+    let file: Arc<File> = Arc::default();
+    save(&file, &root);
+    assert_eq!(file.scalar_codes(), [false, false]);
+    file.write_scalar_codes(&root);
+    assert_eq!(file.scalar_codes(), [true, true]);
+
+    let store = open(&file, build);
+    save(&file, &store);
+    assert_eq!(file.scalar_codes(), [true, true], "a checkpoint copies it");
+    assert!(graphs(&store).iter().all(|graph| waits(graph)));
+
+    store.load_changed_vector_indexes().unwrap();
+    assert!(!graphs(&store).iter().any(|graph| waits(graph)));
+    let next = save(&file, &store);
+    assert!(next.pieces() > 0 && next.reused.is_empty());
+    assert_eq!(file.scalar_codes(), [false, false]);
+
+    let store = open(&file, build);
+    store.load_changed_vector_indexes().unwrap();
+    for graph in graphs(&store) {
+        assert!(waits(&graph), "graph {}", graph.graph_id());
+        assert_holds_the_rows(&graph, &format!("graph {}", graph.graph_id()));
+    }
+    assert_eq!(file.notices(), Vec::<String>::new());
 }
 
 /// The index of a named graph is restored from its own chunks, with the writes to that graph

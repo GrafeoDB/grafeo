@@ -1,0 +1,70 @@
+# ORDER BY a COUNT of a node the result leaves out, with a LIMIT, keeps the first rows of the
+# sorted result.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: "The first rows by a COUNT"
+  dataset: empty
+
+tests:
+
+  - name: the_titles_of_who_likes_most
+    setup_gql:
+      - "INSERT (j:Person {name: 'Jules'}), (m:Person {name: 'Mia'})-[:LIKES]->(h:Film {title: 'Heat'}), (g:Person {name: 'Gus'})-[:LIKES]->(:Film {title: 'Casino'}), (a:Person {name: 'Alix'})-[:LIKES]->(h), (a)-[:LIKES]->(:Film {title: 'Alien'})"
+    query: "MATCH (p:Person)-[:LIKES]->(f) RETURN f.title AS title ORDER BY COUNT { MATCH (p)-[:LIKES]->() } DESC LIMIT 2"
+    expect:
+      rows:
+        - [Heat]
+        - [Alien]
+
+  - name: a_second_key_after_the_count
+    setup_gql:
+      - "INSERT (j:Person {name: 'Jules'}), (m:Person {name: 'Mia'})-[:LIKES]->(h:Film {title: 'Heat'}), (g:Person {name: 'Gus'})-[:LIKES]->(:Film {title: 'Casino'}), (a:Person {name: 'Alix'})-[:LIKES]->(h), (a)-[:LIKES]->(:Film {title: 'Alien'})"
+    query: "MATCH (p:Person)-[:LIKES]->(f) RETURN f.title AS title ORDER BY COUNT { MATCH (p)-[:LIKES]->() } DESC, title LIMIT 1"
+    expect:
+      rows:
+        - [Alien]
+
+  - name: the_count_in_an_expression
+    setup_gql:
+      - "INSERT (j:Person {name: 'Jules'}), (m:Person {name: 'Mia'})-[:LIKES]->(h:Film {title: 'Heat'}), (g:Person {name: 'Gus'})-[:LIKES]->(:Film {title: 'Casino'}), (a:Person {name: 'Alix'})-[:LIKES]->(h), (a)-[:LIKES]->(:Film {title: 'Alien'})"
+    query: "MATCH (p:Person) RETURN p.name AS name ORDER BY COUNT { MATCH (p)-[:LIKES]->() } * -1 LIMIT 1"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: the_rows_after_a_skip
+    setup_gql:
+      - "INSERT (j:Person {name: 'Jules'}), (m:Person {name: 'Mia'})-[:LIKES]->(h:Film {title: 'Heat'}), (g:Person {name: 'Gus'})-[:LIKES]->(:Film {title: 'Casino'}), (a:Person {name: 'Alix'})-[:LIKES]->(h), (a)-[:LIKES]->(:Film {title: 'Alien'})"
+    query: "MATCH (p:Person) RETURN p.name AS name ORDER BY COUNT { MATCH (p)-[:LIKES]->() } DESC, name SKIP 1 LIMIT 2"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: delete_of_who_likes_most
+    setup_gql:
+      - "INSERT (j:Person {name: 'Jules'}), (m:Person {name: 'Mia'})-[:LIKES]->(h:Film {title: 'Heat'}), (g:Person {name: 'Gus'})-[:LIKES]->(:Film {title: 'Casino'}), (a:Person {name: 'Alix'})-[:LIKES]->(h), (a)-[:LIKES]->(:Film {title: 'Alien'})"
+    statements:
+      - "MATCH (p:Person) WITH p ORDER BY COUNT { MATCH (p)-[:LIKES]->() } DESC LIMIT 1 DETACH DELETE p"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gus]
+        - [Jules]
+        - [Mia]
+
+  - name: set_on_who_likes_least
+    setup_gql:
+      - "INSERT (j:Person {name: 'Jules'}), (m:Person {name: 'Mia'})-[:LIKES]->(h:Film {title: 'Heat'}), (g:Person {name: 'Gus'})-[:LIKES]->(:Film {title: 'Casino'}), (a:Person {name: 'Alix'})-[:LIKES]->(h), (a)-[:LIKES]->(:Film {title: 'Alien'})"
+    statements:
+      - "MATCH (p:Person) WITH p ORDER BY COUNT { MATCH (p)-[:LIKES]->() } LIMIT 1 SET p.seen = 1"
+      - "MATCH (z:Person) RETURN z.name AS name, z.seen AS seen"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, null]
+        - [Jules, 1]
+        - [Mia, null]

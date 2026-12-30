@@ -16,12 +16,15 @@ pub mod binder;
 pub mod cache;
 pub mod executor;
 pub(crate) mod functions;
+#[cfg(feature = "gql")]
+pub(crate) mod group_variables;
 pub mod limits;
 pub mod optimizer;
 pub mod plan;
 pub mod planner;
 pub mod processor;
 pub mod profile;
+mod sort_by_column;
 pub mod translators;
 
 #[cfg(all(

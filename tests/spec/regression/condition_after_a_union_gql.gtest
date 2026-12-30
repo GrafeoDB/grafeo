@@ -1,0 +1,51 @@
+# With the side that does not bind a name first, a subquery after a union of path
+# patterns read the nodes of the next side as numbers: an EXISTS found nothing,
+# and a DELETE after a NOT EXISTS removed the wrong nodes.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: A condition after a union of path patterns
+  dataset: empty
+
+tests:
+
+  - name: exists_after_a_union_whose_first_side_lacks_the_name
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Mia'})-[:LIVES_IN]->(:City {name: 'Amsterdam'}), (:Person {name: 'Vincent'})-[:LIVES_IN]->(:Town {name: 'Delft'})"
+    query: "MATCH (p)-[:KNOWS]->(f) |+| (p)-[:LIVES_IN]->(c) WHERE EXISTS { MATCH (c:City) } RETURN p.name, c.name"
+    expect:
+      rows:
+        - [Mia, Amsterdam]
+
+  - name: exists_with_an_edge_to_the_node_of_the_second_side
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Mia'})-[:LIVES_IN]->(:City {name: 'Amsterdam'}), (:Person {name: 'Vincent'})-[:LIVES_IN]->(:Town {name: 'Delft'})"
+    query: "MATCH (p)-[:KNOWS]->(f) | (p)-[:LIVES_IN]->(c) WHERE EXISTS { MATCH (p)-[:LIVES_IN]->(c) } RETURN p.name, c.name"
+    expect:
+      rows:
+        - [Mia, Amsterdam]
+        - [Vincent, Delft]
+
+  - name: delete_after_a_union_and_a_not_exists_keeps_the_match
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Mia'})-[:LIVES_IN]->(:City {name: 'Amsterdam'}), (:Person {name: 'Vincent'})-[:LIVES_IN]->(:Town {name: 'Delft'})"
+    statements:
+      - "MATCH (p)-[:KNOWS]->(f) |+| (p)-[:LIVES_IN]->(c) WHERE NOT EXISTS { MATCH (c:City) } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]
+
+  - name: delete_after_the_union_with_its_sides_the_other_way_round
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Mia'})-[:LIVES_IN]->(:City {name: 'Amsterdam'}), (:Person {name: 'Vincent'})-[:LIVES_IN]->(:Town {name: 'Delft'})"
+    statements:
+      - "MATCH (p)-[:LIVES_IN]->(c) |+| (p)-[:KNOWS]->(f) WHERE NOT EXISTS { MATCH (c:City) } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]

@@ -76,6 +76,19 @@ MATCH p = ANY SHORTEST (a:Person)-[:KNOWS]->+(b:Person)
 MATCH TRAIL (a:Person)-[:KNOWS]->{1,3}(b:Person)
 ```
 
+A name inside a repeated pattern is a list in `COLUMNS`, with one item for each repetition, as in GQL (see
+[Names inside a repeated pattern](../gql/paths.md#names-inside-a-repeated-pattern)): `b.name` over
+`((a)-[:KNOWS]->(b)){1,3}` is an error. Return the list (`b`), its length
+(`size(b)`) or the properties of its first or last item (`properties(head(b))`, `properties(last(b))`), or name the
+node beside the pattern:
+
+```sql
+SELECT * FROM GRAPH_TABLE (
+    MATCH (s:Person) ((a)-[e:KNOWS]->(b)){1,3} (t)
+    COLUMNS (s.name AS first, t.name AS last, size(e) AS hops)
+)
+```
+
 A path variable gives `PATH_LENGTH(p)` (or `LENGTH(p)`), `NODES(p)` and `EDGES(p)` in `COLUMNS`. Some patterns are
 refused with an error for now: a quantified pattern of more than one edge (`((a)-[:KNOWS]->(m)-[:KNOWS]->(b)){1,3}`)
 without an upper bound or with more than 16 repetitions, such a pattern with a path variable and no required
@@ -109,8 +122,13 @@ COLUMNS (
 
 As in GQL, a cast of text to an integer trims the spaces around it and truncates toward zero
 (`CAST(' 4.7 ' AS INT)` is 4), text that spells no number fails with `22018`, and a float outside
-the integer range fails with `22003`. Another value that does not convert, such as an invalid date,
-is `NULL`.
+the integer range fails with `22003`. Text that spells no date, time or timestamp fails with `22007`,
+and one with a field out of range (`CAST('2024-13-01' AS DATE)`) with `22008`. Another value that does
+not convert is `NULL`.
+
+A date, time, datetime or duration literal is read in the graph pattern, as in GQL
+(`MATCH (e:Event WHERE e.at = DATE '2024-03-15')`), and not in `COLUMNS`. One whose text gives no
+value (`DATE '2024-13-01'`) fails the statement with `42000`, and a duration with `22G0H`.
 
 `||` joins two strings or two lists: a string beside a number, a boolean, a date, a time, a
 timestamp or another kind raises `22G12` on either side, and so does a pair of byte strings,

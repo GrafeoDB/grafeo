@@ -36,5 +36,7 @@ pub use project::{
     ArithOp, BinaryExpr, ColumnExpr, ConstantExpr, ProjectExpression, ProjectPushOperator,
 };
 #[cfg(feature = "spill")]
+pub(crate) use sort::SpilledRows;
+#[cfg(feature = "spill")]
 pub use sort::{DEFAULT_SPILL_THRESHOLD, SpillableSortPushOperator};
 pub use sort::{NullOrder, SortDirection, SortKey, SortPushOperator};

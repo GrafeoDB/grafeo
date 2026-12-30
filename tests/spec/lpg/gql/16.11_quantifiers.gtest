@@ -325,3 +325,49 @@ tests:
     expect:
       rows:
         - [3]
+
+  - name: a_label_of_a_repeated_pattern_holds_for_each_step
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Robot {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia', age: 28})-[:KNOWS]->(:Person {name: 'Jules', age: 35})"
+    query: "MATCH (s)((a:Person)-[:KNOWS]->(b)){2}(t) RETURN s.name, t.name"
+    expect:
+      empty: true
+
+  - name: a_property_of_a_repeated_pattern_holds_for_each_step
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Robot {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia', age: 28})-[:KNOWS]->(:Person {name: 'Jules', age: 35})"
+    query: "MATCH (s)((a)-[:KNOWS]->(b {age: 35})){1,2}(t) RETURN s.name, t.name"
+    expect:
+      rows:
+        - [Mia, Jules]
+
+  - name: an_element_where_of_a_repeated_pattern_holds_for_each_step
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Robot {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia', age: 28})-[:KNOWS]->(:Person {name: 'Jules', age: 35})"
+    query: "MATCH (s)((a)-[:KNOWS]->(b WHERE b.age > 20)){1,2}(t) RETURN s.name, t.name"
+    expect:
+      rows:
+        - [Gus, Mia]
+        - [Gus, Jules]
+        - [Mia, Jules]
+
+  - name: a_label_beside_a_repeated_pattern_holds_once
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Robot {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia', age: 28})-[:KNOWS]->(:Person {name: 'Jules', age: 35})"
+    query: "MATCH (s:Person)((a)-[:KNOWS]->(b)){2}(t) RETURN s.name, t.name"
+    expect:
+      rows:
+        - [Alix, Mia]
+
+  - name: a_delete_after_a_repeated_pattern_with_a_label_keeps_the_others
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Robot {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia', age: 28})-[:KNOWS]->(:Person {name: 'Jules', age: 35})"
+    statements:
+      - "MATCH (s)((a:Person)-[:KNOWS]->(b)){2}(t) DETACH DELETE s"
+      - "MATCH (n) RETURN n.name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+        - [Jules]

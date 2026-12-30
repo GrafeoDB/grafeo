@@ -10,7 +10,7 @@
 //! into an inline predicate that can evaluate during the scan, avoiding
 //! a semi-join for the common `EXISTS { (n)-[:R]->() }` shape. Multi-hop
 //! or otherwise complex EXISTS instead falls through and is rewritten
-//! at the filter layer via `extract_complex_exists` (see
+//! at the filter layer via `exists_joins` (see
 //! [`super::filter`]). The two entry points are coupled: `plan_filter`
 //! checks for the complex form *before* calling `convert_expression`
 //! so the fast path here only ever sees shapes it can actually handle
@@ -21,9 +21,9 @@ use super::{
     LogicalOperator, Result, Value, convert_binary_op, convert_unary_op,
 };
 use crate::query::functions::check_pattern_match;
-use crate::query::plan::{BinaryOp, Callee};
+use crate::query::plan::{BinaryOp, Callee, HIDDEN_COLUMN};
 use grafeo_common::utils::error::QueryError;
-use grafeo_core::execution::operators::InSet;
+use grafeo_core::execution::operators::{FunctionGroup, InSet, UnaryFilterOp};
 use std::sync::Arc;
 
 /// The right side of an `IN` that needs no evaluation per row: its items once, and as a set when
@@ -50,6 +50,24 @@ fn constant_in_list(list: &LogicalExpression) -> Option<(Arc<[Value]>, Option<In
         }
         _ => None,
     }
+}
+
+/// An argument that takes a vector: a constant list of numbers becomes its vector here, once,
+/// where the evaluator would convert it for every row.
+fn constant_vector(argument: FilterExpression) -> FilterExpression {
+    let vector = match &argument {
+        FilterExpression::Literal(list) => list.list_as_vector(),
+        FilterExpression::List(items) => items
+            .iter()
+            .map(|item| match item {
+                FilterExpression::Literal(value) => Some(value.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<Value>>>()
+            .and_then(|items| Value::List(items.into()).list_as_vector()),
+        _ => None,
+    };
+    vector.map_or(argument, FilterExpression::Literal)
 }
 
 impl super::Planner {
@@ -129,6 +147,24 @@ impl super::Planner {
                     .map(|a| self.convert_expression(a))
                     .collect::<Result<Vec<_>>>()?;
                 match callee {
+                    Callee::Builtin(BuiltinFunction::Vector) => {
+                        let args: Vec<_> = filter_args.into_iter().map(constant_vector).collect();
+                        Ok(match args.as_slice() {
+                            [FilterExpression::Literal(Value::Vector(vector))] => {
+                                FilterExpression::Literal(Value::Vector(Arc::clone(vector)))
+                            }
+                            _ => FilterExpression::FunctionCall {
+                                function: BuiltinFunction::Vector,
+                                args,
+                            },
+                        })
+                    }
+                    Callee::Builtin(function) if function.group() == FunctionGroup::Vector => {
+                        Ok(FilterExpression::FunctionCall {
+                            function: *function,
+                            args: filter_args.into_iter().map(constant_vector).collect(),
+                        })
+                    }
                     Callee::Builtin(function) => Ok(FilterExpression::FunctionCall {
                         function: *function,
                         args: filter_args,
@@ -278,8 +314,24 @@ impl super::Planner {
                 })
             }
             LogicalExpression::ExistsSubquery(subplan) => {
-                // For EXISTS { MATCH (n)-[:TYPE]->() }: a check on n's own edges.
-                let check = self.extract_exists_pattern(subplan)?;
+                // For EXISTS { MATCH (n)-[:TYPE]->() }: a check on n's own edges. The condition on
+                // a name in a bare pattern is always true, but for a column of a call, which this
+                // check cannot read.
+                let no_column = |item: &LogicalExpression| {
+                    matches!(item, LogicalExpression::Variable(name)
+                        if name.starts_with(HIDDEN_COLUMN)
+                            && !self.scalar_columns.borrow().contains(name))
+                };
+                let mut pattern = subplan.as_ref();
+                while let LogicalOperator::Filter(filter) = pattern
+                    && let LogicalExpression::Unary { operand, .. } = &filter.predicate
+                    && let LogicalExpression::List(items) = operand.as_ref()
+                    && !items.is_empty()
+                    && items.iter().all(no_column)
+                {
+                    pattern = &filter.input;
+                }
+                let check = self.extract_exists_pattern(pattern)?;
                 Ok(FilterExpression::ExistsSubquery {
                     start_var: check.start_var,
                     end_var: check.end_var,
@@ -295,9 +347,7 @@ impl super::Planner {
                 // The same edge check, counted; only a single edge counts the same.
                 let check = self.extract_exists_pattern(subplan)?;
                 if !check.one_edge {
-                    return Err(Error::Internal(
-                        "Unsupported COUNT subquery pattern".to_string(),
-                    ));
+                    return Err(unsupported_here());
                 }
                 Ok(FilterExpression::CountSubquery {
                     start_var: check.start_var,
@@ -309,11 +359,11 @@ impl super::Planner {
                 })
             }
             LogicalExpression::ValueSubquery(_) => {
-                // VALUE subqueries should be lifted into Apply at the translator level
-                // before reaching the expression converter. If we get here, it was not lifted.
-                Err(Error::Internal(
-                    "VALUE subquery should have been lifted into Apply by the translator".into(),
-                ))
+                // It runs as a subquery of its own, which this place has no plan for.
+                Err(Error::from(QueryError::unsupported(
+                    "a VALUE subquery is not supported here; compute it in a LET or WITH before \
+                     this clause and use its name",
+                )))
             }
             LogicalExpression::MapProjection { base, entries } => {
                 let physical_entries: Vec<(String, FilterExpression)> = entries
@@ -332,7 +382,7 @@ impl super::Planner {
                         crate::query::plan::MapProjectionEntry::AllProperties => {
                             // AllProperties is handled at runtime as a special marker
                             Ok((
-                                "*".to_string(),
+                                grafeo_common::types::STAR.to_string(),
                                 FilterExpression::FunctionCall {
                                     function: BuiltinFunction::Properties,
                                     args: vec![FilterExpression::Variable(base.clone())],
@@ -341,7 +391,18 @@ impl super::Planner {
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;
-                Ok(FilterExpression::Map(physical_entries))
+                // The projection of null is null, not a map of nulls.
+                Ok(FilterExpression::Case {
+                    operand: None,
+                    when_clauses: vec![(
+                        FilterExpression::Unary {
+                            op: UnaryFilterOp::IsNotNull,
+                            operand: Box::new(FilterExpression::Variable(base.clone())),
+                        },
+                        FilterExpression::Map(physical_entries),
+                    )],
+                    else_clause: None,
+                })
             }
             LogicalExpression::Reduce {
                 accumulator,
@@ -392,17 +453,16 @@ impl super::Planner {
     /// them, and `plan_filter` takes the fast path only for a start the
     /// outer row binds.
     pub(super) fn extract_exists_pattern(&self, subplan: &LogicalOperator) -> Result<EdgeCheck> {
-        let unsupported = || Error::Internal("Unsupported EXISTS subquery pattern".to_string());
         match subplan {
             LogicalOperator::Expand(expand) => {
                 // The Expand's input must be the plain scan of its source: another
                 // Expand means more edges, a Filter an inner WHERE or a second label,
                 // and a scan with an input a pattern before this one.
                 let LogicalOperator::NodeScan(source) = expand.input.as_ref() else {
-                    return Err(unsupported());
+                    return Err(unsupported_here());
                 };
                 if expand.min_hops != 1 || source.input.is_some() {
-                    return Err(unsupported());
+                    return Err(unsupported_here());
                 }
                 let one_edge = expand.max_hops == Some(1) && !expand.quantified;
                 // The check follows walks: a path mode that reaches other nodes
@@ -410,7 +470,7 @@ impl super::Planner {
                 // longer pattern, which the check does not; a single edge is
                 // expanded the same way in every mode.
                 if !one_edge && !super::reachability::reaches_as_walks(expand) {
-                    return Err(unsupported());
+                    return Err(unsupported_here());
                 }
 
                 let from_is_anon = expand.from_variable.starts_with("_anon_");
@@ -419,9 +479,7 @@ impl super::Planner {
                 if from_is_anon && to_is_anon {
                     // Both endpoints anonymous: non-correlated subquery.
                     // Must go through the semi-join path.
-                    return Err(Error::Internal(
-                        "Non-correlated EXISTS subquery requires semi-join".to_string(),
-                    ));
+                    return Err(unsupported_here());
                 }
 
                 if from_is_anon {
@@ -435,7 +493,7 @@ impl super::Planner {
                     };
                     let end_labels = source.label.clone().map(|label| vec![label]);
                     if end_labels.is_some() && !one_edge {
-                        return Err(unsupported());
+                        return Err(unsupported_here());
                     }
                     Ok(EdgeCheck {
                         start_var: expand.to_variable.clone(),
@@ -452,7 +510,7 @@ impl super::Planner {
                     // label on it here (`(m:Label)-[:CALLS]->()`) is a condition
                     // the edge check cannot make.
                     if source.label.is_some() {
-                        return Err(unsupported());
+                        return Err(unsupported_here());
                     }
                     let direction = match expand.direction {
                         ExpandDirection::Outgoing => Direction::Outgoing,
@@ -477,9 +535,7 @@ impl super::Planner {
             // pattern of its own, which the edge check cannot make.
             LogicalOperator::NodeScan(scan) => {
                 let Some(input) = &scan.input else {
-                    return Err(Error::Internal(
-                        "EXISTS subquery must contain an edge pattern".to_string(),
-                    ));
+                    return Err(unsupported_here());
                 };
                 let mut check = self.extract_exists_pattern(input)?;
                 if scan.variable == check.end_var && (scan.label.is_none() || check.one_edge) {
@@ -493,7 +549,7 @@ impl super::Planner {
                 } else if scan.variable == check.start_var && scan.label.is_none() {
                     Ok(check)
                 } else {
-                    Err(unsupported())
+                    Err(unsupported_here())
                 }
             }
             // A label on the far end of a single edge, e.g.
@@ -503,15 +559,15 @@ impl super::Planner {
             LogicalOperator::Filter(filter_op) => {
                 let (variable, label) = self
                     .label_condition(&filter_op.predicate)
-                    .ok_or_else(unsupported)?;
+                    .ok_or_else(unsupported_here)?;
                 let mut check = self.extract_exists_pattern(&filter_op.input)?;
                 if variable != check.end_var || !check.one_edge {
-                    return Err(unsupported());
+                    return Err(unsupported_here());
                 }
                 check.end_labels.get_or_insert_with(Vec::new).push(label);
                 Ok(check)
             }
-            _ => Err(unsupported()),
+            _ => Err(unsupported_here()),
         }
     }
 
@@ -573,6 +629,15 @@ impl super::Planner {
             _ => None,
         }
     }
+}
+
+/// The error for a subquery in an expression that no semi-join answers, such as
+/// one in a list predicate, and that is no edge check either.
+fn unsupported_here() -> Error {
+    Error::from(QueryError::unsupported(
+        "an EXISTS or COUNT subquery is supported here only when it follows one edge from a \
+         variable, as in (a)-[:KNOWS]->(:Person)",
+    ))
 }
 
 /// The check on a node's own edges that an `EXISTS` or `COUNT` subquery

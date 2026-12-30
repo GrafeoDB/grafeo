@@ -173,7 +173,7 @@ fn return_length_of_path_variable() {
 
     let result = session
         .execute(
-            "MATCH (p = (a:Person {name: 'Vincent'})-[:KNOWS]->(b:Person)){1,2} \
+            "MATCH p = (a:Person {name: 'Vincent'})((x)-[:KNOWS]->(y:Person)){1,2} \
              RETURN length(p) AS len ORDER BY len",
         )
         .unwrap();

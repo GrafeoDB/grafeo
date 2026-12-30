@@ -1110,6 +1110,14 @@ pub(crate) fn paths_at<S: Store + ?Sized>(
                 "edge_type({raw}) is {edge_type:?}, expected {expected_type:?}"
             ));
         }
+        let ends = ok(store.edge_ends(edge, view), "edge_ends");
+        let ends = ends.map(|(start, end)| (start.as_u64(), end.as_u64()));
+        let expected_ends = want.map(|&(start, end, ..)| (start, end));
+        if ends != expected_ends {
+            problems.push(format!(
+                "edge_ends({raw}) is {ends:?}, expected {expected_ends:?}"
+            ));
+        }
         let since = ok(store.edge_property(edge, "since", view), "edge_property");
         let expected_since = want.and_then(|(_, _, _, values)| {
             values

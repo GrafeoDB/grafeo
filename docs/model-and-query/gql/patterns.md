@@ -222,6 +222,9 @@ MATCH (a:Person)-[:KNOWS*1..3]->(b:Person)
 RETURN a.name, b.name
 ```
 
+The variable of a quantified edge is the list of its edges, and so is every name inside a repeated pattern in
+parentheses: see [Names inside a repeated pattern](paths.md#names-inside-a-repeated-pattern).
+
 ## Questioned Edge
 
 The questioned edge `->?` matches zero or one edge, both: each edge is a match, and so is the path without one, where the two ends are the same node. It gives the rows of `->{0,1}`; only the edge variable differs, which is the edge itself, or `null` for the path without one, and not a list.

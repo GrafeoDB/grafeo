@@ -43,6 +43,9 @@ pub struct Executor {
     /// The memory of the statement planned on this thread when the executor
     /// is built: its result counts against it while it is produced.
     memory: Option<OperatorMemoryContext>,
+    /// Whether the result keeps references to nodes and edges (see
+    /// [`keeping_references`](Self::keeping_references)).
+    keeps_references: bool,
 }
 
 impl Executor {
@@ -58,6 +61,7 @@ impl Executor {
             read_counter: None,
             warnings: None,
             memory: current_operator_memory(),
+            keeps_references: false,
         }
     }
 
@@ -74,6 +78,7 @@ impl Executor {
             read_counter: None,
             warnings: None,
             memory: current_operator_memory(),
+            keeps_references: false,
         }
     }
 
@@ -89,6 +94,7 @@ impl Executor {
             read_counter: None,
             warnings: None,
             memory: current_operator_memory(),
+            keeps_references: false,
         }
     }
 
@@ -126,6 +132,16 @@ impl Executor {
     #[must_use]
     pub fn with_warnings(mut self, sink: Arc<WarningSink>) -> Self {
         self.warnings = Some(sink);
+        self
+    }
+
+    /// Gives a node or an edge in the rows as its reference, where a column of
+    /// ids gives the bare id: the rows of a stored procedure's body, which the
+    /// calling statement goes on with.
+    #[cfg(stored_procedures)]
+    #[must_use]
+    pub(crate) fn keeping_references(mut self) -> Self {
+        self.keeps_references = true;
         self
     }
 
@@ -210,7 +226,7 @@ impl Executor {
         // Reject a duplicate result schema before running: the pipeline may
         // contain mutations, which must not happen for a query that errors.
         let result = QueryResult::with_types(self.columns.clone(), self.column_types.clone())?;
-        let sink = ResultSink::new(result, self.result_memory());
+        let sink = ResultSink::new(result, self.result_memory(), self.keeps_references);
 
         let source = Box::new(OperatorSource::new(source));
         let mut pipeline = Pipeline::new(source, push_ops, Box::new(sink));
@@ -241,7 +257,7 @@ impl Executor {
     ) -> Result<QueryResult> {
         let _span = grafeo_debug_span!("grafeo::query::execute");
         let result = QueryResult::with_types(self.columns.clone(), self.column_types.clone())?;
-        let mut sink = ResultSink::new(result, self.result_memory());
+        let mut sink = ResultSink::new(result, self.result_memory(), self.keeps_references);
         let mut collected = 0;
         // The operators check the deadline in their own loops too.
         let _deadline = deadline::enter(self.deadline);
@@ -289,16 +305,19 @@ struct ResultSink {
     memory: OperatorMemory,
     /// What the rows hold beyond their slots in the result's list.
     rows_bytes: usize,
+    /// See [`Executor::keeping_references`].
+    keeps_references: bool,
 }
 
 impl ResultSink {
-    fn new(result: QueryResult, memory: OperatorMemory) -> Self {
+    fn new(result: QueryResult, memory: OperatorMemory, keeps_references: bool) -> Self {
         let declared = !result.column_types.iter().all(|t| *t == LogicalType::Any);
         Self {
             result,
             declared,
             memory,
             rows_bytes: 0,
+            keeps_references,
         }
     }
 
@@ -345,7 +364,13 @@ impl ResultSink {
             for col_idx in 0..col_count {
                 let value = chunk
                     .column(col_idx)
-                    .and_then(|col| col.get_value(row_idx))
+                    .and_then(|col| {
+                        if self.keeps_references {
+                            col.kept_value(row_idx)
+                        } else {
+                            col.get_value(row_idx)
+                        }
+                    })
                     .unwrap_or(Value::Null);
                 row.push(value);
             }
@@ -525,6 +550,7 @@ mod tests {
         let mut sink = ResultSink::new(
             QueryResult::new(vec!["value".to_string()]).unwrap(),
             OperatorMemory::new(ctx).forced(),
+            false,
         );
         let mut op = MockIntOperator::new((0..100_000).collect(), 256);
         loop {

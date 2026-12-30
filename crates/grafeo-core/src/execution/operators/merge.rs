@@ -134,7 +134,7 @@ type MatchKey = SmallVec<[KeyPart; 1]>;
 /// equal values have equal keys. A number that equals an integer (`1.0`, a
 /// whole decimal) is keyed as that integer, as `=` reads numbers by value. A
 /// row with a value of another kind (another float, a temporal value, a list
-/// or map, a null) reads the store as before.
+/// or map) reads the store as before.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum KeyPart {
     Bool(bool),
@@ -458,12 +458,12 @@ impl MergeOperator {
         // candidates instead of a label scan. It is read for every value `=`
         // finds equal (`1` and `1.0`, `[1]` and `[1.0]`), as the filter
         // compares, and maybe others: the loop below checks each candidate's
-        // labels and every match value, a null one included.
+        // labels and every match value.
         let indexed = {
             let labels = self.label_names();
             resolved_match_props
                 .iter()
-                .find(|(k, v)| !v.is_null() && self.writer.store().index_serves(&labels, k))
+                .find(|(k, _)| self.writer.store().index_serves(&labels, k))
         };
 
         // Without an index, the row's values looked up among the pattern's
@@ -526,13 +526,8 @@ impl MergeOperator {
         let has_all_labels = self.config.labels.iter().all(|label| node.has_label(label));
         Ok(has_all_labels
             && resolved_match_props.iter().all(|(key, expected_value)| {
-                let prop = node.properties.get(&PropertyKey::new(key.as_str()));
-                if expected_value.is_null() {
-                    // Null in a MERGE pattern matches both absent and explicitly null properties
-                    prop.map_or(true, |v| v.is_null())
-                } else {
-                    prop.is_some_and(|v| matches_by_equals(v, expected_value))
-                }
+                (node.properties.get(&PropertyKey::new(key.as_str())))
+                    .is_some_and(|v| matches_by_equals(v, expected_value))
             }))
     }
 
@@ -648,7 +643,7 @@ impl MergeOperator {
     ) -> Result<Vec<NodeId>, super::OperatorError> {
         // Match properties cannot reference the MERGE variable (ISO §15.5),
         // so they resolve against the input chunk directly.
-        let resolved_match = resolve_match_properties(
+        let mut resolved_match = resolve_match_properties(
             &self.config.match_properties,
             chunk,
             row,
@@ -683,6 +678,8 @@ impl MergeOperator {
         // Nothing matched: the pattern is claimed before it is created, so
         // of two transactions that MERGE it the second fails and its retry
         // matches (see `merge_claim`).
+        self.writer
+            .store_lists_as_vectors(&self.created_labels, &mut resolved_match);
         if let Some(key) =
             super::merge_claim::PatternKey::node(&self.config.labels, &resolved_match)
         {
@@ -1021,13 +1018,8 @@ impl MergeRelationshipOperator {
                 }
 
                 let has_all_props = resolved_match_props.iter().all(|(key, expected)| {
-                    let prop = edge.get_property(key);
-                    if expected.is_null() {
-                        // Null in a MERGE pattern matches both absent and explicitly null properties
-                        prop.is_none_or(Value::is_null)
-                    } else {
-                        prop.is_some_and(|v| matches_by_equals(v, expected))
-                    }
+                    edge.get_property(key)
+                        .is_some_and(|v| matches_by_equals(v, expected))
                 });
 
                 if has_all_props {
@@ -1189,30 +1181,35 @@ struct MatchContext<'a> {
 
 /// Resolves MERGE match properties for one row. Computed values such as
 /// `MERGE (:X {id: toString(i)})` are evaluated against the input row; they
-/// used to resolve to NULL, so every row matched or created the same node.
+/// used to resolve to NULL, so every row matched or created the same node. A
+/// value that is null for the row is an error.
 fn resolve_match_properties(
     props: &[(String, PropertySource)],
     chunk: Option<&DataChunk>,
     row: usize,
     context: MatchContext<'_>,
 ) -> Result<Vec<(String, Value)>, OperatorError> {
-    if !MergeOperator::has_expression_source(props) {
-        return MergeOperator::resolve_properties(props, chunk, row, context.writer);
-    }
-    let chunk = chunk.ok_or_else(|| {
-        OperatorError::Internal(
-            "computed MERGE property without an input row; planner did not provide one".to_string(),
-        )
-    })?;
-    context
-        .cache
-        .get_or_insert_with(|| {
-            super::mutation::PropertyExpressions::new(
-                context.search_store.cloned(),
-                context.session_context.clone(),
+    let resolved = if MergeOperator::has_expression_source(props) {
+        let chunk = chunk.ok_or_else(|| {
+            OperatorError::Internal(
+                "computed MERGE property without an input row; planner did not provide one"
+                    .to_string(),
             )
-        })
-        .resolve_row(props, chunk, row, context.writer)
+        })?;
+        context
+            .cache
+            .get_or_insert_with(|| {
+                super::mutation::PropertyExpressions::new(
+                    context.search_store.cloned(),
+                    context.session_context.clone(),
+                )
+            })
+            .resolve_row(props, chunk, row, context.writer)?
+    } else {
+        MergeOperator::resolve_properties(props, chunk, row, context.writer)?
+    };
+    OperatorError::refuse_null_in_merge(&resolved)?;
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -1657,6 +1654,7 @@ mod tests {
             _labels: &[String],
             _key: &str,
             _value: &Value,
+            _: Option<NodeId>,
         ) -> Result<(), super::super::OperatorError> {
             Ok(())
         }
@@ -1718,6 +1716,7 @@ mod tests {
             _labels: &[String],
             key: &str,
             value: &Value,
+            _: Option<NodeId>,
         ) -> Result<(), super::super::OperatorError> {
             self.seen
                 .lock()

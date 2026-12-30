@@ -5,12 +5,22 @@
 #[allow(clippy::wildcard_imports)]
 use super::ast::*;
 use super::lexer::{Lexer, Token, TokenKind};
+use crate::query::float_words::FloatWords;
 use crate::query::keywords::unescape_string;
 use crate::query::limits::{
     Chain, DEFAULT_MAX_IDENTIFIER_LENGTH, NameLimit, Nesting, nesting_error_message,
 };
-use crate::query::schema::IndexOptionValue;
+use crate::query::schema::{IndexOptionValue, InlineElementType};
 use grafeo_common::utils::error::{QueryError, QueryErrorKind, Result};
+
+/// An element type written in the body of `ALTER CURRENT GRAPH TYPE`.
+struct WrittenType {
+    element: InlineElementType,
+    /// Whether it has a property block, an empty one too.
+    stated: bool,
+    /// Whether it is an end of an edge pattern.
+    is_end: bool,
+}
 
 /// Cypher query parser.
 pub struct Parser<'a> {
@@ -27,6 +37,8 @@ pub struct Parser<'a> {
     /// [`Self::parse_relationship_types`]): where the parser tries a pattern
     /// and backtracks to an expression, it returns that error instead.
     definite_error: bool,
+    /// The variables read so far that are called `inf`, `infinity` or `nan`.
+    float_words: FloatWords,
 }
 
 impl<'a> Parser<'a> {
@@ -52,6 +64,7 @@ impl<'a> Parser<'a> {
             source: query,
             nesting: Nesting::default(),
             definite_error: false,
+            float_words: FloatWords::default(),
         }
     }
 
@@ -202,6 +215,7 @@ impl<'a> Parser<'a> {
 
         while self.current.kind == TokenKind::Union {
             self.parse_union_keyword(&mut union_all)?;
+            self.float_words.leave(0);
             let next_stmt = self.parse_statement()?;
             match next_stmt {
                 Statement::Query(q) => queries.push(q),
@@ -365,11 +379,13 @@ impl<'a> Parser<'a> {
         };
         self.expect(TokenKind::LBrace)?;
         self.enter_subquery()?;
+        let outside = self.float_words.enter();
         let query = self.parse_subquery_body()?;
         let mut unions = Vec::new();
         let mut union_all = None;
         while self.current.kind == TokenKind::Union {
             self.parse_union_keyword(&mut union_all)?;
+            self.float_words.leave(outside);
             unions.push(self.parse_subquery_body()?);
         }
         self.exit_subquery();
@@ -472,7 +488,7 @@ impl<'a> Parser<'a> {
 
         // AS variable
         self.expect(TokenKind::As)?;
-        let variable = self.expect_identifier()?;
+        let variable = self.expect_variable()?;
 
         // Optional FIELDTERMINATOR 'char'
         let field_terminator = if self.is_contextual("FIELDTERMINATOR") {
@@ -508,6 +524,8 @@ impl<'a> Parser<'a> {
         let variable = self.expect_identifier()?;
         self.expect(TokenKind::In)?;
         let list = self.parse_expression()?;
+        let scope = self.float_words.enter();
+        self.float_words.bind(&variable);
         self.expect(TokenKind::Pipe)?;
         let mut clauses = Vec::new();
         // Parse mutation clauses until closing paren
@@ -536,6 +554,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(TokenKind::RParen)?;
+        self.float_words.leave(scope);
         Ok(ForEachClause {
             variable,
             list,
@@ -599,11 +618,14 @@ impl<'a> Parser<'a> {
                     clauses.push(Clause::Limit(self.parse_expression()?));
                 }
                 TokenKind::Call => clauses.push(self.parse_call()?),
-                // FOREACH is a contextual keyword (not reserved)
+                // FOREACH and LOAD are contextual keywords (not reserved)
                 _ if self.can_be_identifier()
                     && self.get_identifier_text().eq_ignore_ascii_case("FOREACH") =>
                 {
                     clauses.push(Clause::ForEach(self.parse_foreach_clause()?));
+                }
+                _ if self.is_contextual("LOAD") => {
+                    clauses.push(Clause::LoadCsv(self.parse_load_csv_clause()?));
                 }
                 _ => break,
             }
@@ -626,6 +648,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.float_words
+            .bind(alias.as_deref().unwrap_or(&field_name));
         Ok(YieldItem { field_name, alias })
     }
 
@@ -645,6 +669,7 @@ impl<'a> Parser<'a> {
     /// Parses the inner query of an EXISTS or COUNT subquery: MATCH and
     /// OPTIONAL MATCH clauses and an optional WHERE.
     fn parse_exists_inner_query(&mut self) -> Result<Query> {
+        let scope = self.float_words.enter();
         let mut clauses = Vec::new();
 
         loop {
@@ -673,6 +698,7 @@ impl<'a> Parser<'a> {
             clauses.push(Clause::Where(self.parse_where_clause()?));
         }
 
+        self.float_words.leave(scope);
         Ok(Query {
             clauses,
             span: None,
@@ -765,7 +791,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Unwind)?;
         let expression = self.parse_expression()?;
         self.expect(TokenKind::As)?;
-        let variable = self.expect_identifier()?;
+        let variable = self.expect_variable()?;
 
         Ok(UnwindClause {
             expression,
@@ -983,6 +1009,10 @@ impl<'a> Parser<'a> {
             self.advance();
             items.push(self.parse_projection_item()?);
         }
+        // An alias is no name for the items beside it.
+        for alias in items.iter().filter_map(|item| item.alias.as_deref()) {
+            self.float_words.bind(alias);
+        }
         Ok(items)
     }
 
@@ -1014,7 +1044,7 @@ impl<'a> Parser<'a> {
         // Check for named path: p = (...)
         // Allow contextual keywords to be used as path variable names
         if self.can_be_schema_name() && self.peek_kind() == TokenKind::Eq {
-            let name = self.expect_identifier()?;
+            let name = self.expect_variable()?;
             self.expect(TokenKind::Eq)?;
 
             // Check for path function: shortestPath(...) or allShortestPaths(...)
@@ -1108,7 +1138,7 @@ impl<'a> Parser<'a> {
 
         // Variable can be an identifier or a contextual keyword like 'end'
         let variable = if self.can_be_schema_name() {
-            Some(self.expect_identifier()?)
+            Some(self.expect_variable()?)
         } else {
             None
         };
@@ -1221,7 +1251,7 @@ impl<'a> Parser<'a> {
                     ) || (next == TokenKind::LBrace
                         && self.current.kind != TokenKind::Where);
                     if is_variable {
-                        Some(self.expect_identifier()?)
+                        Some(self.expect_variable()?)
                     } else {
                         None
                     }
@@ -1271,6 +1301,10 @@ impl<'a> Parser<'a> {
                     } else {
                         Direction::Undirected
                     }
+                } else if direction == Direction::Undirected {
+                    // `(a)-[r](b)` lacks the end of its arrow, so it does not
+                    // say which direction it means.
+                    return Err(self.error("Expected '-' or '->' after the relationship's ']'"));
                 } else {
                     direction
                 };
@@ -1340,9 +1374,15 @@ impl<'a> Parser<'a> {
 
     fn parse_length_range(&mut self) -> Result<LengthRange> {
         let min = if self.current.kind == TokenKind::Integer {
-            let val = self.current.text.parse().unwrap_or(1);
+            let Some(length) = self.path_length()? else {
+                return Err(self.error(&format!(
+                    "The path length {} is too large: the largest is {}",
+                    self.current.text,
+                    u32::MAX
+                )));
+            };
             self.advance();
-            Some(val)
+            Some(length)
         } else {
             None
         };
@@ -1350,9 +1390,10 @@ impl<'a> Parser<'a> {
         let max = if self.current.kind == TokenKind::DotDot {
             self.advance();
             if self.current.kind == TokenKind::Integer {
-                let val = self.current.text.parse().unwrap_or(u32::MAX);
+                // No path is as long as a bound that is too large, so it is none
+                let length = self.path_length()?;
                 self.advance();
-                Some(val)
+                length
             } else {
                 None // Unbounded
             }
@@ -1361,6 +1402,16 @@ impl<'a> Parser<'a> {
         };
 
         Ok(LengthRange { min, max })
+    }
+
+    /// The path length the current integer token writes, `None` when it is too large.
+    fn path_length(&self) -> Result<Option<u32>> {
+        let (digits, radix) = integer_digits(&self.current.text);
+        match u32::from_str_radix(digits, radix) {
+            Ok(length) => Ok(Some(length)),
+            Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => Ok(None),
+            Err(_) => Err(self.error(&format!("Invalid integer literal: '{}'", self.current.text))),
+        }
     }
 
     fn parse_property_map(&mut self) -> Result<Vec<(String, Expression)>> {
@@ -1828,6 +1879,7 @@ impl<'a> Parser<'a> {
             self.nesting,
         );
         self.definite_error = false;
+        let scope = self.float_words.enter();
         match self.parse_pattern() {
             Ok(pattern @ Pattern::Path(_)) => {
                 return Ok(Expression::PatternPredicate(Box::new(pattern)));
@@ -1836,6 +1888,7 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         (self.lexer, self.current, self.previous, self.nesting) = saved;
+        self.float_words.leave(scope);
 
         self.expect(TokenKind::LParen)?;
         let expr = self.parse_expression()?;
@@ -1859,6 +1912,7 @@ impl<'a> Parser<'a> {
                 self.nesting,
             );
             self.definite_error = false;
+            let scope = self.float_words.enter();
             match self.parse_pattern() {
                 Ok(pattern) => {
                     let where_clause = if self.current.kind == TokenKind::Where {
@@ -1871,6 +1925,7 @@ impl<'a> Parser<'a> {
                         self.advance();
                         let projection = self.parse_expression()?;
                         self.expect(TokenKind::RBracket)?;
+                        self.float_words.leave(scope);
                         return Ok(Expression::PatternComprehension {
                             pattern: Box::new(pattern),
                             where_clause,
@@ -1883,6 +1938,7 @@ impl<'a> Parser<'a> {
             }
             // Not a pattern comprehension, restore and continue
             (self.lexer, self.current, self.previous, self.nesting) = saved;
+            self.float_words.leave(scope);
         }
 
         // Detect list comprehension: [var IN list WHERE pred | expr]
@@ -1891,6 +1947,8 @@ impl<'a> Parser<'a> {
             self.advance(); // consume variable
             self.advance(); // consume IN
             let list = self.parse_expression()?;
+            let scope = self.float_words.enter();
+            self.float_words.bind(&variable);
 
             let filter = if self.current.kind == TokenKind::Where {
                 self.advance();
@@ -1907,6 +1965,7 @@ impl<'a> Parser<'a> {
             };
 
             self.expect(TokenKind::RBracket)?;
+            self.float_words.leave(scope);
             return Ok(Expression::ListComprehension {
                 variable,
                 list: Box::new(list),
@@ -1939,10 +1998,9 @@ impl<'a> Parser<'a> {
         };
 
         let mut args = Vec::new();
-        // Handle count(*) special case
-        if self.current.kind == TokenKind::Star {
+        if self.current.kind == TokenKind::Star && !distinct && name.eq_ignore_ascii_case("count") {
+            // count(*) has no argument; no other call takes a `*`
             self.advance();
-            args.push(Expression::Variable("*".to_string()));
         } else if self.current.kind != TokenKind::RParen {
             args.push(self.parse_expression()?);
             while self.current.kind == TokenKind::Comma {
@@ -1990,14 +2048,8 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Integer => {
                 let text = &self.current.text;
-                let value = if text.starts_with("0x") || text.starts_with("0X") {
-                    i64::from_str_radix(&text[2..], 16)
-                } else if text.starts_with("0o") || text.starts_with("0O") {
-                    i64::from_str_radix(&text[2..], 8)
-                } else {
-                    text.parse()
-                }
-                .map_err(|e: std::num::ParseIntError| {
+                let (digits, radix) = integer_digits(text);
+                let value = i64::from_str_radix(digits, radix).map_err(|e| {
                     if *e.kind() == std::num::IntErrorKind::PosOverflow
                         || *e.kind() == std::num::IntErrorKind::NegOverflow
                     {
@@ -2043,15 +2095,13 @@ impl<'a> Parser<'a> {
                 let name = self.get_identifier_text();
                 let lower = name.to_lowercase();
 
-                // IEEE 754 special float literals (only when not a function call)
-                if lower == "nan" && self.peek_kind() != TokenKind::LParen {
-                    self.advance();
-                    return Ok(Expression::Literal(Literal::Float(f64::NAN)));
-                }
-                if (lower == "inf" || lower == "infinity") && self.peek_kind() != TokenKind::LParen
+                // `inf`, `infinity` and `nan`: numbers, unless a variable has
+                // the name or a call follows
+                if let Some(number) = self.float_words.read(&name)
+                    && self.peek_kind() != TokenKind::LParen
                 {
                     self.advance();
-                    return Ok(Expression::Literal(Literal::Float(f64::INFINITY)));
+                    return Ok(Expression::Literal(Literal::Float(number)));
                 }
 
                 // Check for list predicate functions: all, any, none, single
@@ -2078,7 +2128,10 @@ impl<'a> Parser<'a> {
                             self.advance(); // consume IN
                             let list = self.parse_expression()?;
                             self.expect(TokenKind::Where)?;
+                            let scope = self.float_words.enter();
+                            self.float_words.bind(&variable);
                             let predicate = self.parse_expression()?;
+                            self.float_words.leave(scope);
                             self.expect(TokenKind::RParen)?;
 
                             let kind = match lower.as_str() {
@@ -2146,7 +2199,11 @@ impl<'a> Parser<'a> {
                             self.expect(TokenKind::In)?;
                             let list = self.parse_expression()?;
                             self.expect(TokenKind::Pipe)?;
+                            let scope = self.float_words.enter();
+                            self.float_words.bind(&accumulator);
+                            self.float_words.bind(&variable);
                             let expression = self.parse_expression()?;
+                            self.float_words.leave(scope);
                             self.expect(TokenKind::RParen)?;
                             return Ok(Expression::Reduce {
                                 accumulator,
@@ -2235,7 +2292,7 @@ impl<'a> Parser<'a> {
                     self.expect(TokenKind::RBrace)?;
                     Ok(Expression::CountSubquery(Box::new(inner_query)))
                 } else {
-                    self.parse_aggregate_function("count")
+                    self.parse_function_call("count".to_string())
                 }
             }
             _ if self.can_be_schema_name() => {
@@ -2243,39 +2300,6 @@ impl<'a> Parser<'a> {
             }
             _ => Err(self.error("Expected expression")),
         }
-    }
-
-    fn parse_aggregate_function(&mut self, name: &str) -> Result<Expression> {
-        self.expect(TokenKind::LParen)?;
-
-        let distinct = if self.current.kind == TokenKind::Distinct {
-            self.advance();
-            true
-        } else {
-            false
-        };
-
-        let mut args = Vec::new();
-        // Handle COUNT(*) special case
-        if self.current.kind == TokenKind::Star {
-            self.advance();
-            // For COUNT(*), we use a special marker
-            args.push(Expression::Variable("*".to_string()));
-        } else if self.current.kind != TokenKind::RParen {
-            args.push(self.parse_expression()?);
-            while self.current.kind == TokenKind::Comma {
-                self.advance();
-                args.push(self.parse_expression()?);
-            }
-        }
-
-        self.expect(TokenKind::RParen)?;
-
-        Ok(Expression::FunctionCall {
-            name: name.to_string(),
-            distinct,
-            args,
-        })
     }
 
     fn parse_case_expression(&mut self) -> Result<Expression> {
@@ -2334,7 +2358,7 @@ impl<'a> Parser<'a> {
         let mut names = Vec::new();
         if self.current.kind == TokenKind::Star {
             self.advance();
-            names.push("*".to_string());
+            names.push(grafeo_common::types::STAR.to_string());
         } else if self.current.kind != TokenKind::RParen {
             loop {
                 names.push(self.expect_identifier()?);
@@ -2346,6 +2370,13 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokenKind::RParen)?;
         Ok(names)
+    }
+
+    /// Parses the name of a variable that the clause binds.
+    fn expect_variable(&mut self) -> Result<String> {
+        let name = self.expect_identifier()?;
+        self.float_words.bind(&name);
+        Ok(name)
     }
 
     fn expect_identifier(&mut self) -> Result<String> {
@@ -2803,14 +2834,16 @@ impl<'a> Parser<'a> {
         // Determine the operation: SET, ADD, or DROP
         if self.current.kind == TokenKind::Set {
             self.advance(); // consume SET
-            let (node_types, edge_types) = self.parse_inline_graph_type_body()?;
+            let written = self.parse_inline_graph_type_body()?;
+            let inline_types: Vec<_> = written.into_iter().map(|t| t.element).collect();
+            let (node_types, edge_types) = gql::element_type_names(&inline_types);
             // SET replaces the entire graph type: map to CreateGraphType with or_replace=true
             Ok(Some(Statement::Schema(
                 gql::SchemaStatement::CreateGraphType(gql::CreateGraphTypeStatement {
                     name: "__current__".to_string(),
-                    node_types: node_types.iter().map(|t| t.name().to_string()).collect(),
-                    edge_types: edge_types.iter().map(|t| t.name().to_string()).collect(),
-                    inline_types: node_types.into_iter().chain(edge_types).collect(),
+                    node_types,
+                    edge_types,
+                    inline_types,
                     like_graph: None,
                     open: false,
                     if_not_exists: false,
@@ -2820,17 +2853,18 @@ impl<'a> Parser<'a> {
             )))
         } else if self.is_contextual("ADD") {
             self.advance(); // consume ADD
-            let (node_types, edge_types) = self.parse_inline_graph_type_body()?;
-            let mut alterations = Vec::new();
-            for nt in &node_types {
-                alterations.push(gql::GraphTypeAlteration::AddNodeType(nt.name().to_string()));
-            }
-            for et in &edge_types {
-                alterations.push(gql::GraphTypeAlteration::AddEdgeType(et.name().to_string()));
-            }
+            let mut written = self.parse_inline_graph_type_body()?;
+            // An end of a pattern without a property block only says where the edge goes.
+            written.retain(|t| t.stated || !t.is_end);
+            let (nodes, edges) = gql::element_type_names(written.iter().map(|t| &t.element));
+            let nodes = nodes.into_iter().map(gql::GraphTypeAlteration::AddNodeType);
+            let edges = edges.into_iter().map(gql::GraphTypeAlteration::AddEdgeType);
+            let alterations = nodes.chain(edges).collect();
+            written.retain(|t| t.stated);
             Ok(Some(Statement::Schema(
                 gql::SchemaStatement::AlterGraphType(gql::AlterGraphTypeStatement {
                     name: "__current__".to_string(),
+                    inline_types: written.into_iter().map(|t| t.element).collect(),
                     alterations,
                     span: None,
                 }),
@@ -2839,22 +2873,20 @@ impl<'a> Parser<'a> {
             && self.current.text.eq_ignore_ascii_case("DROP")
         {
             self.advance(); // consume DROP
-            let (node_types, edge_types) = self.parse_inline_graph_type_body()?;
-            let mut alterations = Vec::new();
-            for nt in &node_types {
-                alterations.push(gql::GraphTypeAlteration::DropNodeType(
-                    nt.name().to_string(),
-                ));
-            }
-            for et in &edge_types {
-                alterations.push(gql::GraphTypeAlteration::DropEdgeType(
-                    et.name().to_string(),
-                ));
-            }
+            let mut written = self.parse_inline_graph_type_body()?;
+            written.retain(|t| !t.is_end);
+            let (nodes, edges) = gql::element_type_names(written.iter().map(|t| &t.element));
+            let nodes = nodes
+                .into_iter()
+                .map(gql::GraphTypeAlteration::DropNodeType);
+            let edges = edges
+                .into_iter()
+                .map(gql::GraphTypeAlteration::DropEdgeType);
             Ok(Some(Statement::Schema(
                 gql::SchemaStatement::AlterGraphType(gql::AlterGraphTypeStatement {
                     name: "__current__".to_string(),
-                    alterations,
+                    inline_types: Vec::new(),
+                    alterations: nodes.chain(edges).collect(),
                     span: None,
                 }),
             )))
@@ -2871,25 +2903,20 @@ impl<'a> Parser<'a> {
     /// - `(:Label)` for a node type without properties
     ///
     /// Property types support both `prop TYPE` (GQL) and `prop :: TYPE` (Neo4j) syntax.
-    fn parse_inline_graph_type_body(
-        &mut self,
-    ) -> Result<(
-        Vec<crate::query::schema::InlineElementType>,
-        Vec<crate::query::schema::InlineElementType>,
-    )> {
-        use crate::query::schema::InlineElementType;
-
+    fn parse_inline_graph_type_body(&mut self) -> Result<Vec<WrittenType>> {
         self.expect(TokenKind::LBrace)?;
 
-        let mut node_types = Vec::new();
-        let mut edge_types = Vec::new();
-
+        let mut types = Vec::new();
         while self.current.kind != TokenKind::RBrace && self.current.kind != TokenKind::Eof {
             // Each element starts with a node pattern: (...)
-            let element = self.parse_inline_type_element()?;
-            match element {
-                InlineElementType::Node { .. } => node_types.push(element),
-                InlineElementType::Edge { .. } => edge_types.push(element),
+            let node = self.parse_inline_node_type()?;
+            if matches!(
+                self.current.kind,
+                TokenKind::Minus | TokenKind::LeftArrow | TokenKind::DoubleDash
+            ) {
+                types.extend(self.parse_inline_edge_type(node)?);
+            } else {
+                types.push(node);
             }
 
             // Optional comma between elements
@@ -2899,124 +2926,83 @@ impl<'a> Parser<'a> {
         }
 
         self.expect(TokenKind::RBrace)?;
-        Ok((node_types, edge_types))
+        Ok(types)
     }
 
-    /// Parses a single inline type element.
-    ///
-    /// Starting from `(`, determines whether it is a node type or an edge type
-    /// by looking for a following `-[` pattern.
-    fn parse_inline_type_element(&mut self) -> Result<crate::query::schema::InlineElementType> {
-        use crate::query::schema::InlineElementType;
-
+    /// Parses a node pattern of a graph type body: `(:Label)` or
+    /// `(:Label { prop TYPE [NOT NULL], ... })`.
+    fn parse_inline_node_type(&mut self) -> Result<WrittenType> {
         self.expect(TokenKind::LParen)?;
-
-        // Parse the node label: :Label
         self.expect(TokenKind::Colon)?;
-        let label = self.expect_schema_name()?;
-
-        // Parse optional properties: { prop TYPE [NOT NULL], ... }
-        let properties = if self.current.kind == TokenKind::LBrace {
+        let name = self.expect_schema_name()?;
+        let stated = self.current.kind == TokenKind::LBrace;
+        let properties = if stated {
             self.parse_inline_property_defs()?
         } else {
             Vec::new()
         };
-
         self.expect(TokenKind::RParen)?;
-
-        // Check if this is an edge pattern: (...)-[:TYPE]->(...) or (...)<-[:TYPE]-(...)
-        if self.current.kind == TokenKind::Minus
-            || self.current.kind == TokenKind::Arrow
-            || self.current.kind == TokenKind::LeftArrow
-            || self.current.kind == TokenKind::DoubleDash
-        {
-            // This node is the source of an edge type
-            let source_label = label;
-            let source_props = properties;
-
-            // Parse the edge direction and type
-            self.parse_inline_edge_type(source_label, source_props)
-        } else {
-            // Stand-alone node type
-            Ok(InlineElementType::Node {
-                name: label,
+        Ok(WrittenType {
+            element: InlineElementType::Node {
+                name,
                 properties,
                 key_labels: Vec::new(),
                 is_reference: false,
-            })
-        }
+            },
+            stated,
+            is_end: false,
+        })
     }
 
-    /// Parses an inline edge type pattern after the source node has been parsed.
-    ///
-    /// Handles: `(...)-[:TYPE { props }]->(:Dst)` and `(...)<-[:TYPE { props }]-(:Dst)`
-    fn parse_inline_edge_type(
-        &mut self,
-        source_label: String,
-        _source_props: Vec<crate::query::schema::PropertyDefinition>,
-    ) -> Result<crate::query::schema::InlineElementType> {
-        use crate::query::schema::InlineElementType;
-
-        // Determine direction and consume leading arrow part
-        let (is_outgoing, _is_undirected) = match self.current.kind {
-            TokenKind::Minus => {
-                // - followed by [ => outgoing: -[:TYPE]-> or undirected: -[:TYPE]-
-                self.advance(); // consume -
-                (true, false)
-            }
-            TokenKind::LeftArrow => {
-                // <- is incoming: <-[:TYPE]-
-                self.advance(); // consume <-
-                (false, false)
-            }
-            TokenKind::DoubleDash => {
-                // -- undirected (edge without brackets)
-                self.advance();
-                (true, true)
-            }
-            _ => return Err(self.error("Expected edge pattern (-, <-, or --)")),
-        };
+    /// Parses the edge pattern after its first node, `first`: what
+    /// `(...)-[:TYPE { props }]->(...)`, `(...)<-[:TYPE]-(...)` or the
+    /// undirected `(...)-[:TYPE]-(...)` declares, as GQL reads them. That is
+    /// its two node types, then the edge type.
+    fn parse_inline_edge_type(&mut self, mut first: WrittenType) -> Result<[WrittenType; 3]> {
+        let incoming = self.current.kind == TokenKind::LeftArrow;
+        self.advance(); // consume -, <- or --
 
         // Parse edge type: [:TYPE { props }]
         self.expect(TokenKind::LBracket)?;
         self.expect(TokenKind::Colon)?;
-        let edge_label = self.expect_schema_name()?;
-
-        let edge_props = if self.current.kind == TokenKind::LBrace {
+        let name = self.expect_schema_name()?;
+        let stated = self.current.kind == TokenKind::LBrace;
+        let properties = if stated {
             self.parse_inline_property_defs()?
         } else {
             Vec::new()
         };
-
         self.expect(TokenKind::RBracket)?;
 
-        // Consume trailing arrow
-        if self.current.kind == TokenKind::Arrow {
-            self.advance(); // consume ->
-        } else if self.current.kind == TokenKind::Minus {
-            self.advance(); // consume - (undirected or incoming closing)
+        // Consume trailing arrow: `-` closes an incoming or an undirected edge.
+        let undirected = !incoming && self.current.kind == TokenKind::Minus;
+        if matches!(self.current.kind, TokenKind::Arrow | TokenKind::Minus) {
+            self.advance();
         }
 
-        // Parse target node: (:Label)
-        self.expect(TokenKind::LParen)?;
-        self.expect(TokenKind::Colon)?;
-        let target_label = self.expect_schema_name()?;
-        self.expect(TokenKind::RParen)?;
-
-        let (src_types, tgt_types) = if is_outgoing {
-            (vec![source_label], vec![target_label])
-        } else {
-            (vec![target_label], vec![source_label])
+        let mut second = self.parse_inline_node_type()?;
+        (first.is_end, second.is_end) = (true, true);
+        let mut source_node_types = vec![first.element.name().to_string()];
+        let mut target_node_types = vec![second.element.name().to_string()];
+        if undirected {
+            source_node_types.append(&mut target_node_types);
+            target_node_types.clone_from(&source_node_types);
+        } else if incoming {
+            std::mem::swap(&mut source_node_types, &mut target_node_types);
+        }
+        let edge = WrittenType {
+            element: InlineElementType::Edge {
+                name,
+                properties,
+                key_labels: Vec::new(),
+                source_node_types,
+                target_node_types,
+                is_reference: false,
+            },
+            stated,
+            is_end: false,
         };
-
-        Ok(InlineElementType::Edge {
-            name: edge_label,
-            properties: edge_props,
-            key_labels: Vec::new(),
-            source_node_types: src_types,
-            target_node_types: tgt_types,
-            is_reference: false,
-        })
+        Ok([first, second, edge])
     }
 
     /// Reads the same scalar, temporal and nested list property types as GQL,
@@ -3134,6 +3120,12 @@ impl<'a> Parser<'a> {
     }
 
     fn error(&self, message: &str) -> grafeo_common::utils::error::Error {
+        // The lexer's error token of a comment without its end.
+        let message = if self.current.text.starts_with("/*") {
+            "The comment is not closed: '*/' is missing"
+        } else {
+            message
+        };
         QueryError::new(QueryErrorKind::Syntax, format!("[Cypher] {message}"))
             .with_span(self.current.span)
             .with_source(self.source.to_string())
@@ -3196,6 +3188,15 @@ fn index_option_value(expression: Expression) -> IndexOptionValue {
             IndexOptionValue::List(items.into_iter().map(index_option_value).collect())
         }
         _ => IndexOptionValue::Other,
+    }
+}
+
+/// The digits of the integer literal `text` and their radix.
+fn integer_digits(text: &str) -> (&str, u32) {
+    match text.get(..2) {
+        Some("0x" | "0X") => (&text[2..], 16),
+        Some("0o" | "0O") => (&text[2..], 8),
+        _ => (text, 10),
     }
 }
 
@@ -3600,6 +3601,68 @@ mod tests {
         }
     }
 
+    /// Reported by weeksie in #881.
+    #[test]
+    fn a_relationship_needs_the_end_of_its_arrow() {
+        for pattern in [
+            "(a)-[r](b)",
+            "(a)-[](b)",
+            "(a)-[:KNOWS] (b)",
+            "(a)-[r:KNOWS*1..2 {since: 2020}](b)",
+            "(a)-[r]->(b)-[s](c)",
+            "p = (a)-[r](b)",
+        ] {
+            for query in [
+                format!("MATCH {pattern} RETURN a"),
+                format!("OPTIONAL MATCH {pattern} RETURN a"),
+                format!("MATCH (a) WHERE EXISTS {{ MATCH {pattern} }} RETURN a"),
+                format!("MERGE {pattern} RETURN a"),
+                format!("CREATE {pattern}"),
+            ] {
+                let message = parse_error_message(&query);
+                assert!(
+                    message.contains("Expected '-' or '->' after the relationship's ']'"),
+                    "{query}: {message}"
+                );
+            }
+        }
+        for arrow in [
+            "-[r]-", "-[r]->", "<-[r]-", "<-[r]->", "--", "-->", "<--", "<-->",
+        ] {
+            let query = format!("MATCH (a){arrow}(b) RETURN a");
+            assert!(Parser::new(&query).parse().is_ok(), "{query}");
+        }
+    }
+
+    /// Reported by weeksie in #881.
+    #[test]
+    fn a_comment_that_is_not_closed_is_a_syntax_error() {
+        for query in [
+            "MATCH (a:Person) RETURN a.name /* LIMIT 1",
+            "MATCH (a:Person) RETURN a.name; /* the end",
+            "MATCH (a:Person) RETURN a.name /*/ LIMIT 1",
+            "MATCH (a:Person) /* RETURN a.name",
+            "MATCH (a:Person) WHERE a.age > /* 30 RETURN a.name",
+            "MATCH (a:Person) DETACH DELETE a /* WHERE a.age > 30",
+            "/* MATCH (a:Person) RETURN a.name",
+        ] {
+            let message = parse_error_message(query);
+            assert!(
+                message.contains("The comment is not closed"),
+                "{query}: {message}"
+            );
+        }
+        for query in [
+            "MATCH (a:Person) RETURN a.name /* LIMIT 1 */",
+            "/**/ MATCH (a:Person) /* a\nb */ RETURN a.name /* c */ ; /* d */",
+            "RETURN '/* text' AS t",
+            "RETURN 1 AS `/* name`",
+            "RETURN 1 AS x // /* one line",
+        ] {
+            assert!(Parser::new(query).parse().is_ok(), "{query}");
+        }
+    }
+
     #[test]
     fn test_parse_undirected_edge() {
         let stmt = parse_ok("MATCH (a)-[:KNOWS]-(b) RETURN a, b");
@@ -3637,6 +3700,23 @@ mod tests {
         for (query, min, max) in [
             ("MATCH (a)-[:KNOWS*3..1]->(b) RETURN b", Some(3), Some(1)),
             ("MATCH (a)-[*..0]->(b) RETURN b", None, Some(0)),
+            // A length is an integer literal like any other
+            ("MATCH (a)-[*0x2]->(b) RETURN b", Some(2), Some(2)),
+            ("MATCH (a)-[*0X1..0xA]->(b) RETURN b", Some(1), Some(10)),
+            ("MATCH (a)-[*0o10..]->(b) RETURN b", Some(8), None),
+            (
+                "MATCH (a)-[*4294967295]->(b) RETURN b",
+                Some(u32::MAX),
+                Some(u32::MAX),
+            ),
+            // No path is that long, so the upper bound is none
+            ("MATCH (a)-[*2..4294967296]->(b) RETURN b", Some(2), None),
+            ("MATCH (a)-[*..0x100000000]->(b) RETURN b", None, None),
+            (
+                "MATCH (a)-[*..99999999999999999999999]->(b) RETURN b",
+                None,
+                None,
+            ),
         ] {
             let Statement::Query(Query { clauses, .. }) = parse_ok(query) else {
                 panic!("{query}: expected a query");
@@ -3649,6 +3729,27 @@ mod tests {
             };
             let length = path.chain[0].length.as_ref().unwrap();
             assert_eq!((length.min, length.max), (min, max), "{query}");
+        }
+    }
+
+    /// A lower bound that is too large was read as 1, and one that is no number too.
+    #[test]
+    fn a_length_that_is_too_large_or_no_number_is_an_error() {
+        for (length, says) in [
+            ("4294967296", "The path length 4294967296 is too large"),
+            ("4294967296..", "The path length 4294967296 is too large"),
+            (
+                "4294967296..4294967297",
+                "The path length 4294967296 is too large",
+            ),
+            ("0x100000000", "The path length 0x100000000 is too large"),
+            ("99999999999999999999999", "is too large"),
+            ("0x", "Invalid integer literal: '0x'"),
+            ("1..0o", "Invalid integer literal: '0o'"),
+        ] {
+            let query = format!("MATCH (a)-[*{length}]->(b) RETURN b");
+            let error = Parser::new(&query).parse().expect_err(&query).to_string();
+            assert!(error.contains(says), "{query}: {error}");
         }
     }
 
@@ -5189,10 +5290,12 @@ mod tests {
         if let Statement::Schema(SchemaStatement::CreateGraphType(create)) = stmt {
             assert_eq!(create.name, "__current__");
             assert!(create.or_replace);
-            // Should have one edge type (no separate node types extracted from patterns)
-            assert_eq!(create.inline_types.len(), 1);
+            // Each end of the pattern, then its edge type; a name is listed once.
+            assert_eq!(create.node_types, ["Person"]);
+            assert_eq!(create.edge_types, ["KNOWS"]);
+            assert_eq!(create.inline_types.len(), 3);
             assert!(matches!(
-                &create.inline_types[0],
+                &create.inline_types[2],
                 InlineElementType::Edge {
                     name,
                     source_node_types,
@@ -5216,15 +5319,12 @@ mod tests {
         );
         if let Statement::Schema(SchemaStatement::CreateGraphType(create)) = stmt {
             assert_eq!(create.name, "__current__");
-            assert_eq!(create.inline_types.len(), 2);
-            // First is a node type
-            assert!(
-                matches!(&create.inline_types[0], InlineElementType::Node { name, .. } if name == "Person")
-            );
-            // Second is an edge type
-            assert!(
-                matches!(&create.inline_types[1], InlineElementType::Edge { name, .. } if name == "KNOWS")
-            );
+            let names: Vec<_> = create.inline_types.iter().map(|t| t.name()).collect();
+            assert_eq!(names, ["Person", "Person", "Person", "KNOWS"]);
+            assert!(matches!(
+                &create.inline_types[0],
+                InlineElementType::Node { properties, .. } if properties.len() == 1
+            ));
         } else {
             panic!("Expected Schema(CreateGraphType), got {stmt:?}");
         }
@@ -5355,10 +5455,10 @@ mod tests {
             "ALTER CURRENT GRAPH TYPE SET { (:Person)-[:KNOWS { since INTEGER }]->(:Person) }",
         );
         if let Statement::Schema(SchemaStatement::CreateGraphType(create)) = stmt {
-            assert_eq!(create.inline_types.len(), 1);
+            assert_eq!(create.inline_types.len(), 3);
             if let InlineElementType::Edge {
                 name, properties, ..
-            } = &create.inline_types[0]
+            } = &create.inline_types[2]
             {
                 assert_eq!(name, "KNOWS");
                 assert_eq!(properties.len(), 1);
@@ -5528,7 +5628,7 @@ mod tests {
         );
         assert_eq!(
             scope_of("MATCH (a) CALL (*) { RETURN 1 AS x } RETURN x"),
-            names(&["*"])
+            names(&[grafeo_common::types::STAR])
         );
         assert_eq!(
             scope_of("MATCH (a) CALL () { RETURN 1 AS x } RETURN x"),

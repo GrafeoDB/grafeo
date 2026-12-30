@@ -597,7 +597,7 @@ A property column's Arrow type follows its values, and so does `result.to_arrow(
 | lists | `list<...>` of the elements' type, also nested | `list` |
 | maps | `struct` with one field per key that any map in the column has | `dict`; a key a map lacks is `None` with pyarrow and polars, absent without pyarrow |
 | durations | `struct<months: int64, days: int64, nanos: int64>` | `{"months": ..., "days": ..., "nanos": ...}` |
-| vectors | `fixed_size_list<float>` | `list` of floats |
+| vectors | `fixed_size_list<float>`; beside lists, or vectors of another length, `list<double>` | `list` of floats |
 
 A null is null at every level. Values of different types in one column, or in one list, are written as text (`utf8`), except integers and floats together, which are floats.
 
@@ -1222,6 +1222,8 @@ usage = db.memory_usage()
 print(f"Total: {usage['total_bytes']} bytes")
 print(f"Store: {usage['store']['total_bytes']} bytes")
 ```
+
+Each text and vector index in `indexes` has an `item_count`. For an index not searched since the database was opened, it is the number at the first `memory_usage()` call and may be older than the last writes; that first call reads the property of a text index from the file.
 
 ### schema()
 

@@ -1,0 +1,50 @@
+# r:KNOWS tests the type of an edge, in a WHERE, as a result and before a write (#875).
+# Reported by weeksie in #875.
+
+meta:
+  language: cypher
+  model: lpg
+  requires: [cypher]
+  section: regression
+  title: "Label test of an edge"
+  dataset: empty
+
+tests:
+
+  - name: in_a_where
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH ()-[r]->(b) WHERE r:KNOWS RETURN b.name AS name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: as_a_result
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (a)-[:LIKES]->(b)"
+    query: "MATCH ()-[r]->() RETURN type(r) AS t, r:KNOWS AS v"
+    expect:
+      rows:
+        - [KNOWS, true]
+        - [LIKES, false]
+
+  - name: delete_after_a_not_of_it
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (a)-[:LIKES]->(b)"
+    statements:
+      - "MATCH ()-[r]->() WHERE NOT r:KNOWS DELETE r"
+      - "MATCH ()-[r]->() RETURN type(r) AS t"
+    expect:
+      rows:
+        - [KNOWS]
+
+  - name: set_of_a_case_over_it
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (a)-[:LIKES]->(b)"
+    statements:
+      - "MATCH ()-[r]->() SET r.kind = CASE WHEN r:KNOWS THEN 'friend' ELSE 'other' END"
+      - "MATCH ()-[r]->() RETURN type(r) AS t, r.kind AS kind"
+    expect:
+      rows:
+        - [KNOWS, friend]
+        - [LIKES, other]

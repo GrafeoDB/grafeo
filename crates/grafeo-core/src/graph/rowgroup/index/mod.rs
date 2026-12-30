@@ -46,6 +46,7 @@ pub mod saved;
 mod slots;
 #[cfg(feature = "text-index")]
 mod text;
+mod value_key;
 #[cfg(feature = "vector-index")]
 mod vector;
 
@@ -78,11 +79,14 @@ use smallvec::SmallVec;
 
 pub(super) use self::property::MaybeEqual;
 use self::property::PropertyIndex;
+use self::value_key::IndexKey;
 use super::lock::Held;
 use super::residency::Missing;
 use super::{
     Inner, NodeGroup, PENDING, READ_RELOADS, ROWS_PER_GROUP, Read, RowGroupStore, Touched,
 };
+use crate::execution::operators::value_utils::holds_vector;
+use crate::graph::property_filter::is_other_form;
 
 /// The property index on one label of a key.
 #[derive(Debug)]
@@ -393,12 +397,6 @@ pub struct IndexSearch<'a> {
     pub allowed: Option<&'a std::collections::HashSet<NodeId>>,
 }
 
-/// Whether `value` is the value `wanted` holds, as the property index tells
-/// values apart.
-fn same(value: &Value, wanted: &HashableValue) -> bool {
-    HashableValue::new(value.clone()) == *wanted
-}
-
 /// Keeps the candidates `keep` accepts, in order and in place, as `retain`
 /// does: a lookup allocates no second list. Stops at the first part on file.
 fn retain_found(
@@ -419,21 +417,21 @@ fn retain_found(
 
 impl Inner {
     /// Whether a version of row `row`'s value of key `key`, the newest or
-    /// one a chain keeps, holds `value`.
+    /// one a chain keeps, has the index key `value`.
     fn holds(
         group: &NodeGroup,
         row: usize,
         key: u32,
-        value: &HashableValue,
+        value: &IndexKey,
     ) -> std::result::Result<bool, Missing> {
         Ok(group
             .columns
             .get(key, row)?
-            .is_some_and(|newest| same(&newest, value))
+            .is_some_and(|newest| value.is_of(&newest))
             || group
                 .columns
                 .kept(key, row)
-                .any(|(_, kept)| kept.as_ref().is_some_and(|kept| same(kept, value))))
+                .any(|(_, kept)| kept.as_ref().is_some_and(|kept| value.is_of(kept))))
     }
 
     /// Brings the indexes in line with a write of node `raw`'s value of key
@@ -453,10 +451,10 @@ impl Inner {
         let id = NodeId::new(raw);
         if let Some(index) = self.indexes.property.get(name.as_str()) {
             if let Some(newest) = group.columns.get(key, row)? {
-                index.insert(HashableValue::new(newest), id);
+                index.insert(IndexKey::new(newest), id);
             }
             if let Some(replaced) = replaced {
-                let replaced = HashableValue::new(replaced.clone());
+                let replaced = IndexKey::new(replaced.clone());
                 if !Self::holds(group, row, key, &replaced)? {
                     index.remove(&replaced, id);
                 }
@@ -472,10 +470,10 @@ impl Inner {
                     continue;
                 }
                 if let Some(newest) = group.columns.get(key, row)? {
-                    entry.index.insert(HashableValue::new(newest), id);
+                    entry.index.insert(IndexKey::new(newest), id);
                 }
                 if let Some(replaced) = replaced {
-                    let replaced = HashableValue::new(replaced.clone());
+                    let replaced = IndexKey::new(replaced.clone());
                     if !Self::holds(group, row, key, &replaced)? {
                         entry.index.remove(&replaced, id);
                     }
@@ -484,7 +482,7 @@ impl Inner {
         }
         #[cfg(any(feature = "text-index", feature = "vector-index"))]
         if self.indexes.searches() {
-            self.sync_searches(raw, Some(name.as_str()), None, true)?;
+            self.sync_searches(raw, Some(name.as_str()), None, true, replaced)?;
         }
         Ok(())
     }
@@ -570,11 +568,11 @@ impl Inner {
                 }
                 if self.has_newest_label(group, row, entry)? {
                     for value in Self::every_value(group, row, key)? {
-                        entry.index.insert(HashableValue::new(value), id);
+                        entry.index.insert(IndexKey::new(value), id);
                     }
                 } else if !self.had_label(group, row, entry, |_| true) {
                     for value in Self::every_value(group, row, key)? {
-                        entry.index.remove(&HashableValue::new(value), id);
+                        entry.index.remove(&IndexKey::new(value), id);
                     }
                 }
             }
@@ -593,7 +591,7 @@ impl Inner {
         }
         #[cfg(any(feature = "text-index", feature = "vector-index"))]
         if self.indexes.searches() {
-            self.sync_searches(raw, None, label, false)?;
+            self.sync_searches(raw, None, label, false, None)?;
         }
         Ok(())
     }
@@ -613,7 +611,7 @@ impl Inner {
                 .transpose()?
                 .flatten()
             {
-                index.insert(HashableValue::new(value), id);
+                index.insert(IndexKey::new(value), id);
             }
         }
         for (name, on_label) in &self.indexes.on_label {
@@ -635,12 +633,12 @@ impl Inner {
                 let Some(value) = &value else {
                     break; // no value of the key: nothing to index
                 };
-                entry.index.insert(HashableValue::new(value.clone()), id);
+                entry.index.insert(IndexKey::new(value.clone()), id);
             }
         }
         #[cfg(any(feature = "text-index", feature = "vector-index"))]
         if self.indexes.searches() {
-            self.sync_searches(raw, None, None, true)?;
+            self.sync_searches(raw, None, None, true, None)?;
         }
         Ok(())
     }
@@ -668,7 +666,7 @@ impl Inner {
                 .kept(key, row)
                 .filter_map(|(_, kept)| kept.clone());
             for value in group.columns.get(key, row)?.into_iter().chain(kept) {
-                index.remove(&HashableValue::new(value), id);
+                index.remove(&IndexKey::new(value), id);
             }
         }
         for (name, on_label) in &self.indexes.on_label {
@@ -676,14 +674,14 @@ impl Inner {
                 continue;
             };
             for value in Self::every_value(group, row, key)? {
-                let value = HashableValue::new(value);
+                let value = IndexKey::new(value);
                 for entry in on_label {
                     entry.index.remove(&value, id);
                 }
             }
         }
         #[cfg(feature = "text-index")]
-        self.unindex_text(id);
+        self.unindex_text(raw)?;
         #[cfg(feature = "vector-index")]
         self.unindex_vectors(id);
         Ok(())
@@ -722,7 +720,7 @@ impl Inner {
                 continue;
             };
             for value in values(key)? {
-                index.remove(&HashableValue::new(value), id);
+                index.remove(&IndexKey::new(value), id);
             }
         }
         for (name, on_label) in &self.indexes.on_label {
@@ -730,7 +728,7 @@ impl Inner {
                 continue;
             };
             for value in values(key)? {
-                let value = HashableValue::new(value);
+                let value = IndexKey::new(value);
                 for entry in on_label {
                     entry.index.remove(&value, id);
                 }
@@ -744,7 +742,8 @@ impl Inner {
     /// Brings the text and vector indexes in line with node `raw`: those on
     /// key `key` (`None`: any) and of label `label` (`None`: any).
     /// `value_changed` makes an index that holds the node take
-    /// its newest value again.
+    /// its newest value again; a write of one value names the one it
+    /// `replaced`.
     #[cfg(any(feature = "text-index", feature = "vector-index"))]
     fn sync_searches(
         &self,
@@ -752,9 +751,12 @@ impl Inner {
         key: Option<&str>,
         label: Option<&str>,
         value_changed: bool,
+        replaced: Option<&Value>,
     ) -> Result<(), Missing> {
         #[cfg(feature = "text-index")]
-        self.sync_text(raw, key, label, value_changed)?;
+        self.sync_text(raw, key, label, value_changed, replaced)?;
+        #[cfg(not(feature = "text-index"))]
+        let _ = replaced;
         #[cfg(feature = "vector-index")]
         self.sync_vectors(raw, key, label, value_changed)?;
         Ok(())
@@ -771,6 +773,7 @@ impl Inner {
         if self.indexes.kept_text().next().is_none() {
             return;
         }
+        let mut deleted = Vec::new();
         for (number, group) in groups
             .iter()
             .filter_map(|number| Some((number, self.node_group(*number)?)))
@@ -782,9 +785,11 @@ impl Inner {
                 .into_iter()
                 .flat_map(|versions| versions.deleted_by(horizon))
             {
-                self.unindex_text(NodeId::new(number * ROWS_PER_GROUP + row as u64));
+                deleted.push(NodeId::new(number * ROWS_PER_GROUP + row as u64));
             }
         }
+        deleted.sort_unstable();
+        self.unindex_texts(&deleted);
     }
 
     /// Takes out what no reader at `horizon` or later can find any more,
@@ -849,14 +854,14 @@ impl Inner {
                     let Some(value) = value else {
                         continue;
                     };
-                    let value = HashableValue::new(value.clone());
+                    let value = IndexKey::new(value.clone());
                     if stamp & PENDING == 0 && stamp <= horizon {
                         dropped.push(value);
                     } else {
                         kept.push(value);
                     }
                 }
-                let newest = group.columns.get(*key, row)?.map(HashableValue::new);
+                let newest = group.columns.get(*key, row)?.map(IndexKey::new);
                 let id = NodeId::new(base + row as u64);
                 for value in dropped {
                     if newest.as_ref() != Some(&value) && !kept.contains(&value) {
@@ -898,7 +903,7 @@ impl Inner {
                         && !self.had_label(group, row, entry, past_the_horizon)
                     {
                         for value in Self::every_value(group, row, key)? {
-                            entry.index.remove(&HashableValue::new(value), id);
+                            entry.index.remove(&IndexKey::new(value), id);
                         }
                     }
                 }
@@ -921,9 +926,10 @@ impl Inner {
             .is_some_and(|index| index.candidates_within(value, limit))
     }
 
-    /// The nodes `read` sees whose `property` is `value`, through the index
-    /// on the key: the candidates the index holds for the value, each read
-    /// again at the view. `None` without an index on the key.
+    /// The nodes `read` sees whose `property` is `value` in either form, with
+    /// lists or with the vectors they equal, through the index on the key: the
+    /// candidates the index holds for each, read again at the view. `None`
+    /// without an index on the key.
     pub(super) fn indexed_equal_at(
         &self,
         property: &str,
@@ -933,12 +939,14 @@ impl Inner {
         let Some(index) = self.indexes.serving(&[], property) else {
             return Ok(None);
         };
-        let wanted = HashableValue::new(value.clone());
-        let mut found = index.nodes(&wanted);
+        let mut found = index.nodes(&IndexKey::new(value.clone()));
+        let has_vector = holds_vector(value);
         retain_found(&mut found, |id| {
             Ok(self
                 .node_value_at(id.as_u64(), property, read)?
-                .is_some_and(|seen| same(&seen, &wanted)))
+                .is_some_and(|seen| {
+                    HashableValue::same(&seen, value) || is_other_form(&seen, value, has_vector)
+                }))
         })?;
         found.sort_unstable();
         Ok(Some(found))
@@ -957,7 +965,7 @@ impl Inner {
             .iter()
             .filter_map(|(key, value)| {
                 let index = self.indexes.serving(labels, key)?;
-                Some(index.nodes(&HashableValue::new(value.clone())))
+                Some(index.nodes(&IndexKey::new(value.clone())))
             })
             .min_by_key(Vec::len)
         else {
@@ -1258,7 +1266,7 @@ impl Inner {
          -> Result<(), Missing> {
             let node = NodeId::new(number * ROWS_PER_GROUP + row as u64);
             for value in Self::every_value(group, row, key)? {
-                index.insert(HashableValue::new(value), node);
+                index.insert(IndexKey::new(value), node);
             }
             Ok(())
         };

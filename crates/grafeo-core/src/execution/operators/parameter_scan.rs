@@ -100,6 +100,13 @@ impl Operator for ParameterScanOperator {
             return Ok(None);
         };
 
+        // A row without columns is a row too, which a chunk built of its columns would not count
+        if values.is_empty() {
+            let mut chunk = DataChunk::with_capacity(&[], 1);
+            chunk.set_count(1);
+            return Ok(Some(chunk));
+        }
+
         // Build a single-row DataChunk with one column per parameter, in the
         // type of the column it comes from.
         let columns: Vec<ValueVector> = values
@@ -112,10 +119,6 @@ impl Operator for ParameterScanOperator {
                 col
             })
             .collect();
-
-        if columns.is_empty() {
-            return Ok(None);
-        }
 
         Ok(Some(DataChunk::new(columns)))
     }
@@ -208,6 +211,23 @@ mod tests {
         first.reset();
         let chunk = first.next().unwrap().expect("a rescan emits the row again");
         assert_eq!(chunk.column(0).unwrap().get_value(0), Some(Value::Int64(7)));
+    }
+
+    /// A row without a column is still a row: the inner plan runs for it.
+    #[test]
+    fn a_row_without_columns_is_read_once() {
+        let state = Arc::new(ParameterState::new(Vec::new()));
+        let mut op = ParameterScanOperator::new(Arc::clone(&state));
+        assert!(op.next().unwrap().is_none(), "no row was set");
+        op.reset();
+
+        state.set_values(Vec::new());
+        for _ in 0..2 {
+            let chunk = op.next().unwrap().expect("the row without columns");
+            assert_eq!((chunk.row_count(), chunk.num_columns()), (1, 0));
+            assert!(op.next().unwrap().is_none());
+            op.reset();
+        }
     }
 
     #[test]

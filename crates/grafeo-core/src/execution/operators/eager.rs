@@ -6,9 +6,11 @@ use grafeo_common::types::Value;
 
 use super::{DataChunk, Operator, OperatorResult};
 use crate::execution::chunk::DataChunkBuilder;
+use crate::execution::packer::ChunkPacker;
 
 /// Reads its whole input before it returns the first chunk, then returns the
-/// input's chunks unchanged, in order.
+/// input's rows in order, those of sparse chunks together (see
+/// [`ChunkPacker`]).
 ///
 /// Placed above a writing input, it lets what reads the store above it see
 /// all of what the input writes, as clause-at-a-time semantics ask: in
@@ -18,7 +20,7 @@ use crate::execution::chunk::DataChunkBuilder;
 /// wrote.
 pub struct EagerOperator {
     input: Box<dyn Operator>,
-    /// The input's chunks, once it is read.
+    /// The input's rows, once it is read.
     chunks: Option<VecDeque<DataChunk>>,
     /// What it holds under the statement's memory, captured at construction
     /// (see [`capture`](crate::execution::memory::capture)); it counts nothing
@@ -53,8 +55,8 @@ impl Operator for EagerOperator {
     fn next(&mut self) -> OperatorResult {
         if self.chunks.is_none() {
             let mut chunks = VecDeque::new();
-            while let Some(chunk) = self.input.next()? {
-                crate::execution::deadline::check()?;
+            let mut packer = ChunkPacker::default();
+            while let Some(chunk) = packer.next(self.input.as_mut())? {
                 // Each chunk it keeps, against the statement's memory.
                 self.memory
                     .add_with(|| crate::execution::memory::chunk_bytes(&chunk))?;
@@ -141,13 +143,20 @@ impl Operator for OneRowAtATimeOperator {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use grafeo_common::types::{LogicalType, Value};
+    use grafeo_common::types::{LogicalType, ReadView, Value};
 
     use super::*;
     use crate::execution::chunk::DataChunkBuilder;
+    use crate::execution::operators::{
+        ExpressionPredicate, FilterExpression, NodeSeekOperator, ParameterScanOperator,
+        ParameterState, SeekKey, UnwindOperator,
+    };
+    use crate::graph::GraphStore;
+    use crate::graph::rowgroup::RowGroupStore;
 
     /// An input that "writes" one unit per chunk it returns: three chunks of
     /// one row each, holding 1, 2 and 3.
@@ -226,5 +235,62 @@ mod tests {
             "a reset reads the input again"
         );
         assert_eq!(eager.name(), "Eager");
+    }
+
+    /// Under a write, an UNWIND and a seek over it give their rows one per
+    /// chunk. The step keeps them in one chunk, in order: a chunk per row
+    /// costs far more memory than the rows.
+    #[test]
+    fn the_rows_of_an_unwind_and_of_a_seek_are_kept_in_one_chunk() {
+        let store = Arc::new(RowGroupStore::new());
+        let nodes: Vec<_> = (0..100).map(|_| store.create_node(&["Person"])).collect();
+        let ids: Vec<Value> = nodes
+            .iter()
+            .map(|node| Value::Int64(node.as_u64().cast_signed()))
+            .collect();
+        let unwind = || {
+            let list = Arc::new(ParameterState::new(vec!["ids".to_string()]));
+            list.set_values(vec![Value::List(ids.clone().into())]);
+            UnwindOperator::new(
+                Box::new(ParameterScanOperator::new(list)),
+                0,
+                "x".to_string(),
+                vec![LogicalType::Any, LogicalType::Any],
+                false,
+                false,
+            )
+            .without_the_list()
+            .row_at_a_time()
+        };
+        let seek = || {
+            let store = Arc::clone(&store) as Arc<dyn GraphStore>;
+            let view = ReadView::latest();
+            let key = ExpressionPredicate::new(
+                FilterExpression::Variable("x".to_string()),
+                HashMap::from([("x".to_string(), 1)]),
+                Arc::clone(&store),
+                view,
+            );
+            NodeSeekOperator::new(store, Box::new(unwind()), SeekKey::Id, key, None, view)
+        };
+        let chunks = |mut operator: Box<dyn Operator>| {
+            std::iter::from_fn(move || operator.next().unwrap()).collect::<Vec<_>>()
+        };
+        let sizes = |chunks: &[DataChunk]| -> Vec<usize> {
+            chunks.iter().map(DataChunk::row_count).collect()
+        };
+
+        assert_eq!(sizes(&chunks(Box::new(unwind()))), [1; 100]);
+        assert_eq!(sizes(&chunks(Box::new(seek()))), [1; 100]);
+
+        let kept = chunks(Box::new(EagerOperator::new(Box::new(unwind()))));
+        assert_eq!(sizes(&kept), [100], "the rows of the UNWIND");
+        let items = kept[0].column(1).unwrap();
+        assert!((0..100).all(|row| items.get_value(row).as_ref() == Some(&ids[row])));
+
+        let kept = chunks(Box::new(EagerOperator::new(Box::new(seek()))));
+        assert_eq!(sizes(&kept), [100], "the rows of the seek");
+        let found = kept[0].column(2).unwrap();
+        assert!((0..100).all(|row| found.get_node_id(row) == Some(nodes[row])));
     }
 }

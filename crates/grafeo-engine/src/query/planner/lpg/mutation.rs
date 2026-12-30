@@ -12,7 +12,10 @@ use super::{
 };
 use super::{CallProcedureOp, StaticResultOperator};
 use crate::query::plan::PatternClaim;
-use crate::query::plan::{Callee, PathMode, PathSelection, ShortestPathCondition};
+use crate::query::plan::{
+    Callee, PathMode, PathSelection, PatternElements, ShortestPathCondition,
+    collect_expression_variables,
+};
 use grafeo_common::utils::error::{QueryError, QueryErrorKind};
 use grafeo_core::execution::DataChunk;
 use grafeo_core::execution::operators::merge_claim::{ClaimDirection, ClaimSource};
@@ -20,6 +23,7 @@ use grafeo_core::execution::operators::{BuiltinFunction, FilterExpression, Volat
 use grafeo_core::execution::operators::{
     ExecutionPathMode, ExecutionPathSelection, ExecutionPathStep, JoinCondition, JoinedRowCondition,
 };
+use std::collections::HashSet;
 
 impl super::Planner {
     /// Plans a CREATE NODE operator (Gremlin `addV`, a GraphQL mutation): a
@@ -76,7 +80,7 @@ impl super::Planner {
         claim: Option<&PatternClaim>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let input = match input {
-            Some(input) => Some(self.plan_write_input(input)?),
+            Some(input) => Some(self.plan_write_input(input, Vec::new())?),
             None => None,
         };
         self.build_creation(input, elements, claim)
@@ -84,9 +88,7 @@ impl super::Planner {
 
     /// Builds the [`CreateOperator`] of `elements` over the planned `input`;
     /// a clause that starts the statement (no input) runs once, for a single
-    /// row. With a MERGE's `claim`, the elements' properties read the input
-    /// columns only (a MERGE pattern's values come from the row before it),
-    /// and the operator claims the pattern before it creates.
+    /// row. With a MERGE's `claim`, the operator claims the pattern it created.
     #[inline(never)]
     fn build_creation(
         &self,
@@ -113,15 +115,6 @@ impl super::Planner {
         // For a claim only: the step each element became, by element (a
         // plain CREATE fills nothing here).
         let mut element_steps: Vec<(usize, usize)> = Vec::new();
-        // How many columns the properties read: the input's only for a
-        // MERGE's create branch, else the row so far.
-        let readable = |columns: &[String]| {
-            if claim.is_some() {
-                input_width
-            } else {
-                columns.len()
-            }
-        };
         for (index, element) in elements.iter().enumerate() {
             match element {
                 CreateElement::Node {
@@ -137,8 +130,7 @@ impl super::Planner {
                     {
                         continue;
                     }
-                    let properties =
-                        self.row_property_sources(properties, &columns[..readable(&columns)])?;
+                    let properties = self.row_property_sources(properties, &columns)?;
                     positions.entry(variable.clone()).or_insert(columns.len());
                     columns.push(variable.clone());
                     if claim.is_some() {
@@ -155,8 +147,7 @@ impl super::Planner {
                 } => {
                     let from_column = column_of(&positions, from_variable, "Source")?;
                     let to_column = column_of(&positions, to_variable, "Target")?;
-                    let properties =
-                        self.row_property_sources(properties, &columns[..readable(&columns)])?;
+                    let properties = self.row_property_sources(properties, &columns)?;
                     if claim.is_some() {
                         element_steps.push((index, steps.len()));
                     }
@@ -185,8 +176,20 @@ impl super::Planner {
             .with_search_store(Arc::clone(&self.store))
             .with_session_context(self.session_context.clone());
         if let Some(claim) = claim {
-            let sources = claim_sources(claim, elements, &columns[..input_width], &element_steps)?;
-            operator = operator.with_claim(sources);
+            let input = &columns[..input_width];
+            let sources = claim_sources(claim, elements, input, &element_steps)?;
+            // The values that read an element the MERGE creates
+            let mut unclaimed = HashSet::new();
+            for &(element, step) in &element_steps {
+                for (place, (_, value)) in elements[element].properties().iter().enumerate() {
+                    let mut read = HashSet::new();
+                    let known = super::subquery::expression_names(value, &mut read);
+                    if !known || read.iter().any(|name| !input.contains(name)) {
+                        unclaimed.insert((step, place));
+                    }
+                }
+            }
+            operator = operator.with_claim(sources, unclaimed);
         }
         Ok((Box::new(operator), columns))
     }
@@ -203,7 +206,10 @@ impl super::Planner {
         let (input_op, columns) = if at_the_end {
             self.plan_operator(&delete.input)?
         } else {
-            self.plan_write_input_with(&delete.input, self.eager_step())?
+            self.plan_write_input(
+                &delete.input,
+                delete.variables.iter().map(String::as_str).collect(),
+            )?
         };
         let deleted = delete
             .variables
@@ -238,6 +244,8 @@ impl super::Planner {
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // An OPTIONAL MATCH that comes first matches from one empty row.
         let (left_op, left_columns) = self.plan_input(&left_join.left)?;
+        let elements = PatternElements::of(&left_join.right);
+        let left_op = self.check_elements(left_op, &left_columns, &elements, None)?;
         // After a write the right side reads the store as the write left it.
         let left_writes = super::after_write::right_side_runs_after_a_write(&left_join.left);
         #[cfg(any(feature = "gql", feature = "cypher"))]
@@ -256,6 +264,7 @@ impl super::Planner {
                 &std::collections::HashSet::new(),
             );
             if reads_earlier
+                || super::subquery::reads_before_it_binds(&left_join.right, Some(&left_vars))
                 || left_join
                     .condition
                     .as_ref()
@@ -285,10 +294,12 @@ impl super::Planner {
         // the left one).
         let residual = match &left_join.condition {
             Some(condition) => {
+                let row = [left_columns.as_slice(), &right_columns].concat();
+                self.check_names_beside_calls(condition, &row)?;
                 let filter_expr = self.convert_expression(condition)?;
                 let mut variable_columns: HashMap<String, usize> = HashMap::new();
-                for (i, name) in left_columns.iter().chain(&right_columns).enumerate() {
-                    variable_columns.entry(name.clone()).or_insert(i);
+                for (i, name) in row.into_iter().enumerate() {
+                    variable_columns.entry(name).or_insert(i);
                 }
                 let predicate = ExpressionPredicate::new(
                     filter_expr,
@@ -352,7 +363,7 @@ impl super::Planner {
             }),
             None => left_join.right.as_ref().clone(),
         };
-        let (inner, shared) = super::subquery::seed_with_row(&left_columns, inner)?;
+        let (inner, shared, made) = super::subquery::seed_with_row(&left_columns, inner)?;
         let state = if shared.is_empty() {
             None
         } else {
@@ -381,6 +392,10 @@ impl super::Planner {
         });
         self.profiling.set(profiling);
         let (mut right_op, right_columns) = planned?;
+        if let Some(condition) = &left_join.condition {
+            let row = [left_columns.as_slice(), &right_columns].concat();
+            self.check_names_beside_calls(condition, &row)?;
+        }
         if profiling {
             use crate::query::profile::ProfileEntry;
 
@@ -413,7 +428,9 @@ impl super::Planner {
         }
 
         // As for the hash left join, keep left columns, then only right
-        // columns not already on the left. Use the planned columns, including
+        // columns not already on the left, and none the cycle checks of this
+        // subplan made: a later join would take one for a variable of its own
+        // side with that name. Use the planned columns, including
         // hidden path lengths and edge/node lists; do not materialize node
         // and edge references or register the subplan's outputs as scalars.
         let mut columns = left_columns.clone();
@@ -421,7 +438,7 @@ impl super::Planner {
         let mut types = self.derive_schema_from_columns(&left_columns);
         let right_types = self.derive_schema_from_columns(&right_columns);
         for (index, name) in right_columns.iter().enumerate() {
-            if !left_columns.contains(name) {
+            if !left_columns.contains(name) && !made.contains(name) {
                 keep.push(left_columns.len() + index);
                 columns.push(name.clone());
                 types.push(right_types[index].clone());
@@ -522,6 +539,7 @@ impl super::Planner {
             (input_op, input_columns, idx)
         } else {
             // Wrap input in a ProjectOperator that adds the list as an extra column
+            self.check_names_beside_calls(list_expression, &input_columns)?;
             let literal_list = self.convert_expression(list_expression)?;
             let mut proj_exprs: Vec<ProjectExpr> =
                 (0..input_columns.len()).map(ProjectExpr::Column).collect();
@@ -627,7 +645,7 @@ impl super::Planner {
                 unwind_op
             });
 
-        Ok((operator, columns))
+        Ok(self.without_replaced(operator, columns, final_input_columns.len()))
     }
 
     /// Plans a MERGE operator.
@@ -639,7 +657,12 @@ impl super::Planner {
             (None, Vec::new())
         } else {
             let (op, cols) = self.plan_operator(&merge.input)?;
-            (Some(read_first_after_a_write(op, &merge.input)), cols)
+            let first =
+                self.reads_rows_first(|| super::after_write::merge_reads_its_rows_first(merge));
+            (
+                Some(self.read_before_merging(op, &merge.input, first)),
+                cols,
+            )
         };
 
         // Match properties cannot reference the MERGE variable (ISO §15.5).
@@ -722,7 +745,9 @@ impl super::Planner {
         merge_rel: &MergeRelationshipOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
         let (input_op, mut columns) = self.plan_operator(&merge_rel.input)?;
-        let input_op = read_first_after_a_write(input_op, &merge_rel.input);
+        let first = self
+            .reads_rows_first(|| super::after_write::edge_merge_reads_its_rows_first(merge_rel));
+        let input_op = self.read_before_merging(input_op, &merge_rel.input, first);
 
         // Find source and target node columns
         let source_column = columns
@@ -893,14 +918,32 @@ impl super::Planner {
             .with_path_output();
 
         // A condition reads a row of the input columns, the candidate edge
-        // after them, then the candidate node of a node check
+        // after them, then the candidate node of a node check. The target of a
+        // search to every node is in that column for the condition of the last
+        // edge: no other reads it there
         let input_columns = columns.len();
+        let last_condition = sp
+            .steps
+            .last()
+            .map_or(&sp.edge_condition, |step| &step.edge_condition);
+        let reads_target = sp.binds_target
+            && last_condition.as_ref().is_some_and(|condition| {
+                let mut read = std::collections::HashSet::new();
+                collect_expression_variables(&condition.predicate, &mut read);
+                read.contains(&sp.target_var)
+            });
+        if reads_target {
+            operator = operator.with_target_in_last_condition();
+        }
         let predicate = |condition: &ShortestPathCondition, column: usize| -> Result<_> {
             let mut variable_columns: HashMap<String, usize> = columns
                 .iter()
                 .enumerate()
                 .map(|(i, name)| (name.clone(), i))
                 .collect();
+            if reads_target {
+                variable_columns.insert(sp.target_var.clone(), input_columns + 1);
+            }
             variable_columns.insert(condition.variable.clone(), column);
             let predicate = ExpressionPredicate::new(
                 self.convert_predicate(&condition.predicate)?,
@@ -996,6 +1039,9 @@ impl super::Planner {
         &self,
         call: &CallProcedureOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        if super::load::is_load(call) {
+            return self.plan_load_call(call);
+        }
         use crate::procedures;
 
         let registry = procedures::registry();
@@ -1301,9 +1347,7 @@ impl super::Planner {
         }
 
         // Determine output columns
-        let return_columns: Vec<String> = proc_def.returns.iter().map(|r| r.0.clone()).collect();
-
-        let output_columns = if let Some(yield_items) = &call.yield_items {
+        let output_columns: Vec<String> = if let Some(yield_items) = &call.yield_items {
             yield_items
                 .iter()
                 .map(|item| {
@@ -1313,7 +1357,7 @@ impl super::Planner {
                 })
                 .collect()
         } else {
-            return_columns.clone()
+            proc_def.returns.iter().map(|r| r.0.clone()).collect()
         };
 
         let yield_columns = call.yield_items.as_ref().map(|items| {
@@ -1332,12 +1376,37 @@ impl super::Planner {
             ))
         })?;
         // The body is parsed under the limits of the session that calls it.
-        let plan = bind_body(
+        let (mut plan, known_writes) = bind_body(
             &proc_def.name,
             &proc_def.body,
             &param_map,
+            session.catalog(),
             &session.parse_limits(),
+            session.known_writes(),
         )?;
+        // The statement, taken from the cache as another session replaced the
+        // procedure, was planned to read: it would lose writes.
+        if !call.writes() && plan.root.has_mutations() {
+            return Err(Error::Transaction(
+                grafeo_common::utils::error::TransactionError::WriteConflict(format!(
+                    "on procedure '{}': it changed while the statement was planned; \
+                     retry the statement",
+                    proc_def.name
+                )),
+            ));
+        }
+        // The nodes and edges of a body on this graph stay those for the
+        // calling statement, as an inline CALL's do. A body on another graph
+        // gives records: its ids name other nodes here.
+        if plan.graph.is_none() {
+            // A body without a result gives no rows, and its RETURN without items says so.
+            if !proc_def.returns.is_empty()
+                && let Some(output) = super::join::subquery_output(&plan.root)
+            {
+                plan.root = output;
+            }
+            self.references.set(true);
+        }
         // The body runs as the same statement run directly: on the graph its
         // `USE` names, checked here before anything runs, else on the
         // calling statement's, in its transaction.
@@ -1345,11 +1414,12 @@ impl super::Planner {
             &proc_def.name,
             &self.session_context,
             plan.graph.as_deref(),
-            plan.root.has_mutations(),
+            plan.root.writes_its_graph(),
+            known_writes,
         )?;
         let operator = Box::new(UserProcedureOperator::new(
             plan,
-            return_columns,
+            &proc_def.returns,
             yield_columns,
             ProcedureContext {
                 planning,
@@ -1359,7 +1429,8 @@ impl super::Planner {
             },
         ));
 
-        // Procedure outputs are scalar values, not node/edge IDs
+        // Procedure outputs are values, not node/edge IDs: a node or an edge
+        // among them is a reference, which says so itself.
         for col in &output_columns {
             self.set_column_entity(col, None);
         }
@@ -1372,7 +1443,8 @@ impl super::Planner {
         &self,
         add_label: &AddLabelOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&add_label.input)?;
+        let (input_op, columns) =
+            self.plan_write_input(&add_label.input, vec![&add_label.variable])?;
 
         // Find the node column
         let node_column = columns
@@ -1407,7 +1479,8 @@ impl super::Planner {
         &self,
         remove_label: &RemoveLabelOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&remove_label.input)?;
+        let (input_op, columns) =
+            self.plan_write_input(&remove_label.input, vec![&remove_label.variable])?;
 
         // Find the node column
         let node_column = columns
@@ -1442,7 +1515,8 @@ impl super::Planner {
         &self,
         set_prop: &SetPropertyOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (input_op, columns) = self.plan_write_input(&set_prop.input)?;
+        let (input_op, columns) =
+            self.plan_write_input(&set_prop.input, vec![&set_prop.variable])?;
 
         // Find the entity column (node or edge variable)
         let entity_column = columns
@@ -1470,6 +1544,7 @@ impl super::Planner {
         let mut needs_projection = false;
 
         for (name, expr) in &set_prop.properties {
+            self.check_names_beside_calls(expr, &columns)?;
             // `SET x = e` and `SET x += e` with a node or relationship `e`
             // set `e`'s properties: `e` reaches the write as its id.
             let properties_of;
@@ -1577,6 +1652,7 @@ impl super::Planner {
         expr: &LogicalExpression,
         action_scope_columns: &[String],
     ) -> Result<PropertySource> {
+        self.check_names_beside_calls(expr, action_scope_columns)?;
         if let Ok(source) = self.expression_to_property_source(expr, action_scope_columns) {
             return Ok(source);
         }
@@ -1616,6 +1692,7 @@ impl super::Planner {
         properties
             .iter()
             .map(|(name, expr)| {
+                self.check_names_beside_calls(expr, columns)?;
                 let source = self.row_property_source(expr, columns).map_err(|e| {
                     Error::from(QueryError::new(
                         QueryErrorKind::Semantic,
@@ -1755,16 +1832,14 @@ impl super::Planner {
                 .flatten()
             }
             LogicalExpression::Map(entries) => {
-                let folded: Option<Vec<(String, Value)>> = entries
+                let folded = entries
                     .iter()
-                    .map(|(k, v)| self.try_fold_expression(v).map(|val| (k.clone(), val)))
-                    .collect();
-                let folded = folded?;
-                let map: std::collections::BTreeMap<grafeo_common::types::PropertyKey, Value> =
-                    folded
-                        .into_iter()
-                        .map(|(k, v)| (grafeo_common::types::PropertyKey::from(k), v))
-                        .collect();
+                    .map(|(k, v)| {
+                        let key = grafeo_common::types::PropertyKey::new(k.as_str());
+                        self.try_fold_expression(v).map(|value| (key, value))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let map = grafeo_common::types::map_of_entries(folded);
                 Some(Value::Map(std::sync::Arc::new(map)))
             }
             LogicalExpression::Unary { op, operand } => {
@@ -1785,7 +1860,10 @@ impl super::Planner {
                         Value::Bool(b) => Some(Value::Bool(!b)),
                         _ => None,
                     },
-                    UnaryOp::IsNull | UnaryOp::IsNotNull => None,
+                    UnaryOp::IsNull
+                    | UnaryOp::IsNotNull
+                    | UnaryOp::IsNode
+                    | UnaryOp::HoldsElements => None,
                 }
             }
             _ => None,
@@ -1892,74 +1970,77 @@ impl super::Planner {
         }
     }
 
-    /// Plans `input`, the input of a write (a `CREATE`, `SET`, `REMOVE`,
-    /// `DELETE` or label change), read whole before the write's first row
-    /// when it is not one pass (see [`read_before_writing`]), then given to
-    /// the write one row at a time: the rows of a statement apply one after
-    /// the other, so each row's values (`SET p.n = coalesce(p.n, 0) + x`,
-    /// computed in a projection above this input) and each write of a chain
-    /// (`SET n.b = n.a, n.a = x` plans two) see what the rows before it
-    /// wrote. Everything below runs in full chunks. The input of a write
-    /// that is itself a write already comes one row at a time.
+    /// The planned input `op` of a `MERGE`, read whole before its first row
+    /// when a later row could read what the `MERGE` wrote (`first`, see
+    /// [`reads_its_rows_first`](super::after_write::reads_its_rows_first)), or
+    /// when it still writes itself (see [`read_first_after_a_write`]).
+    fn read_before_merging(
+        &self,
+        op: Box<dyn Operator>,
+        input: &LogicalOperator,
+        first: bool,
+    ) -> Box<dyn Operator> {
+        if first {
+            self.read_whole(op)
+        } else {
+            read_first_after_a_write(op, input)
+        }
+    }
+
+    /// Whether a write takes its rows only once they are all read: what `asked`
+    /// says, which is not asked where the optimizer found that no write of the
+    /// plan does (see
+    /// [`no_rows_first`](crate::query::plan::LogicalPlan::no_rows_first)).
+    pub(super) fn reads_rows_first(&self, asked: impl FnOnce() -> bool) -> bool {
+        if self.no_rows_first.get() {
+            debug_assert!(!asked(), "a write of the plan needs its rows first");
+            return false;
+        }
+        asked()
+    }
+
+    /// `op`, read whole before its first row comes out (see
+    /// [`eager_step`](Self::eager_step)).
+    pub(super) fn read_whole(&self, op: Box<dyn Operator>) -> Box<dyn Operator> {
+        Box::new(self.eager_step()(op))
+    }
+
+    /// Plans `input`, the input of a write (a `CREATE`, or a `SET`, `REMOVE`,
+    /// `DELETE` or label change of the variables `changed`), read whole before
+    /// the write's first row when a later row could read what the write did
+    /// (see [`reads_its_rows_first`](super::after_write::reads_its_rows_first):
+    /// a join, an expand or a lookup per row would match the changed rows again
+    /// or not at all, #677, and a property read above an `UNWIND` would have
+    /// the new value), then given to the write one row at a time: the rows of a
+    /// statement apply one after the other, so each row's values (`SET p.n =
+    /// coalesce(p.n, 0) + x`, computed in a projection above this input) and
+    /// each write of a chain (`SET n.b = n.a, n.a = x` plans two) see what the
+    /// rows before it wrote. Everything below runs in full chunks. An `input`
+    /// that is itself such a write is planned as it is: its rows come one at a
+    /// time already, and nothing may come between the two writes, so where one
+    /// of the chain needs its rows first, the lowest reads them. The top write
+    /// decides that for the chain and leaves the answer in `chain_rows_first`.
     fn plan_write_input(
         &self,
         input: &LogicalOperator,
+        changed: Vec<&str>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        self.plan_write_input_with(input, EagerOperator::new)
-    }
-
-    /// Plans `input` as [`plan_write_input`](Self::plan_write_input) does,
-    /// reading it whole with the step `eager` builds: a delete's passes the
-    /// memory limit ([`EagerOperator::forced`]).
-    fn plan_write_input_with(
-        &self,
-        input: &LogicalOperator,
-        eager: fn(Box<dyn Operator>) -> EagerOperator,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        let first = self.chain_rows_first.take().unwrap_or_else(|| {
+            self.reads_rows_first(|| super::after_write::chain_reads_its_rows_first(changed, input))
+        });
+        if super::after_write::writes_row_by_row(input) {
+            self.chain_rows_first.set(Some(first));
+            let planned = self.plan_operator(input);
+            // A CREATE that starts the statement has no input to take it for.
+            self.chain_rows_first.set(None);
+            return planned;
+        }
         let (op, columns) = self.plan_operator(input)?;
-        let op = read_before_writing(op, input, eager);
-        Ok(if writes_row_by_row(input) {
-            (op, columns)
-        } else {
-            (
-                Box::new(grafeo_core::execution::operators::OneRowAtATimeOperator::new(op)),
-                columns,
-            )
-        })
-    }
-}
-
-/// Whether `op` is a write that resolves and writes its rows one at a time
-/// from a whole input: the ones [`Planner::plan_write_input`] plans.
-fn writes_row_by_row(op: &LogicalOperator) -> bool {
-    match op {
-        LogicalOperator::CreateNode(_)
-        | LogicalOperator::CreateEdge(_)
-        | LogicalOperator::Create(_)
-        | LogicalOperator::SetProperty(_)
-        | LogicalOperator::AddLabel(_)
-        | LogicalOperator::RemoveLabel(_) => true,
-        LogicalOperator::Delete(delete) => !super::after_write::deletes_at_the_end(delete),
-        _ => false,
-    }
-}
-
-/// The planned input `op` of a write (a `CREATE`, `SET`, `REMOVE` or
-/// `DELETE`), read whole before the write's first row unless its plan
-/// `input` reads the store in one pass (see
-/// [`read_in_one_pass`](super::after_write::read_in_one_pass)): a join, an
-/// expand or a lookup per row would otherwise see the rows the write
-/// already changed, created or deleted, and match them again or not at all
-/// (#677). The step `eager` builds reads it whole.
-fn read_before_writing(
-    op: Box<dyn Operator>,
-    input: &LogicalOperator,
-    eager: fn(Box<dyn Operator>) -> EagerOperator,
-) -> Box<dyn Operator> {
-    if super::after_write::read_in_one_pass(input) {
-        op
-    } else {
-        Box::new(eager(op))
+        let op = if first { self.read_whole(op) } else { op };
+        Ok((
+            Box::new(grafeo_core::execution::operators::OneRowAtATimeOperator::new(op)),
+            columns,
+        ))
     }
 }
 

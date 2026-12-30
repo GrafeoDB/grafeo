@@ -21,18 +21,26 @@ use crate::graph::apply::{GraphBackend, Writer};
 use crate::graph::conformance::{
     Reader, Rng, Tx, committed, image, labels, next_epoch, people, properties, random_write,
 };
+#[cfg(feature = "testing-residency")]
+use crate::graph::rowgroup::section::batches;
 use crate::graph::rowgroup::section::{LPG_SECTION_VERSION, assert_streams, write_lpg_snapshot};
 use crate::graph::rowgroup::{ROWS_PER_GROUP, RowGroupStore};
+
+mod cuts;
 
 /// The chunks of every image that follows another, each once, a chunk's place
 /// its index: the database file of a store that leaves its parts there.
 #[derive(Default)]
-struct File(Mutex<Vec<Bytes>>);
+struct File {
+    chunks: Mutex<Vec<Bytes>>,
+    /// The chunks the store read from it.
+    fetched: Mutex<Vec<ChunkMeta>>,
+}
 
 impl File {
     /// Stores `bytes`; where.
     fn store(&self, bytes: &[u8]) -> ChunkPlace {
-        let mut chunks = self.0.lock();
+        let mut chunks = self.chunks.lock();
         chunks.push(Bytes::copy_from_slice(bytes));
         ChunkPlace {
             offset: chunks.len() as u64 - 1,
@@ -43,8 +51,9 @@ impl File {
 }
 
 impl ChunkFetch for File {
-    fn fetch(&self, _: SectionType, _: &ChunkMeta, place: ChunkPlace) -> Result<Bytes> {
-        Ok(self.0.lock()[usize::try_from(place.offset).unwrap()].clone())
+    fn fetch(&self, _: SectionType, meta: &ChunkMeta, place: ChunkPlace) -> Result<Bytes> {
+        self.fetched.lock().push(*meta);
+        Ok(self.chunks.lock()[usize::try_from(place.offset).unwrap()].clone())
     }
 
     fn in_file(&self, error: Error) -> Error {
@@ -177,7 +186,22 @@ pub(in crate::graph::rowgroup) fn checkpoint_with<'p>(
     caps: ChunkCaps,
     history_from: Option<EpochId>,
 ) -> Following<'p> {
+    checkpoint_around(root, previous, iteration, caps, history_from, || {}, || {})
+}
+
+/// [`checkpoint_with`] with what happens to the store while it runs:
+/// `after_snapshot` before a chunk is written, `before_publish` once all are.
+fn checkpoint_around<'p>(
+    root: &Arc<RowGroupStore>,
+    previous: Option<(ImageId, &'p Written)>,
+    iteration: u64,
+    caps: ChunkCaps,
+    history_from: Option<EpochId>,
+    after_snapshot: impl FnOnce(),
+    before_publish: impl FnOnce(),
+) -> Following<'p> {
     let snapshot = CheckpointSnapshot::take(root, root.current_epoch(), history_from);
+    after_snapshot();
     let mut sink = Following {
         previous,
         image: Written {
@@ -188,6 +212,7 @@ pub(in crate::graph::rowgroup) fn checkpoint_with<'p>(
         reused: 0,
     };
     write_lpg_snapshot(&snapshot, caps, &mut sink).unwrap();
+    before_publish();
     if root.files().is_some() {
         let Written { metas, places, .. } = &sink.image;
         let chunks = |_| metas.iter().copied().zip(places.iter().copied()).collect();
@@ -1530,6 +1555,64 @@ fn seeded_checkpoints_read_back_whatever_leaves_the_history() {
     assert!(reused >= 900, "{reused} checkpoints reused chunks");
 }
 
+/// A full copy from a file whose parts all leave memory between any two
+/// batches, with and without history: it reads them again, and writes what it
+/// writes of a store that keeps them.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_copy_reads_again_what_leaves_memory_between_two_batches() {
+    let caps = ChunkCaps {
+        max_rows: 16,
+        max_bytes: 400,
+    };
+    for seed in 1..=12_u64 {
+        let root = Arc::new(RowGroupStore::new());
+        root.set_keeps_history(true);
+        people(&*root).unwrap();
+        let start = root.current_epoch();
+        let mut rng = Rng::new(seed);
+        for transaction in 0..10 {
+            let mut tx = Tx::begin(&*root, 100 + transaction);
+            for _ in 0..8 {
+                random_write(&mut tx, &mut rng).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        for from in [None, Some(start)] {
+            let first = checkpoint_with(&root, None, 1, caps, from).image;
+            let copy = |batch, leaves: bool| {
+                let store = Arc::new(opened(RowGroupStore::new(), &first, caps, from));
+                store.set_keeps_history(from.is_some());
+                let evicted = Arc::clone(&store);
+                let step = move || {
+                    if leaves {
+                        evicted.drop_every_part();
+                    }
+                };
+                let (image, _) = batches::with(batch, || {
+                    batches::between(step, || checkpoint_with(&store, None, 2, caps, from).image)
+                });
+                let counts = store.residency_counts();
+                (image.metas, image.bytes, counts.parts_evicted)
+            };
+            let kept = copy(batches::AT_ONCE, false);
+            let read_again = copy((1, usize::MAX), true);
+            let what = format!("seed {seed}, history from {from:?}");
+            // A store whose rows are all deleted has no part to evict.
+            let chunks = kept.0.iter().filter(|meta| is_data(meta)).count() as u64;
+            assert!(
+                read_again.2 >= chunks,
+                "{what}: {} parts left",
+                read_again.2
+            );
+            assert!(
+                (&read_again.0, &read_again.1) == (&kept.0, &kept.1),
+                "{what}: other chunks"
+            );
+        }
+    }
+}
+
 /// With caps whose row count does not divide the store's row groups, a file
 /// row group can lie across two of them (also when the first holds no row):
 /// it is written once, whole, and reads back, before and after a change.
@@ -1882,6 +1965,178 @@ fn a_point_read_loads_again_what_leaves_memory_before_it_runs_again() {
             assert_eq!(read.1.unwrap(), Some(Value::Int64(1988)), "{evictions}");
         }
     }
+}
+
+/// A batch read whose rows lie in several chunks on file goes on behind the rows it has read when
+/// it runs again after a load: with every clean part dropped after any one of its loads, it loads
+/// again only what the next row needs, not the chunks of the rows before. And it reads its view
+/// when another transaction commits between two tries: a change to a row it has read and to one it
+/// has not, and a delete of one it has not. For the batch and map reads of nodes and edges, with
+/// ids in order and not.
+#[cfg(feature = "testing-residency")]
+#[test]
+fn a_batch_read_goes_on_behind_the_rows_it_has_read() {
+    use crate::graph::rowgroup::AFTER_READ_LOAD;
+    use crate::graph::traits::GraphStore;
+    use grafeo_common::types::ReadView;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    type Rows = Vec<BTreeMap<String, Value>>;
+    type Read = fn(&RowGroupStore, &[u64], ReadView) -> Result<Rows>;
+    const KEYS: [&str; 2] = ["city", "name"];
+    // What the other transaction changes, the first row and one near the end, and deletes.
+    const CHANGED: [u64; 2] = [0, 65_635];
+    const DELETED: u64 = 65_634;
+
+    fn keys() -> [PropertyKey; 2] {
+        KEYS.map(PropertyKey::from)
+    }
+    fn nodes(ids: &[u64]) -> Vec<NodeId> {
+        ids.iter().copied().map(NodeId::new).collect()
+    }
+    fn edges(ids: &[u64]) -> Vec<EdgeId> {
+        ids.iter().copied().map(EdgeId::new).collect()
+    }
+    fn names(values: Vec<Option<Value>>) -> Rows {
+        let row = |value: Option<Value>| value.map(|value| ("name".to_string(), value));
+        values
+            .into_iter()
+            .map(|value| row(value).into_iter().collect())
+            .collect()
+    }
+    fn maps<M: IntoIterator<Item = (PropertyKey, Value)>>(values: Vec<M>) -> Rows {
+        let entry = |(key, value): (PropertyKey, Value)| (key.as_str().to_string(), value);
+        values
+            .into_iter()
+            .map(|values| values.into_iter().map(entry).collect())
+            .collect()
+    }
+    let reads: [(&str, Read); 5] = [
+        ("node batch", |store, ids, view| {
+            let read = store.node_property_batch(&nodes(ids), &PropertyKey::from("name"), view);
+            read.map(names)
+        }),
+        ("edge batch", |store, ids, view| {
+            let read = store.edge_property_batch(&edges(ids), &PropertyKey::from("name"), view);
+            read.map(names)
+        }),
+        ("node maps", |store, ids, view| {
+            store.node_properties_batch(&nodes(ids), view).map(maps)
+        }),
+        ("chosen node values", |store, ids, view| {
+            let read = store.node_properties_selective_batch(&nodes(ids), &keys(), view);
+            read.map(maps)
+        }),
+        ("chosen edge values", |store, ids, view| {
+            let read = store.edge_properties_selective_batch(&edges(ids), &keys(), view);
+            read.map(maps)
+        }),
+    ];
+
+    let root = Arc::new(RowGroupStore::new());
+    let in_order: Vec<u64> = (0..300).chain(65_536..65_636).collect();
+    let values = |id: u64| {
+        properties(&[
+            (
+                "city",
+                Value::from(["Amsterdam", "Prague"][(id % 2) as usize]),
+            ),
+            ("name", Value::from(format!("Mia {id}").as_str())),
+        ])
+    };
+    for &id in &in_order {
+        let labels = labels(&["Person"]);
+        let (id, properties) = (NodeId::new(id), values(id));
+        immediately(
+            &root,
+            &DataOp::CreateNode {
+                id,
+                labels,
+                properties,
+            },
+        );
+    }
+    for &id in &in_order {
+        let edge = DataOp::CreateEdge {
+            id: EdgeId::new(id),
+            src: NodeId::new(id),
+            dst: NodeId::new(0),
+            edge_type: ArcStr::from("KNOWS"),
+            properties: values(id),
+        };
+        immediately(&root, &edge);
+    }
+    let caps = ChunkCaps {
+        max_rows: 64,
+        max_bytes: 1 << 20,
+    };
+    let first = checkpoint_with(&root, None, 1, caps, None);
+    let view = ReadView::committed(root.current_epoch());
+    // Back and forth between the chunks and the groups: 7 has no factor in common with 400.
+    let mixed: Vec<u64> = (0..400).map(|k| in_order[k * 7 % 400]).collect();
+    // The parts one row needs at most: its versions and the chunk of each key.
+    let of_a_row = 1 + KEYS.len();
+
+    for (what, read) in reads {
+        for (order, ids) in [("in order", &in_order), ("mixed", &mixed)] {
+            let expected = read(&root, ids, view).unwrap();
+            assert!(expected.iter().all(|row| !row.is_empty()), "{what}");
+            // Runs the read on a store opened anew, with `change` after load `at`; its loads.
+            let run = |at: usize, change: fn(&Arc<RowGroupStore>)| {
+                let store = Arc::new(opened(RowGroupStore::new(), &first.image, caps, None));
+                let (loads, changed) = (Rc::new(Cell::new(0)), Arc::clone(&store));
+                let count = Rc::clone(&loads);
+                AFTER_READ_LOAD.set(Some(Box::new(move || {
+                    count.set(count.get() + 1);
+                    assert!(count.get() < 1_000, "the read never ends");
+                    if count.get() == at {
+                        change(&changed);
+                    }
+                })));
+                let found = read(&store, ids, view);
+                AFTER_READ_LOAD.set(None);
+                assert_eq!(found.unwrap(), expected, "{what}, {order}, after load {at}");
+                loads.get()
+            };
+            let loads = run(0, |_| {});
+            assert!(loads > 7, "{what}: a load for each chunk, not {loads}");
+            for at in 1..=loads {
+                let evicted = run(at, |store| assert!(store.drop_clean_parts() > 0));
+                if order == "in order" {
+                    assert!(
+                        evicted <= loads + of_a_row,
+                        "{what}: {evicted} loads with an eviction after load {at}, {loads} without"
+                    );
+                }
+                // On a thread of its own: its loads do not run the hook.
+                run(at, |store| {
+                    let store = Arc::clone(store);
+                    let commit = std::thread::spawn(move || {
+                        let mut other = Tx::begin(&*store, 90);
+                        for id in CHANGED {
+                            let changed = Value::from("changed");
+                            other
+                                .set_node(NodeId::new(id), "name", changed.clone())
+                                .unwrap();
+                            other.set_edge(EdgeId::new(id), "name", changed).unwrap();
+                        }
+                        other.detach_delete(NodeId::new(DELETED)).unwrap();
+                        other.commit().unwrap();
+                        store.drop_clean_parts();
+                    });
+                    commit.join().unwrap();
+                });
+            }
+        }
+    }
+    let nobody = PropertyKey::from("nobody");
+    let store = opened(RowGroupStore::new(), &first.image, caps, None);
+    let none = vec![None; in_order.len()];
+    let read = store.node_property_batch(&nodes(&in_order), &nobody, view);
+    assert_eq!(read.unwrap(), none, "a key the store does not know");
+    let read = store.edge_property_batch(&edges(&in_order), &nobody, view);
+    assert_eq!(read.unwrap(), none, "a key the store does not know");
 }
 
 /// A label check whose node's label bitmap is on file loads it and answers as the store in memory

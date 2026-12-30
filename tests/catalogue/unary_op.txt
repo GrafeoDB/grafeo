@@ -6,3 +6,5 @@ Neg
 Pos
 IsNull
 IsNotNull
+IsNode
+HoldsElements

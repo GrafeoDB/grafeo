@@ -1,0 +1,118 @@
+# A name that stands twice in a repeated pattern is one node in each repetition: there and back
+# ends where it began.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: "A name twice in a repeated pattern"
+  dataset: empty
+
+tests:
+
+  - name: there_and_back
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    query: "MATCH (s) ((x)-[:KNOWS]->(m)-[:KNOWS]->(x)){1} (t) RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Alix, Alix]
+        - [Gus, Gus]
+        - [Jules, Jules]
+
+  - name: there_and_back_twice
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    query: "MATCH (s) ((x)-[:KNOWS]->(m)-[:KNOWS]->(x)){2} (t) RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Alix, Alix]
+        - [Gus, Gus]
+        - [Jules, Jules]
+
+  - name: there_and_back_once_or_twice
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    query: "MATCH (s) ((x)-[:KNOWS]->(m)-[:KNOWS]->(x)){1,2} (t) RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Alix, Alix]
+        - [Gus, Gus]
+        - [Jules, Jules]
+        - [Alix, Alix]
+        - [Gus, Gus]
+        - [Jules, Jules]
+
+  - name: there_and_back_or_not_at_all
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    query: "MATCH (s) ((x)-[:KNOWS]->(m)-[:KNOWS]->(x)){0,1} (t) RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Alix, Alix]
+        - [Gus, Gus]
+        - [Jules, Jules]
+        - [Alix, Alix]
+        - [Gus, Gus]
+        - [Jules, Jules]
+        - [Mia, Mia]
+
+  - name: an_edge_to_the_same_node
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    query: "MATCH (s) ((x)-[:KNOWS]->(x)){2} (t) RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Jules, Jules]
+
+  - name: the_last_two_nodes_are_one
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    query: "MATCH (s) ((x)-[:KNOWS]->(y)-[:KNOWS]->(y)){1} (t) RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Jules, Jules]
+
+  - name: each_repetition_has_its_own_node
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    query: "MATCH (s {name: 'Alix'}) ((x)-[:KNOWS]->(y)){2} (t) RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Alix, Alix]
+        - [Alix, Mia]
+
+  - name: delete_of_where_there_and_back_ends
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    statements:
+      - "MATCH (s) ((x)-[:KNOWS]->(m)-[:KNOWS]->(x)){1} (t) DETACH DELETE t"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Mia]
+
+  - name: delete_of_where_an_edge_to_the_same_node_ends
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    statements:
+      - "MATCH (s) ((x)-[:KNOWS]->(x)){1} (t) DETACH DELETE t"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Mia]
+
+  - name: set_on_where_there_and_back_ends
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (b)-[:KNOWS]->(:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (j)-[:KNOWS]->(j)"
+    statements:
+      - "MATCH (s) ((x)-[:KNOWS]->(m)-[:KNOWS]->(x)){2} (t) SET t.seen = 1"
+      - "MATCH (z:Person) RETURN z.name AS name, z.seen AS seen"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Gus, 1]
+        - [Mia, null]
+        - [Jules, 1]

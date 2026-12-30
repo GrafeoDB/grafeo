@@ -1,0 +1,54 @@
+# The length of a path is an integer as openCypher writes it: a hexadecimal one counts as its value,
+# and a lower bound past 32 bits is an error (#880).
+# Reported by weeksie in #880.
+
+meta:
+  language: cypher
+  model: lpg
+  requires: [cypher]
+  section: regression
+  title: "Large and hexadecimal path lengths"
+  dataset: empty
+
+tests:
+
+  - name: length_past_32_bits
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (a:Person)-[*4294967296]->(b) RETURN b.name AS name"
+    expect:
+      error: "too large"
+
+  - name: upper_bound_past_32_bits
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (a:Person)-[*2..4294967297]->(b) RETURN b.name AS name"
+    expect:
+      rows:
+        - [Mia]
+
+  - name: hexadecimal_length
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (a:Person)-[*0x2]->(b) RETURN b.name AS name"
+    expect:
+      rows:
+        - [Mia]
+
+  - name: delete_at_a_length_past_32_bits
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (a:Person)-[*4294967296]->(b) DETACH DELETE b"
+    expect:
+      error: "too large"
+
+  - name: delete_at_a_hexadecimal_length
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (a:Person)-[*0x2]->(b) DETACH DELETE b"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]

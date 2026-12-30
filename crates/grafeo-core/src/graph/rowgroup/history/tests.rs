@@ -8,10 +8,12 @@ use grafeo_common::storage::{ChunkCaps, ChunkKind, ChunkMeta, SectionSink, Secti
 use grafeo_common::types::{ArcStr, EpochId, PropertyKey, ReadView, Value};
 use grafeo_common::utils::error::{Error, Result};
 
+use crate::execution::operators::value_utils::ValueKinds;
 use crate::graph::apply::{GraphBackend, Writer};
 use crate::graph::conformance::{
     Reader, Rng, Tx, apply_all, committed, image, next_epoch, people, random_write,
 };
+use crate::graph::lpg::CompareOp;
 use crate::graph::rowgroup::RowGroupStore;
 use crate::graph::rowgroup::section::{
     GraphToWrite, LPG_SECTION_VERSION, read_lpg_section, write_lpg_section,
@@ -462,6 +464,27 @@ fn a_checkpoint_with_history_reads_alike_at_every_epoch_of_its_window() {
             let seen = image(&store, reader);
             assert!(seen.problems.is_empty(), "seed {seed}: {:?}", seen.problems);
             assert_eq!(image(&loaded, reader), seen, "seed {seed}, epoch {at}");
+            // No bound rules out a value a reader of the window sees.
+            for (key, value) in seen.nodes.values().flat_map(|(_, values)| values) {
+                assert!(
+                    loaded.node_property_might_match(
+                        &PropertyKey::new(key.as_str()),
+                        CompareOp::Eq,
+                        value
+                    ),
+                    "seed {seed}, epoch {at}: a node's {key} {value:?}"
+                );
+            }
+            for (key, value) in seen.edges.values().flat_map(|(.., values)| values) {
+                assert!(
+                    loaded.edge_property_might_match(
+                        &PropertyKey::new(key.as_str()),
+                        CompareOp::Eq,
+                        value
+                    ),
+                    "seed {seed}, epoch {at}: an edge's {key} {value:?}"
+                );
+            }
             if seen != now {
                 earlier_states += 1;
             }
@@ -518,6 +541,115 @@ fn a_loaded_history_collects_to_the_memory_of_a_load_without_it() {
     with.compress().unwrap();
     assert_eq!(with.waiting_rows(), (0, 0));
     assert_eq!(with.version_bytes(), without.version_bytes());
+}
+
+/// The bounds of a loaded store cover the values its history holds: a side
+/// a kept value lies beyond, or does not order against, prunes nothing until
+/// a collect drops the history, while the other side still prunes. A load
+/// without history has them exact at once.
+#[test]
+fn the_bounds_of_a_loaded_history_cover_what_it_holds() {
+    use CompareOp::{Eq, Gt, Lt, Ne};
+
+    let store = RowGroupStore::new();
+    store.set_keeps_history(true);
+    let people = people(&store).unwrap();
+    let write = |values: [(&str, Option<Value>); 7]| {
+        let mut tx = Tx::begin(&store, store.current_epoch().as_u64() + 100);
+        for (key, value) in values {
+            match value {
+                Some(value) => tx.set_node(people.alix, key, value).unwrap(),
+                None => tx.remove_node_value(people.alix, key).unwrap(),
+            }
+        }
+        tx.commit().unwrap()
+    };
+    // Gus's values stay, one per key but `gone`; Alix's change.
+    let mut tx = Tx::begin(&store, 10);
+    for key in ["below", "above", "inside", "kind", "nan"] {
+        tx.set_node(people.gus, key, Value::Int64(10)).unwrap();
+    }
+    tx.set_node(people.mia, "inside", Value::Int64(30)).unwrap();
+    tx.commit().unwrap();
+    let int = |value: i64| Some(Value::Int64(value));
+    let then = write([
+        ("below", int(1)),
+        ("above", int(90)),
+        ("inside", int(20)),
+        ("kind", Some(Value::from("ten"))),
+        ("nan", Some(Value::Float64(f64::NAN))),
+        ("gone", int(5)),
+        ("later", int(5)),
+    ]);
+    write([
+        ("below", int(20)),
+        ("above", int(20)),
+        ("inside", int(25)),
+        ("kind", int(10)),
+        ("nan", int(10)),
+        ("gone", None),
+        ("later", None),
+    ]);
+    store.collect(then);
+
+    // The filter that meets a value of then alone, and one no version meets.
+    let of_then = [
+        ("below", Lt, Value::Int64(5)),
+        ("above", Gt, Value::Int64(50)),
+        ("inside", Eq, Value::Int64(20)),
+        ("kind", Eq, Value::from("ten")),
+        ("nan", Ne, Value::Int64(10)),
+        ("gone", Eq, Value::Int64(5)),
+        ("later", Eq, Value::Int64(5)),
+    ];
+    let of_none = [
+        ("below", Gt, Value::Int64(50)),
+        ("above", Lt, Value::Int64(5)),
+        ("inside", Lt, Value::Int64(5)),
+        ("inside", Gt, Value::Int64(50)),
+    ];
+    let might = |store: &RowGroupStore, (key, op, value): &(&str, CompareOp, Value)| {
+        store.node_property_might_match(&PropertyKey::new(*key), *op, value)
+    };
+    let numbers =
+        |store: &RowGroupStore, key| store.column_holds_only_kind(true, key, ValueKinds::NUMBERS);
+
+    let with = loaded(&written(&store, Some(then), ChunkCaps::current()));
+    // The first live value after the load does not hide the kept one.
+    apply_all(
+        &with,
+        &[DataOp::SetNodeProperty {
+            id: people.gus,
+            key: PropertyKey::new("later"),
+            value: Value::Int64(70),
+        }],
+        Writer::Immediate {
+            epoch: next_epoch(&with),
+            before_images: false,
+        },
+    )
+    .unwrap();
+    for filter in &of_then {
+        assert!(might(&with, filter), "{filter:?} meets a value of then");
+    }
+    for filter in &of_none {
+        assert!(!might(&with, filter), "{filter:?} meets no version");
+    }
+    assert_eq!(numbers(&with, "kind"), None, "a text was among them");
+    assert_eq!(numbers(&with, "inside"), Some(true));
+
+    with.collect(with.current_epoch());
+    let without = loaded(&written(&store, None, ChunkCaps::current()));
+    for (store, what) in [(&with, "collected"), (&without, "no history")] {
+        for filter in &of_then {
+            // Beyond the live values: one inside them or of another kind may always match, and a
+            // chunk's zone map leaves NaN out.
+            if ["below", "above"].contains(&filter.0) {
+                assert!(!might(store, filter), "{what}: {filter:?} is of then");
+            }
+        }
+        assert_eq!(numbers(store, "kind"), Some(true), "{what}");
+    }
 }
 
 /// A column a load left cold (the tier compressed in memory) keeps its

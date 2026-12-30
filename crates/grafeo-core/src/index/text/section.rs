@@ -49,8 +49,7 @@
 //! or index's bytes. The text section's exception to bounded memory: to
 //! write in a defined order it gathers references to the index's terms (16
 //! bytes per term) and a copy of its document lengths (16 bytes per
-//! document), plus a sorted copy of one posting list at a time when the
-//! index does not hold that list in node order (16 bytes per posting).
+//! document).
 //!
 //! The checkpoint holds the index's read lock while it writes the index's
 //! stream to the sink, so a writer of that index (and, as `parking_lot` is
@@ -517,7 +516,9 @@ impl PostingsReader<'_> {
         index.begin_restore(BM25Config { k1, b }, total_length);
         let mut documents = self.restore_doc_lengths(index, doc_count, total_length)?;
         self.restore_posting_lists(index, term_count, &mut documents)?;
-        self.expect_end()
+        self.expect_end()?;
+        index.shrink_to_fit();
+        Ok(())
     }
 
     /// Reads `doc_count` document lengths into `index`; returns them in node
@@ -761,7 +762,9 @@ impl Section for TextIndexSection {
     /// the section was given two indexes with one key.
     fn write_to(&self, sink: &mut dyn SectionSink) -> Result<()> {
         let mut indexes: Vec<&(String, Arc<RwLock<InvertedIndex>>)> = self.indexes.iter().collect();
-        indexes.sort_by(|(left, _), (right, _)| left.cmp(right));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut indexes, |(left, _), (right, _)| {
+            left.cmp(right)
+        });
         if let Some(pair) = indexes.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(Error::Internal(format!(
                 "section TextIndex: two text indexes with the key '{}'",
@@ -1740,8 +1743,7 @@ mod tests {
     fn the_same_postings_write_the_same_bytes_whatever_the_insert_history() {
         let documents: Vec<(u64, String)> = (1..=60).map(|seed| (seed, document(seed))).collect();
         let forward = index_of(BM25Config::default(), documents.clone());
-        // Inserted backwards, then every third document indexed again, which
-        // moves it to the end of its lists.
+        // Inserted backwards, then every third document indexed again.
         let mut backward = InvertedIndex::new(BM25Config::default());
         for (node, text) in documents.iter().rev() {
             backward.insert(NodeId::new(*node), text);
@@ -1749,10 +1751,10 @@ mod tests {
         for (node, text) in documents.iter().filter(|(node, _)| node % 3 == 0) {
             backward.insert(NodeId::new(*node), text);
         }
-        assert_ne!(
+        assert_eq!(
             backward.snapshot(),
             forward.read().snapshot(),
-            "the two indexes hold their lists in different orders"
+            "both hold their lists in node order"
         );
         let first = chunks(&written(vec![("Doc:body".to_string(), forward)], TINY));
         assert_eq!(

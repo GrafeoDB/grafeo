@@ -31,6 +31,9 @@ Run from the repository root (needs uv; `candidate` also needs maturin and Rust)
     # The release gate: baseline, candidate and compare
     python scripts/difftest/difftest.py gate 0.5.43 --reviewed scripts/difftest/reviewed/0.5.44.txt
 
+    # Random queries against their right answers, no other build needed (`random_queries.py`)
+    python scripts/difftest/difftest.py random --seeds 101 102 --count 20000
+
 Work files (environments, the worktree, wheels, results) go to `target/difftest/`.
 """
 
@@ -475,7 +478,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     command.add_argument("--ref", default="HEAD")
     command.add_argument("--reviewed", type=Path)
-    args = parser.parse_args(argv)
+    commands.add_parser(
+        "random",
+        help="run random queries and check their answers",
+        add_help=False,
+    )
+    args, others = parser.parse_known_args(argv)
+    if args.command == "random":
+        import random_queries
+
+        return random_queries.main(others)
+    if others:
+        parser.error(f"unrecognized arguments: {' '.join(others)}")
 
     if args.command == "run":
         run_corpus(args.out)

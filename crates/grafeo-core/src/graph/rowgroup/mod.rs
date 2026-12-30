@@ -90,7 +90,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use grafeo_common::change::{DataOp, EdgeImage, Labels, NodeImage, Properties, Table};
 use grafeo_common::memory::buffer::BufferManager;
-use grafeo_common::types::{EdgeId, EpochId, NodeId, PropertyKey, PropertyMap, ReadView, Value};
+use grafeo_common::types::{
+    EdgeId, EpochId, NodeId, PropertyKey, PropertyMap, ReadView, Value, sort_entries,
+};
 use grafeo_common::utils::hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -327,10 +329,10 @@ fn group_in<G: Indexed>(groups: &BTreeMap<u64, G>, index: u64) -> Option<&G> {
     Some(group)
 }
 
-/// The heap bytes of a row group's entry in its table: its index and its
-/// struct.
+/// The heap bytes of a row group's entry in its table: its index, its struct
+/// and the marks of its rows, counted whether it has any or not.
 const fn table_entry_bytes<G>() -> usize {
-    std::mem::size_of::<u64>() + std::mem::size_of::<G>()
+    std::mem::size_of::<u64>() + std::mem::size_of::<G>() + checkpoint::ROW_MARKS_BYTES
 }
 
 /// The heap bytes of the map of a node row group's label bitmaps, without
@@ -1859,7 +1861,7 @@ impl Inner {
                 named.push((PropertyKey::new(name.clone()), value));
             }
         }
-        named.sort_by(|(a, _), (b, _)| a.cmp(b));
+        sort_entries(&mut named);
         Ok(named)
     }
 
@@ -2119,7 +2121,9 @@ impl RowGroupStore {
     /// file stops with its [`Missing`] before it returns anything, and runs
     /// again once that part is loaded. So `read` changes nothing outside
     /// itself, or puts it back as it was when it starts (a paged scan
-    /// truncates its page, `node_ids_after`).
+    /// truncates its page, `node_ids_after`), or keeps the rows it has
+    /// finished and goes on behind them (a batch read, `read_rest`): a
+    /// finished row stays right, since the view it was read at is fixed.
     ///
     /// # Errors
     ///

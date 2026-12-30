@@ -19,6 +19,14 @@ after it are logged and recovered like any other, and transactions, indexes and 
 graphs work the same before and after it. `recompact()` (Rust) is a deprecated alias of
 `compact()`.
 
+When more than about a tenth of the database file is free space (and more than 256 KiB),
+`compact()` writes up to three more checkpoints that shorten the file: one moves the end of
+the file into the free space, and if that is not enough, two move the data together. Those
+two need free disk space for two more copies of the data, beyond what a checkpoint needs;
+with less they give back what they can without making the file longer, and log a warning
+with the space they need. One of these that cannot be written is only logged: the checkpoint
+before it holds everything.
+
 Compression encodes each row group's property columns as a database file holds them, kept
 in memory: values of every kind are read from the encoded form without decoding it, so the
 memory they take drops, in a database file and in memory alike. Every read returns what it

@@ -394,12 +394,15 @@ impl NodeGroup {
         Ok(parked)
     }
 
-    /// Marks every part a reclamation may change, for a group a checkpoint
-    /// took the marks of and has not published (`diverged`): the remap then
-    /// reads none of them from the image it publishes.
-    fn mark_reclaimed(&mut self) {
+    /// Marks every part a reclamation of `rows` (and of the parked rows, which
+    /// the slice clears too) may change, for a group a checkpoint took the
+    /// marks of and has not published (`diverged`): the remap then reads none
+    /// of them from the image it publishes.
+    fn mark_reclaimed(&mut self, rows: &[usize]) {
         if self.diverged {
-            self.marks.rows = true;
+            for row in rows.iter().copied().chain(self.parked.rows()) {
+                self.marks.rows.mark(row);
+            }
             self.marks.mark_adjacency(true);
             self.marks.mark_adjacency(false);
         }
@@ -441,9 +444,11 @@ impl EdgeGroup {
     }
 
     /// As [`NodeGroup::mark_reclaimed`].
-    fn mark_reclaimed(&mut self) {
+    fn mark_reclaimed(&mut self, rows: &[usize]) {
         if self.diverged {
-            self.marks.rows = true;
+            for row in rows.iter().copied().chain(self.parked.rows()) {
+                self.marks.rows.mark(row);
+            }
         }
     }
 }
@@ -697,7 +702,7 @@ impl Inner {
                 continue;
             };
             let held = group.lines();
-            group.mark_reclaimed();
+            group.mark_reclaimed(rows);
             rows.retain(|&row| match group.columns.clear_row_hot(row) {
                 Ok(parked) => {
                     group.dead.clear(row);
@@ -720,7 +725,7 @@ impl Inner {
                 continue;
             };
             let held = group.lines();
-            group.mark_reclaimed();
+            group.mark_reclaimed(rows);
             // A row whose clear fails stays dead, for the next reclamation
             // (clears are idempotent); the slice took only groups in memory,
             // so only a test makes one fail.

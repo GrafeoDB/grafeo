@@ -241,7 +241,7 @@ Use `orderBy` to sort results:
 
 ## Mutations
 
-GraphQL mutations support creating and deleting nodes in the graph.
+GraphQL mutations support creating, updating and deleting nodes in the graph.
 
 ### Creating Nodes
 
@@ -268,9 +268,27 @@ mutation {
 
 The mutation field name follows the pattern `create<NodeLabel>`. Arguments become node properties.
 
+Values may be lists and objects, with variables in them: `createPerson(name: $name, tags: ["new", $tag])`.
+
+### Updating Nodes
+
+Use `update<Type>` to change nodes. The first argument says which nodes change, by equality, and the others are written:
+
+```graphql
+# Every User with this email gets a new city
+mutation {
+  updateUser(email: "gus@example.com", city: "Prague") {
+    email
+    city
+  }
+}
+```
+
+An `id` argument is the node's id and says which node changes, wherever it stands. Everything else is written, `where` and `filter` too: they do not filter an update. Written out as an object (`where: { age: 25 }`), or as a variable in the first place, they are an error; a property of that name can be written from a variable.
+
 ### Deleting Nodes
 
-Use `delete<Type>` to delete nodes:
+Use `delete<Type>` to delete nodes, with their relationships:
 
 ```graphql
 # Delete by ID
@@ -282,7 +300,23 @@ mutation {
 mutation {
   deleteUser(email: "gus@example.com")
 }
+
+# Delete every node that meets all conditions
+mutation {
+  deletePerson(city: "Berlin", where: { age_gt: 30 })
+}
 ```
+
+Every argument is a condition, and a node is deleted when it meets all of them. Four things differ from a query:
+
+- Comparisons go in [`where`](arguments.md): `deletePerson(where: { age_gt: 30 })`. Alone, `deletePerson(age_gt: 30)` deletes the nodes whose property is named `age_gt`; beside another argument it is an error.
+- `id: ...` is the node's id, where in a query it is the property named `id`. `id` inside `where` is an error.
+- `first`, `limit`, `skip`, `offset` and `orderBy` beside another argument are an error, unless they are null: a delete deletes every match.
+- A delete without a condition, such as `deletePerson(where: {})`, is an error.
+
+As in a query, a null property matches nobody: `deletePerson(name: "Gus", age: null)` deletes nothing. Leave an argument out when it has no value.
+
+A variable without a value is an error in every mutation, and nothing is written.
 
 ### Mutation Examples in Python
 
@@ -418,8 +452,8 @@ Translates to:
 ### Mutation Operations
 
 - `create<Type>` - Create new nodes with properties
-- `update<Type>` - Update node properties by filter match
-- `delete<Type>` - Delete nodes by property match
+- `update<Type>` - Update node properties, by the node's id or the first argument
+- `delete<Type>` - Delete the nodes that meet every argument
 
 Mutations operate on node properties only. Relationship creation, update, or deletion is not supported through GraphQL mutations. Use GQL or Cypher for relationship manipulation.
 

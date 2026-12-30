@@ -34,7 +34,7 @@
 //!    flattened factorized chain built the whole product first). Disabled
 //!    when `factorized_execution` is false on the planner.
 //!
-//! 2. **EXISTS / NOT EXISTS as semi/anti joins** (`filter::extract_complex_exists`):
+//! 2. **EXISTS / NOT EXISTS as semi/anti joins** (`filter::exists_joins`):
 //!    anything more than a trivial single-hop EXISTS is rewritten to a
 //!    semi-join (EXISTS) or anti-join (NOT EXISTS) before the filter is
 //!    planned. A literal nested re-execution would re-scan the subquery
@@ -110,17 +110,18 @@ pub(crate) mod seek;
 pub(crate) mod subquery;
 pub(crate) mod value_join;
 
+use crate::query::optimizer::without_call_columns;
 use crate::query::plan::CallProcedureOp;
 #[cfg(feature = "text-index")]
 use crate::query::plan::TextScanOp;
 use crate::query::plan::{
     AddLabelOp, AggregateFunction as LogicalAggregateFunction, AggregateOp, AntiJoinOp, ApplyOp,
     BinaryOp, CreateEdgeOp, CreateElement, CreateNodeOp, CreateOp, DeleteOp, DistinctOp,
-    EntityKind as LogicalEntityKind, ExceptOp, ExpandDirection, ExpandOp, FilterOp,
+    EntityKind as LogicalEntityKind, ExceptOp, ExpandDirection, ExpandOp, FilterOp, HIDDEN_COLUMN,
     HorizontalAggregateOp, IntersectOp, JoinOp, JoinType, LeftJoinOp, LimitOp, LogicalExpression,
     LogicalOperator, LogicalPlan, MapCollectOp, MergeOp, MergeRelationshipOp, MultiWayJoinOp,
     NodeScanOp, OtherwiseOp, PathMode, RemoveLabelOp, ReturnOp, SetPropertyOp, ShortestPathOp,
-    SkipOp, SortOp, SortOrder, UnaryOp, UnionOp, UnwindOp,
+    SkipOp, SortOp, SortOrder, UnaryOp, UnionOp, UnwindOp, shown_name,
 };
 #[cfg(feature = "vector-index")]
 use crate::query::plan::{VectorMetric, VectorScanOp};
@@ -145,7 +146,7 @@ use grafeo_core::execution::operators::{
 };
 use grafeo_core::graph::GraphBackend;
 use grafeo_core::graph::{Direction, GraphStore};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::query::planner::common;
@@ -157,6 +158,60 @@ use crate::query::planner::{
     value_to_logical_type,
 };
 use crate::transaction::TransactionManager;
+
+/// What the column name of an anonymous edge starts with; a number follows.
+const ANONYMOUS_EDGE: &str = "_anon_edge_";
+
+/// The operators under `root` that give a statement its result: the sides of
+/// its set operations, which are compared as they are returned, or `root`
+/// itself without one.
+fn results_of(root: &LogicalOperator) -> Vec<&LogicalOperator> {
+    fn sides<'a>(
+        left: &'a LogicalOperator,
+        right: &'a LogicalOperator,
+    ) -> Vec<&'a LogicalOperator> {
+        [left, right].into_iter().flat_map(results_of).collect()
+    }
+    match root {
+        LogicalOperator::Union(union) => union.inputs.iter().flat_map(results_of).collect(),
+        LogicalOperator::Except(except) => sides(&except.left, &except.right),
+        LogicalOperator::Intersect(intersect) => sides(&intersect.left, &intersect.right),
+        LogicalOperator::Otherwise(otherwise) => sides(&otherwise.left, &otherwise.right),
+        // The DISTINCT of a UNION
+        LogicalOperator::Distinct(distinct)
+            if matches!(distinct.input.as_ref(), LogicalOperator::Union(_)) =>
+        {
+            results_of(&distinct.input)
+        }
+        root => vec![root],
+    }
+}
+
+/// The names the plan under `root` binds that a column name made up for an anonymous edge could
+/// be. The planner reads them for every statement it plans, so no other name is copied.
+fn edge_names_of(root: &LogicalOperator) -> GrafeoSet<String> {
+    let mut names = GrafeoSet::default();
+    crate::query::optimizer::plan_names_starting_with(root, ANONYMOUS_EDGE, &mut names);
+    names
+}
+
+/// Adds the types of the edges that the plan under `op` creates to `types`.
+fn note_created_types(op: &LogicalOperator, types: &std::cell::RefCell<Vec<String>>) {
+    match op {
+        LogicalOperator::CreateEdge(create) => types.borrow_mut().push(create.edge_type.clone()),
+        LogicalOperator::Create(create) => {
+            for element in &create.elements {
+                if let CreateElement::Edge { edge_type, .. } = element {
+                    types.borrow_mut().push(edge_type.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    for child in op.each_child() {
+        note_created_types(child, types);
+    }
+}
 
 /// How the planned query's rows reach the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,9 +288,22 @@ pub struct Planner {
     pub(super) viewing_epoch: EpochId,
     /// Counter for generating unique anonymous edge column names.
     pub(super) anon_edge_counter: std::cell::Cell<u32>,
-    /// The names the plan being planned binds, which an anonymous edge's
-    /// column name skips (a user variable `_anon_edge_0` stays the user's).
-    pub(super) plan_names: std::cell::RefCell<GrafeoSet<String>>,
+    /// The names starting with [`ANONYMOUS_EDGE`] that the plan being planned
+    /// binds, which an anonymous edge's column name skips (a user variable
+    /// `_anon_edge_0` stays the user's).
+    pub(super) taken_edge_names: std::cell::RefCell<GrafeoSet<String>>,
+    /// The names the statement gives beside the columns of its `CALL`s without
+    /// `YIELD`; `None` without such a call.
+    pub(super) names_beside_calls: std::cell::RefCell<Option<HashSet<String>>>,
+    /// The columns of the rows below a `WITH`, by its mark (see [`HIDDEN_COLUMN`]).
+    pub(super) rows_below: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    /// The addresses of the operators that give the statement its result (see
+    /// [`results_of`]). Empty for a body that passes its nodes on.
+    results: std::cell::RefCell<Vec<usize>>,
+    /// The names a `*` stands for that start with `_`: the statement's words
+    /// (see [`LogicalPlan::written_names`]) and the columns of the procedures
+    /// planned so far, which a call without `YIELD` binds unspelled.
+    pub(super) written_names: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// Edge conditions a filter hands to the variable-length expand that
     /// binds their path, to check during its search (see
     /// `plan_filter_into_variable_length_expand`).
@@ -300,7 +368,7 @@ pub struct Planner {
     correlated_row: std::cell::RefCell<Option<CorrelatedRow>>,
     /// The left inputs of the delim joins being planned, innermost last: a
     /// `DelimScan` reads the distinct values of the innermost (see
-    /// `plan_delim_join`), each with what its columns hold.
+    /// `plan_subquery_side`), each with what its columns hold.
     delim_buffers: std::cell::RefCell<
         Vec<(
             Arc<grafeo_core::execution::operators::DelimBuffer>,
@@ -320,6 +388,12 @@ pub struct Planner {
     /// [`after_write::subquery_runs_after_a_write`]): it reads the store as
     /// that write left it, not as it is while planning.
     pub(super) after_a_write: std::cell::Cell<bool>,
+    /// Whether the optimizer found that no write of the plan needs its rows
+    /// first (see [`LogicalPlan::no_rows_first`]).
+    no_rows_first: std::cell::Cell<bool>,
+    /// While the writes of a chain are planned below its top one, whether the
+    /// lowest reads the rows whole for all of them (see `plan_write_input`).
+    chain_rows_first: std::cell::Cell<Option<bool>>,
     /// When true, each physical operator is wrapped in `ProfiledOperator`.
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
@@ -327,6 +401,10 @@ pub struct Planner {
     /// The store's edge type names, read once per plan when a pattern names
     /// a type (see [`stored_edge_types`](Self::stored_edge_types)).
     edge_type_names: std::cell::OnceCell<Vec<String>>,
+    /// The types of the edges the plan creates, noted before any of it is
+    /// planned: a body that runs once a row may read a type before it
+    /// creates it.
+    created_edge_types: std::cell::RefCell<Vec<String>>,
     /// Where the plan's writers write and record their writes: the active
     /// graph's store and the transaction's changes in it. `None` outside a
     /// transaction, where writers write through the write store; a plan in
@@ -354,9 +432,14 @@ pub struct Planner {
     /// LIMITs (e.g. subqueries) without state leaking across scopes.
     pub(super) limit_hint: std::cell::Cell<Option<usize>>,
     /// The addresses of the expands of the plan being planned that run as a
-    /// reachability search (see [`reachability`]), with their mode, found when
-    /// planning starts; `None` with the search turned off, which only tests do.
-    reachability_expands: std::cell::RefCell<Option<Vec<(usize, reachability::ReachabilityMode)>>>,
+    /// reachability search (see [`reachability`]), with their mode and the
+    /// number of edge conditions they check, found when planning starts;
+    /// `None` with the search turned off, which only tests do.
+    reachability_expands:
+        std::cell::RefCell<Option<Vec<(usize, (reachability::ReachabilityMode, usize))>>>,
+    /// The paths of the plan being planned that only conditions on their edges read, with how
+    /// many there are (see [`LogicalPlan::paths_of_conditions`]).
+    paths_of_conditions: std::cell::RefCell<std::collections::HashMap<String, usize>>,
     /// The bytes one path search may hold: a variable-length expand from
     /// one input row, or a shortest-path search for one (see
     /// [`Self::with_path_search_budget`]).
@@ -385,7 +468,11 @@ impl Planner {
             transaction_id: None,
             viewing_epoch: epoch,
             anon_edge_counter: std::cell::Cell::new(0),
-            plan_names: std::cell::RefCell::new(GrafeoSet::default()),
+            taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
+            names_beside_calls: std::cell::RefCell::default(),
+            rows_below: std::cell::RefCell::default(),
+            results: std::cell::RefCell::new(Vec::new()),
+            written_names: std::cell::RefCell::default(),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
@@ -412,9 +499,12 @@ impl Planner {
             group_list_variables: std::cell::RefCell::new(GrafeoSet::default()),
             statement_writes: std::cell::Cell::new(None),
             after_a_write: std::cell::Cell::new(false),
+            no_rows_first: std::cell::Cell::new(false),
+            chain_rows_first: std::cell::Cell::new(None),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             edge_type_names: std::cell::OnceCell::new(),
+            created_edge_types: std::cell::RefCell::default(),
             recording: None,
             write_counter: Arc::default(),
             read_counter: Arc::default(),
@@ -422,6 +512,7 @@ impl Planner {
             read_only: false,
             limit_hint: std::cell::Cell::new(None),
             reachability_expands: std::cell::RefCell::new(Some(Vec::new())),
+            paths_of_conditions: std::cell::RefCell::default(),
             path_search_budget: grafeo_core::execution::operators::DEFAULT_PATH_SEARCH_BUDGET,
             path_expansions: Arc::default(),
             #[cfg(stored_procedures)]
@@ -467,7 +558,11 @@ impl Planner {
             transaction_id,
             viewing_epoch,
             anon_edge_counter: std::cell::Cell::new(0),
-            plan_names: std::cell::RefCell::new(GrafeoSet::default()),
+            taken_edge_names: std::cell::RefCell::new(GrafeoSet::default()),
+            names_beside_calls: std::cell::RefCell::default(),
+            rows_below: std::cell::RefCell::default(),
+            results: std::cell::RefCell::new(Vec::new()),
+            written_names: std::cell::RefCell::default(),
             pending_edge_conditions: std::cell::RefCell::new(Vec::new()),
             #[cfg(test)]
             filter_routes_taken: std::cell::RefCell::new(Vec::new()),
@@ -494,9 +589,12 @@ impl Planner {
             group_list_variables: std::cell::RefCell::new(GrafeoSet::default()),
             statement_writes: std::cell::Cell::new(None),
             after_a_write: std::cell::Cell::new(false),
+            no_rows_first: std::cell::Cell::new(false),
+            chain_rows_first: std::cell::Cell::new(None),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
             edge_type_names: std::cell::OnceCell::new(),
+            created_edge_types: std::cell::RefCell::default(),
             recording: None,
             write_counter: Arc::default(),
             read_counter: Arc::default(),
@@ -504,6 +602,7 @@ impl Planner {
             read_only: false,
             limit_hint: std::cell::Cell::new(None),
             reachability_expands: std::cell::RefCell::new(Some(Vec::new())),
+            paths_of_conditions: std::cell::RefCell::default(),
             path_search_budget: grafeo_core::execution::operators::DEFAULT_PATH_SEARCH_BUDGET,
             path_expansions: Arc::default(),
             #[cfg(stored_procedures)]
@@ -635,10 +734,12 @@ impl Planner {
 
     /// Where the statement's warnings go: those the translation of a plan
     /// this planner plans found, and those its run raises, a stored
-    /// procedure's body included.
+    /// procedure's body included. A planner given no statement's context
+    /// (see [`with_session_context`](Self::with_session_context)) has none:
+    /// it answers a new sink, which no result reads.
     #[must_use]
     pub fn warnings(&self) -> Arc<grafeo_common::utils::warning::WarningSink> {
-        Arc::clone(&self.session_context.warnings)
+        self.session_context.warnings.clone().unwrap_or_default()
     }
 
     /// Counts the reads into `counter` instead of a counter of its own, so
@@ -678,11 +779,10 @@ impl Planner {
     }
 
     /// The stored edge type names a pattern's `names` match: each name
-    /// itself, and every type of the store that differs from it only in
-    /// ASCII case (a pattern's types match regardless of case; the store
-    /// matches the names it is given exactly). The store's types are read
-    /// once per plan; a type a statement creates in another case while it
-    /// runs is not among them.
+    /// itself, and every type of the store, or of an edge the statement
+    /// creates, that differs from it only in ASCII case (a pattern's
+    /// types match regardless of case; the store matches the names it is
+    /// given exactly). The store's types are read once per plan.
     ///
     /// # Errors
     ///
@@ -703,6 +803,7 @@ impl Planner {
             for candidate in std::iter::once(name).chain(
                 stored
                     .iter()
+                    .chain(self.created_edge_types.borrow().iter())
                     .filter(|stored| *stored != name && stored.eq_ignore_ascii_case(name)),
             ) {
                 if !resolved.contains(candidate) {
@@ -1050,7 +1151,10 @@ impl Planner {
             if index > 0 {
                 self.set_column_kinds(before.clone());
             }
-            let (operator, columns) = self.plan_operator(branch)?;
+            if (self.results.borrow()).contains(&std::ptr::from_ref(branch).addr()) {
+                self.take_names_beside_calls(branch);
+            }
+            let (operator, columns) = self.with_records(branch, self.plan_operator(branch)?);
             held.push(
                 columns
                     .iter()
@@ -1087,11 +1191,11 @@ impl Planner {
     /// Returns the column name for the caller to push into its output columns.
     pub(super) fn register_edge_column(&self, edge_variable: &Option<String>) -> String {
         let name = edge_variable.clone().unwrap_or_else(|| {
-            let taken = self.plan_names.borrow();
+            let taken = self.taken_edge_names.borrow();
             loop {
                 let count = self.anon_edge_counter.get();
                 self.anon_edge_counter.set(count + 1);
-                let name = format!("_anon_edge_{count}");
+                let name = format!("{ANONYMOUS_EDGE}{count}");
                 if !taken.contains(&name) {
                     break name;
                 }
@@ -1143,12 +1247,49 @@ impl Planner {
         chain
     }
 
-    /// Records the names `logical_plan` binds, so the column names the
-    /// planner makes up for anonymous edges skip them.
-    fn take_plan_names(&self, logical_plan: &LogicalPlan) {
-        let mut names = self.plan_names.borrow_mut();
-        names.clear();
-        crate::query::optimizer::plan_names(&logical_plan.root, &mut names);
+    /// Records the names of `logical_plan` that the column names the planner
+    /// makes up for anonymous edges skip, the ones a `*` stands for, and the
+    /// types of the edges it creates.
+    fn take_names(&self, logical_plan: &LogicalPlan) {
+        *self.taken_edge_names.borrow_mut() = edge_names_of(&logical_plan.root);
+        self.take_names_beside_calls(&logical_plan.root);
+        note_created_types(&logical_plan.root, &self.created_edge_types);
+        self.written_names
+            .borrow_mut()
+            .clone_from(&logical_plan.written_names);
+    }
+
+    /// Records the names `plan`, a statement or a branch of one, gives beside
+    /// the columns of its `CALL`s without `YIELD`.
+    fn take_names_beside_calls(&self, plan: &LogicalOperator) {
+        *self.names_beside_calls.borrow_mut() = without_call_columns(plan).map(|plan| {
+            let mut names = HashSet::new();
+            subquery::names_given(&plan, &mut names);
+            names
+        });
+    }
+
+    /// The columns of `CALL`s without `YIELD` in the row around a body, if `items` has the mark for
+    /// all of them, but for each `n` with its mark: the body gave that name a value itself.
+    pub(super) fn call_columns_around(&self, items: &[String]) -> Vec<String> {
+        let marked = |name: &str| items.contains(&format!("{HIDDEN_COLUMN}{name}"));
+        let row = self.correlated_row.borrow();
+        let given = self.names_beside_calls.borrow();
+        let columns = (row.iter().filter(|_| marked("\u{2}"))).flat_map(|row| &row.state.columns);
+        let of_a_call = |column: &&String| {
+            let name = column.strip_prefix(HIDDEN_COLUMN);
+            (name.is_some() || !given.iter().any(|names| names.contains(*column)))
+                && !marked(&format!("\u{1}{}", name.unwrap_or(column.as_str())))
+        };
+        columns.filter(of_a_call).cloned().collect()
+    }
+
+    /// Records which operators of `logical_plan` give the statement its result.
+    fn take_results(&self, logical_plan: &LogicalPlan) {
+        *self.results.borrow_mut() = results_of(&logical_plan.root)
+            .into_iter()
+            .map(|op| std::ptr::from_ref(op).addr())
+            .collect();
     }
 
     /// Plans a logical plan into a physical operator.
@@ -1158,15 +1299,25 @@ impl Planner {
     /// Returns an error if the logical plan contains unsupported operators
     /// or invalid expressions.
     pub fn plan(&self, logical_plan: &LogicalPlan) -> Result<PhysicalPlan> {
+        self.take_results(logical_plan);
+        let PhysicalPlan { operator, columns } = self.plan_columns(logical_plan)?;
+        let (operator, columns) = self.with_records(&logical_plan.root, (operator, columns));
+        Ok(PhysicalPlan { operator, columns })
+    }
+
+    /// [`plan`](Self::plan) of a statement or a stored procedure's body whose
+    /// columns pass its nodes and edges on, as references.
+    pub(crate) fn plan_columns(&self, logical_plan: &LogicalPlan) -> Result<PhysicalPlan> {
         let _span = grafeo_debug_span!("grafeo::query::plan");
         grafeo_common::work::count(grafeo_common::work::Work::PlanBuilt, 1);
         self.check_statement_scope();
-        let _warnings = grafeo_core::execution::warnings::enter(self.warnings());
-        self.take_plan_names(logical_plan);
+        let warnings = self.warnings();
+        warnings.raise_all(logical_plan.warnings);
+        let _warnings = grafeo_core::execution::warnings::enter(warnings);
+        self.take_names(logical_plan);
+        self.no_rows_first.set(logical_plan.no_rows_first);
+        (self.paths_of_conditions).replace(logical_plan.paths_of_conditions.clone());
         self.find_reachability_expands(&logical_plan.root);
-        self.session_context
-            .warnings
-            .raise_all(logical_plan.warnings);
         let (operator, columns) = self.plan_operator(&logical_plan.root)?;
         let operator = self.shuffled_root(logical_plan, operator);
         Ok(PhysicalPlan { operator, columns })
@@ -1190,12 +1341,14 @@ impl Planner {
         self.profiling.set(true);
         self.profile_entries.borrow_mut().clear();
         self.check_statement_scope();
-        let _warnings = grafeo_core::execution::warnings::enter(self.warnings());
-        self.take_plan_names(logical_plan);
+        let warnings = self.warnings();
+        warnings.raise_all(logical_plan.warnings);
+        let _warnings = grafeo_core::execution::warnings::enter(warnings);
+        self.take_names(logical_plan);
+        self.take_results(logical_plan);
+        self.no_rows_first.set(logical_plan.no_rows_first);
+        (self.paths_of_conditions).replace(logical_plan.paths_of_conditions.clone());
         self.find_reachability_expands(&logical_plan.root);
-        self.session_context
-            .warnings
-            .raise_all(logical_plan.warnings);
 
         let result = self.plan_operator(&logical_plan.root);
 
@@ -1203,31 +1356,90 @@ impl Planner {
         let (operator, columns) = result?;
         let entries = self.profile_entries.borrow_mut().drain(..).collect();
 
+        let (operator, columns) = self.with_records(&logical_plan.root, (operator, columns));
         Ok((PhysicalPlan { operator, columns }, entries))
     }
 
+    /// `planned`, the plan of `op`, with records for the nodes and edges a stored
+    /// procedure passes on where `op` gives a statement its result (see
+    /// [`results_of`]) and no RETURN makes them: `CALL mine()`, or a `YIELD`
+    /// that ends the statement.
+    fn with_records(
+        &self,
+        op: &LogicalOperator,
+        planned: (Box<dyn Operator>, Vec<String>),
+    ) -> (Box<dyn Operator>, Vec<String>) {
+        fn ends_in_a_call(op: &LogicalOperator) -> bool {
+            match op {
+                LogicalOperator::CallProcedure(_) => true,
+                LogicalOperator::Return(_) => false,
+                op => op.children().into_iter().any(ends_in_a_call),
+            }
+        }
+        let address = std::ptr::from_ref(op).addr();
+        let hidden = |column: &String| column.starts_with(HIDDEN_COLUMN);
+        if !(self.references.get() || planned.1.iter().any(hidden))
+            || !self.results.borrow().contains(&address)
+            || !ends_in_a_call(op)
+        {
+            return planned;
+        }
+        let (operator, columns) = planned;
+        let (kept, columns): (Vec<usize>, Vec<String>) = (columns.iter().enumerate())
+            .filter_map(|(index, column)| Some((index, shown_name(column, &columns)?.to_string())))
+            .unzip();
+        for column in &columns {
+            self.set_column_entity(column, None);
+        }
+        let operator = ProjectOperator::with_store(
+            operator,
+            kept.into_iter().map(ProjectExpr::Column).collect(),
+            vec![LogicalType::Any; columns.len()],
+            Arc::clone(&self.store) as Arc<dyn GraphStore>,
+            self.read_view(),
+        )
+        .resolving_references();
+        (Box::new(operator), columns)
+    }
+
+    /// `value` as its record when it is a node or an edge itself.
+    #[cfg(stored_procedures)]
+    pub(crate) fn record_of(
+        &self,
+        value: Value,
+    ) -> std::result::Result<Value, grafeo_core::execution::operators::OperatorError> {
+        grafeo_core::execution::operators::record_of(self.store.as_ref(), self.read_view(), value)
+    }
+
     /// Finds the variable-length expands of `root` that run as a
-    /// reachability search, for [`Self::reachability_mode`].
+    /// reachability search, for [`Self::reachability_of`].
     fn find_reachability_expands(&self, root: &LogicalOperator) {
         if let Some(found) = self.reachability_expands.borrow_mut().as_mut() {
-            *found = reachability::reachability_expands(root)
+            *found = reachability::reachability_expands(root, self.equal_across_kinds())
                 .into_iter()
-                .map(|(expand, mode)| (std::ptr::from_ref(expand).addr(), mode))
+                .map(|found| {
+                    let address = std::ptr::from_ref(found.expand).addr();
+                    (address, (found.mode, found.conditions))
+                })
                 .collect();
         }
     }
 
-    /// How `expand` runs as a reachability search, if it does. A copy of the
+    /// How `expand` runs as a reachability search, if it does, and how many
+    /// edge conditions it checks then. A copy of the
     /// plan made while planning has other addresses, so its expands enumerate
     /// their walks: slower, never wrong.
-    fn reachability_mode(&self, expand: &ExpandOp) -> Option<reachability::ReachabilityMode> {
+    fn reachability_of(
+        &self,
+        expand: &ExpandOp,
+    ) -> Option<(reachability::ReachabilityMode, usize)> {
         let address = std::ptr::from_ref(expand).addr();
         self.reachability_expands
             .borrow()
             .as_ref()?
             .iter()
             .find(|(found, _)| *found == address)
-            .map(|(_, mode)| *mode)
+            .map(|(_, search)| *search)
     }
 
     /// Runs `plan` with profiling off. A subquery inside an expression
@@ -1243,8 +1455,7 @@ impl Planner {
         planned
     }
 
-    /// If profiling is enabled, wraps a planned result in `ProfiledOperator`
-    /// and records a [`ProfileEntry`](crate::query::profile::ProfileEntry).
+    /// If profiling is enabled, a planned result as [`Self::profiled`].
     fn maybe_profile(
         &self,
         result: Result<(Box<dyn Operator>, Vec<String>)>,
@@ -1254,19 +1465,26 @@ impl Planner {
             let (physical, columns) = result?;
             let mut label = op.display_label();
             if let LogicalOperator::Expand(expand) = op
-                && let Some(mode) = self.reachability_mode(expand)
+                && let Some((mode, _)) = self.reachability_of(expand)
             {
                 label.push(' ');
                 label.push_str(mode.marker());
             }
-            let (entry, stats) =
-                crate::query::profile::ProfileEntry::new(physical.profile_name(), label);
-            let profiled = grafeo_core::execution::ProfiledOperator::new(physical, stats);
-            self.profile_entries.borrow_mut().push(entry);
-            Ok((Box::new(profiled), columns))
+            Ok((self.profiled(physical, label), columns))
         } else {
             result
         }
+    }
+
+    /// `physical` in a `ProfiledOperator`, with its
+    /// [`ProfileEntry`](crate::query::profile::ProfileEntry) recorded.
+    fn profiled(&self, physical: Box<dyn Operator>, label: String) -> Box<dyn Operator> {
+        let (entry, stats) =
+            crate::query::profile::ProfileEntry::new(physical.profile_name(), label);
+        self.profile_entries.borrow_mut().push(entry);
+        Box::new(grafeo_core::execution::ProfiledOperator::new(
+            physical, stats,
+        ))
     }
 
     /// Plans the input of an operator that can start a query. `Empty`, the
@@ -1306,7 +1524,11 @@ impl Planner {
             // which flattens nothing.
             LogicalOperator::Expand(expand) => self.plan_expand(expand),
             LogicalOperator::Return(ret) => self.plan_return(ret),
-            LogicalOperator::Filter(filter) => self.plan_filter(filter),
+            LogicalOperator::Filter(filter) => {
+                let (operator, row) = self.plan_filter(filter)?;
+                self.check_filter_names(filter, &row)?;
+                Ok((operator, row))
+            }
             LogicalOperator::Project(project) => self.plan_project(project),
             LogicalOperator::Limit(limit) => self.plan_limit(limit),
             LogicalOperator::Skip(skip) => self.plan_skip(skip),
@@ -1326,7 +1548,7 @@ impl Planner {
             LogicalOperator::Delete(delete) => self.plan_delete(delete),
             LogicalOperator::LeftJoin(left_join) => self.plan_left_join(left_join),
             LogicalOperator::AntiJoin(anti_join) => self.plan_anti_join(anti_join),
-            LogicalOperator::MarkJoin(mark) => self.plan_mark_join(mark),
+            LogicalOperator::SubqueryJoin(join) => self.plan_subquery_join(join),
             LogicalOperator::Unwind(unwind) => self.plan_unwind(unwind),
             LogicalOperator::Merge(merge) => self.plan_merge(merge),
             LogicalOperator::MergeRelationship(merge_rel) => {
@@ -1337,10 +1559,21 @@ impl Planner {
             LogicalOperator::SetProperty(set_prop) => self.plan_set_property(set_prop),
             LogicalOperator::ShortestPath(sp) => self.plan_shortest_path(sp),
             LogicalOperator::MapCollect(mc) => self.plan_map_collect(mc),
-            LogicalOperator::CallProcedure(call) if load::is_load(call) => {
-                self.plan_load_call(call)
+            LogicalOperator::CallProcedure(call) => {
+                let (operator, mut columns) = self.plan_aside(|| self.plan_call_procedure(call))?;
+                self.written_names
+                    .borrow_mut()
+                    .extend(columns.iter().cloned());
+                let beside = self.names_beside_calls.borrow();
+                let beside = beside.as_ref().filter(|_| call.yield_items.is_none());
+                for column in &mut columns {
+                    if beside.is_some_and(|names| names.contains(column)) {
+                        column.insert_str(0, HIDDEN_COLUMN);
+                    }
+                    self.set_column_entity(column, None);
+                }
+                Ok((operator, columns))
             }
-            LogicalOperator::CallProcedure(call) => self.plan_call_procedure(call),
             LogicalOperator::ParameterScan(param_scan) => self.plan_parameter_scan(param_scan),
             LogicalOperator::DelimScan(scan) => self.plan_delim_scan(scan),
             LogicalOperator::MultiWayJoin(mwj) => self.plan_multi_way_join(mwj),
@@ -1430,7 +1663,7 @@ impl Planner {
             LogicalEntityKind::Node => EntityKind::Node,
         };
 
-        let function = convert_aggregate_function(ha.function);
+        let function = self.aggregate_function(ha.function);
         let input_column_count = child_columns.len();
 
         let operator: Box<dyn Operator> = Box::new(
@@ -2306,6 +2539,7 @@ mod tests {
                     })),
                     pushdown_hint: None,
                 })),
+                passes_on: false,
             })),
         }));
 
@@ -2416,6 +2650,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
+                passes_on: false,
             })),
         }));
 
@@ -2446,6 +2681,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
+                passes_on: false,
             })),
         }));
 
@@ -2471,7 +2707,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
-                columns: None,
+                columns: crate::query::plan::DistinctColumns::All,
             })),
         }));
 
@@ -2497,7 +2733,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
-                columns: Some(vec!["n".to_string()]),
+                columns: crate::query::plan::DistinctColumns::Only(vec!["n".to_string()]),
             })),
         }));
 
@@ -2524,7 +2760,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
-                columns: Some(vec!["nonexistent".to_string()]),
+                columns: crate::query::plan::DistinctColumns::Only(vec!["nonexistent".to_string()]),
             })),
         }));
 
@@ -3303,6 +3539,7 @@ mod tests {
                     label: None,
                     input: None,
                 })),
+                passes_on: false,
             })),
         }));
 
@@ -3907,6 +4144,7 @@ mod tests {
             ],
             input: Box::new(scan_person("n")),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         let logical = LogicalPlan::new(LogicalOperator::MapCollect(MapCollectOp {
             key_var: "k".to_string(),

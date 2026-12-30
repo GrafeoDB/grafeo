@@ -4,8 +4,10 @@
 //! including SPARQL constraint dispatch via `SessionSparqlExecutor`.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
+use grafeo_adapters::query::sparql::{Lexer, TokenKind};
 use grafeo_common::types::Value;
 use grafeo_core::graph::rdf::shacl::{ShaclError, SparqlExecutor, ValidationReport};
 use grafeo_core::graph::rdf::{RdfStore, Term};
@@ -48,31 +50,32 @@ impl SparqlExecutor for SessionSparqlExecutor<'_> {
         query: &str,
         this_binding: &Term,
     ) -> Result<Vec<HashMap<String, Term>>, ShaclError> {
-        // Substitute $this with the N-Triples representation of the focus node.
-        // IRIs are validated to prevent SPARQL injection via crafted terms.
-        let this_str = match this_binding {
-            Term::Iri(iri) => {
-                let iri_str = iri.as_str();
-                if !is_safe_iri(iri_str) {
-                    return Err(ShaclError::SparqlError(format!(
-                        "IRI contains characters unsafe for SPARQL embedding: {iri_str}"
-                    )));
-                }
-                format!("<{iri_str}>")
+        // Each IRI put into the query gets a prefix of its own, as one in angle brackets is an
+        // error where the shape declares its scheme as a prefix.
+        let mut prologue = String::new();
+        let mut name_of = |iri: &str, prefix: &str| {
+            // Validated to prevent SPARQL injection via crafted terms.
+            if !is_safe_iri(iri) {
+                return Err(ShaclError::SparqlError(format!(
+                    "IRI contains characters unsafe for SPARQL embedding: {iri}"
+                )));
             }
+            let _ = write!(prologue, "PREFIX {prefix}: <{iri}> ");
+            // The space keeps a `.` that follows out of the name.
+            Ok(format!("{prefix}: "))
+        };
+
+        // Substitute $this with the focus node.
+        let this_str = match this_binding {
+            Term::Iri(iri) => name_of(iri.as_str(), "grafeo_this")?,
             Term::BlankNode(bnode) => format!("_:{}", bnode.id()),
             Term::Literal(lit) => {
                 let escaped = escape_ntriples(lit.value());
                 if let Some(lang) = lit.language() {
                     format!("\"{escaped}\"@{}", lang)
                 } else if lit.datatype() != "http://www.w3.org/2001/XMLSchema#string" {
-                    let dt = lit.datatype();
-                    if !is_safe_iri(dt) {
-                        return Err(ShaclError::SparqlError(format!(
-                            "Datatype IRI contains unsafe characters: {dt}"
-                        )));
-                    }
-                    format!("\"{escaped}\"^^<{dt}>")
+                    let datatype = name_of(lit.datatype(), "grafeo_this")?;
+                    format!("\"{escaped}\"^^{datatype}")
                 } else {
                     format!("\"{escaped}\"")
                 }
@@ -84,25 +87,36 @@ impl SparqlExecutor for SessionSparqlExecutor<'_> {
             }
         };
 
-        let mut substituted = query.replace("$this", &this_str);
+        // By token: the text of a string and a name such as `$thisOne` stay as written.
+        let mut substituted = String::new();
+        let mut copied = 0;
+        let mut lexer = Lexer::new(query);
+        loop {
+            let token = lexer.next_token();
+            if token.kind == TokenKind::Eof {
+                break;
+            }
+            if token.kind == TokenKind::Variable && token.text == "$this" {
+                substituted.push_str(&query[copied..token.span.start]);
+                substituted.push_str(&this_str);
+                copied = token.span.end;
+            }
+        }
+        substituted.push_str(&query[copied..]);
 
         // Scope to named data graph via FROM clause when configured
         if let Some(ref graph) = self.graph_name {
-            if !is_safe_iri(graph) {
-                return Err(ShaclError::SparqlError(format!(
-                    "Graph name contains characters unsafe for SPARQL embedding: {graph}"
-                )));
-            }
+            let graph = name_of(graph, "grafeo_graph")?;
             // Case-insensitive WHERE detection
             let upper = substituted.to_uppercase();
             if let Some(pos) = upper.find("WHERE") {
-                substituted.insert_str(pos, &format!("FROM <{graph}> "));
+                substituted.insert_str(pos, &format!("FROM {graph}"));
             }
         }
 
         let result = self
             .session
-            .execute_sparql(&substituted)
+            .execute_sparql(&(prologue + &substituted))
             .map_err(|e| ShaclError::SparqlError(e.to_string()))?;
 
         // Convert QueryResult rows to Vec<HashMap<String, Term>>

@@ -3,7 +3,8 @@
 # A map literal has one entry per key and a list literal one item per
 # expression, null where the expression has no value (see the rosetta file
 # literals_keep_missing_values.gtest). In Cypher this also reaches a map
-# projection (`p {.w}` is `{w: null}` for a node without `w`), `SET +=` (a
+# projection (`p {.w}` is `{w: null}` for a node without `w`, and null for a
+# `p` that is null), `SET +=` (a
 # null entry removes the property, as openCypher defines it) and UNWIND of a
 # list literal (one row per item). The missing entries and items used to be
 # left out.
@@ -24,6 +25,257 @@ tests:
     expect:
       rows:
         - ["{name: Jules, w: null}"]
+
+  # Reported by Meehai in #861: this case and the seven after it.
+  - name: a_map_projection_of_null_is_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) RETURN f {.name} AS friend"
+    expect:
+      rows:
+        - [null]
+
+  - name: collect_leaves_out_the_map_projection_of_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) RETURN size(collect(f {.name})) AS friends"
+    expect:
+      rows:
+        - [0]
+
+  - name: a_map_projection_is_a_map_for_a_match_and_null_without_one
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) RETURN p.name AS name, f {.name} AS friend ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, "{name: Gus}"]
+        - [Gus, null]
+
+  - name: a_map_projection_of_every_property_is_a_map_for_a_match_and_null_without_one
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) RETURN p.name AS name, f {.*} AS friend ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, "{name: Gus}"]
+        - [Gus, null]
+
+  - name: collect_of_a_map_projection_holds_the_matches_only
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) RETURN p.name AS name, collect(f {.name}) AS friends ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, "[{name: Gus}]"]
+        - [Gus, "[]"]
+
+  - name: is_null_finds_the_person_without_a_map_projection
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) WITH p, f {.name} AS friend WHERE friend IS NULL RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: a_map_projection_of_a_null_literal_is_null
+    query: "WITH null AS m RETURN m {.a} AS m"
+    expect:
+      rows:
+        - [null]
+
+  - name: properties_of_null_is_null_as_its_map_projection_is
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) RETURN p.name AS name, properties(f) AS a, f {.*} AS b ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, "{name: Gus}", "{name: Gus}"]
+        - [Gus, null, null]
+
+  - name: a_map_projection_of_a_value_without_properties_has_null_entries
+    query: "UNWIND [1, 'Alix', true, [1, 2]] AS x RETURN x {.name} AS a, x {.*} AS b, x {.name, n: 1} AS c"
+    expect:
+      rows:
+        - ["{name: null}", "{}", "{n: 1, name: null}"]
+        - ["{name: null}", "{}", "{n: 1, name: null}"]
+        - ["{name: null}", "{}", "{n: 1, name: null}"]
+        - ["{name: null}", "{}", "{n: 1, name: null}"]
+
+  - name: every_kind_of_entry_is_left_out_for_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) RETURN f {.*} AS a, f {.name, x: 1} AS b, f {.*, x: 1} AS c, f {} AS d"
+    expect:
+      rows:
+        - [null, null, null, null]
+
+  - name: is_null_finds_the_map_projection_of_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) WITH p, f {.name} AS friend WHERE friend IS NULL RETURN p.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: a_map_projection_of_a_renamed_null_node_is_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) WITH p, f AS g RETURN p.name AS name, g {.name} AS friend, g {.*} AS every ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, "{name: Gus}", "{name: Gus}"]
+        - [Gus, null, null]
+
+  - name: a_delete_of_the_rows_whose_map_projection_is_null_deletes_those_only
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) WITH p, f {.name} AS friend WHERE friend IS NULL DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: a_map_projection_of_a_null_edge_is_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[r]->() RETURN r {.*} AS a, r {.since} AS b"
+    expect:
+      rows:
+        - [null, null]
+
+  - name: a_map_projection_of_a_null_value_is_null
+    query: "WITH null AS m RETURN m {.a} AS a, m {.*} AS b, m {.a, x: 1} AS c"
+    expect:
+      rows:
+        - [null, null, null]
+
+  - name: a_map_projection_of_a_map_keeps_a_missing_key_as_null
+    query: "WITH {a: 1} AS m RETURN m {.a, .b, x: 2} AS m"
+    expect:
+      rows:
+        - ["{a: 1, b: null, x: 2}"]
+
+  - name: a_nested_map_projection_of_null_is_a_null_entry
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) RETURN p {.name, friend: f {.name}} AS a, f {.name, of: p {.name}} AS b"
+    expect:
+      rows:
+        - ["{friend: null, name: Alix}", null]
+
+  - name: a_map_projection_of_null_in_a_list_comprehension_is_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) RETURN [x IN [f, p] | x {.name}] AS nodes, [m IN [null, {a: 1}] | m {.a}] AS maps"
+    expect:
+      rows:
+        - ["[null, {name: Alix}]", "[null, {a: 1}]"]
+
+  - name: a_map_projection_of_null_groups_with_null
+    setup:
+      - "CREATE (:Person {name: 'Alix'})"
+      - "CREATE (:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-->(f) WITH f {.name} AS friend, count(*) AS c RETURN friend, c"
+    expect:
+      rows:
+        - [null, 2]
+
+  - name: set_plus_equals_the_map_projection_of_null_changes_nothing
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Friend {name: 'Gus', age: 25}), (:Person {name: 'Mia', age: 40})"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(f) SET p += f {.name}"
+      - "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY age"
+    expect:
+      ordered: true
+      rows:
+        - [Gus, 30]
+        - [Mia, 40]
+
+  - name: set_plus_equals_a_variable_with_the_map_projection_of_null_changes_nothing
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Friend {name: 'Gus', age: 25}), (:Person {name: 'Mia', age: 40})"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(f) WITH p, f {.name} AS m SET p += m"
+      - "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY age"
+    expect:
+      ordered: true
+      rows:
+        - [Gus, 30]
+        - [Mia, 40]
+
+  - name: set_equals_the_map_projection_of_null_changes_nothing
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Friend {name: 'Gus', age: 25}), (:Person {name: 'Mia', age: 40})"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(f) SET p = f {.name}"
+      - "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Gus, null]
+        - [Mia, 40]
+
+  - name: set_equals_the_map_projection_of_every_property_of_null_changes_nothing
+    setup:
+      - "CREATE (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Friend {name: 'Gus', age: 25}), (:Person {name: 'Mia', age: 40})"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(f) SET p = f {.*}"
+      - "MATCH (p:Person) RETURN p.name AS name, p.age AS age ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Gus, 25]
+        - [Mia, 40]
+
+  - name: a_property_set_to_the_map_projection_of_null_is_not_there
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Friend {name: 'Gus'}), (:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(f) SET p.m = f {.name}"
+      - "MATCH (p:Person) RETURN p.name AS name, p.m AS m, size(keys(p)) AS properties ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, "{name: Gus}", 2]
+        - [Mia, null, 1]
+
+  - name: a_node_created_with_the_map_projection_of_null_has_no_such_property
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS]->(:Friend {name: 'Gus'}), (:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(f) CREATE (:Card {name: p.name, m: f {.name}})"
+      - "MATCH (c:Card) RETURN c.name AS name, c.m AS m, size(keys(c)) AS properties ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix, "{name: Gus}", 2]
+        - [Mia, null, 1]
+
+  - name: a_node_in_a_map_projection_stays_a_node
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS {since: 2020}]->(:City {name: 'Prague'})"
+    query: "MATCH (p:Person)-[r]->(c) WITH p, c, p {.name, at: c, via: r} AS m RETURN p {.name, at: c}.at.name AS city, labels(m.at) AS labels, type(m.via) AS via"
+    expect:
+      rows:
+        - [Prague, "[City]", KNOWS]
+
+  - name: a_node_in_a_case_stays_a_node
+    setup:
+      - "CREATE (:Person {name: 'Alix'})-[:KNOWS {since: 2020}]->(:City {name: 'Prague'})"
+    query: "MATCH (p:Person)-->(c) UNWIND [1, 2, 3] AS i RETURN i, (CASE i WHEN 1 THEN {at: c} WHEN 2 THEN {at: p} END).at.name AS name"
+    expect:
+      rows:
+        - [1, Prague]
+        - [2, Alix]
+        - [3, null]
 
   - name: set_plus_equals_with_a_missing_value_removes_the_property
     setup:

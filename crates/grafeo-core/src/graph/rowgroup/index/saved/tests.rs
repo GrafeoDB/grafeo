@@ -121,8 +121,8 @@ enum Build {
     },
 }
 
-/// Every form the round trips cover: plain, each quantization fitted, and
-/// scalar and product before their fit.
+/// Every form the round trips cover: plain, each quantization (product
+/// fitted) and, before the threshold, scalar and product.
 fn every_build() -> Vec<Build> {
     let quantized = |quantization, threshold| Build::Quantized {
         quantization,
@@ -341,7 +341,7 @@ fn equal_content_writes_equal_bytes() {
 #[test]
 fn pieces_keep_to_their_row_group_and_their_cap() {
     let (index, _) = built(Build::Quantized {
-        quantization: QuantizationType::Scalar,
+        quantization: QuantizationType::Product { num_subvectors: 4 },
         threshold: 10,
     });
     for max_bytes in [1, 120, 512, 1 << 20] {
@@ -662,10 +662,11 @@ fn member_counts_that_break_the_rules_are_refused() {
 /// Sections whose pieces, members, aliases or quantizer break the rules.
 #[test]
 fn an_index_that_breaks_the_rules_is_refused() {
-    let (index, _) = built(Build::Quantized {
-        quantization: QuantizationType::Scalar,
+    let coded = Build::Quantized {
+        quantization: QuantizationType::Product { num_subvectors: 4 },
         threshold: 10,
-    });
+    };
+    let (index, _) = built(coded);
     let (chunks, _) = written(&index, &[], 512);
     let first_piece = chunks.position(|meta| meta.kind == ChunkKind::Column);
     let refuse = |case: &str, chunks: &Chunks, build: Build, says: &str| {
@@ -675,25 +676,16 @@ fn an_index_that_breaks_the_rules_is_refused() {
             "{case}: {error}"
         );
     };
-    let scalar = Build::Quantized {
-        quantization: QuantizationType::Scalar,
-        threshold: 10,
-    };
 
     let mut across = chunks.clone();
     across.metas[first_piece].row_start = ROWS_PER_GROUP - 1;
     across.metas[first_piece].row_count = 2;
-    refuse(
-        "a piece across two row groups",
-        &across,
-        scalar,
-        "row group",
-    );
+    refuse("a piece across two row groups", &across, coded, "row group");
 
     let mut overlapping = chunks.clone();
     let second = first_piece + 1;
     overlapping.metas[second].row_start = overlapping.metas[first_piece].row_start;
-    refuse("overlapping pieces", &overlapping, scalar, "row group");
+    refuse("overlapping pieces", &overlapping, coded, "row group");
 
     let mut fewer = chunks.clone();
     fewer.metas.remove(second);
@@ -701,7 +693,7 @@ fn an_index_that_breaks_the_rules_is_refused() {
     refuse(
         "a member count that does not add up",
         &fewer,
-        scalar,
+        coded,
         "members",
     );
 
@@ -729,7 +721,7 @@ fn an_index_that_breaks_the_rules_is_refused() {
     refuse(
         "graph nodes without an entry point",
         &no_entry,
-        scalar,
+        coded,
         "no entry point",
     );
 
@@ -799,12 +791,139 @@ fn the_list_stream_round_trips_and_refuses_what_breaks_it() {
     }
 }
 
+/// The chunk `meta` of a scalar index, whose bytes are `bytes`, as 0.6.4 wrote it once
+/// `quantizer` was fitted: a code beside each member of a piece, or the quantizer as the stream.
+pub(super) fn with_scalar_codes(
+    meta: &ChunkMeta,
+    bytes: &[u8],
+    quantizer: &ScalarQuantizer,
+    vector: impl Fn(NodeId) -> Arc<[f32]>,
+) -> Bytes {
+    if meta.kind == ChunkKind::Stream {
+        let fitted = SavedQuantizer::Scalar(quantizer.clone());
+        return Bytes::from(encode_quantizer(1, &fitted).unwrap());
+    }
+    let mut cutter = PieceCutter::new(usize::MAX);
+    for (id, node, _) in decode_piece(bytes, meta.row_start, meta.row_count, None).unwrap() {
+        let code = quantizer.quantize(&vector(id));
+        assert!(cutter.push(&(id, node, Some(code))).unwrap().is_none());
+    }
+    let (row_start, row_count, bytes) = cutter.finish().unwrap().unwrap();
+    assert_eq!((row_start, row_count), (meta.row_start, meta.row_count));
+    Bytes::from(bytes)
+}
+
+/// `chunks`, those of a scalar index over `store`, [`with_scalar_codes`].
+fn as_0_6_4_saved(chunks: &Chunks, store: &Store) -> Chunks {
+    let quantizer = fitted_scalar(store);
+    let mut old = chunks.clone();
+    for (at, meta) in chunks.metas.iter().enumerate() {
+        if meta.kind == ChunkKind::Column || (meta.kind == ChunkKind::Stream && meta.column_id == 6)
+        {
+            let vector = |id| store.get_vector(id).unwrap();
+            old.bytes[at] = with_scalar_codes(meta, &chunks.bytes[at], &quantizer, vector);
+        }
+    }
+    old
+}
+
+/// A scalar quantizer fitted to the vectors of `store`.
+fn fitted_scalar(store: &Store) -> ScalarQuantizer {
+    let vectors = store.0.read();
+    let refs: Vec<&[f32]> = vectors.values().map(AsRef::as_ref).collect();
+    ScalarQuantizer::train(&refs)
+}
+
+/// A scalar index 0.6.4 saved with codes comes back whole and without them: the members, the
+/// searches and the size of one that never had any, and what it writes is what that one writes.
+/// So does one 0.6.4 saved before its fit, with its samples.
+#[test]
+fn a_scalar_index_0_6_4_saved_comes_back_without_its_codes() {
+    let build = Build::Quantized {
+        quantization: QuantizationType::Scalar,
+        threshold: 10,
+    };
+    let (index, store) = built(build);
+    for max_bytes in [512, 1 << 20] {
+        let (chunks, _) = written(&index, &[NodeId::new(8)], max_bytes);
+        let coded = as_0_6_4_saved(&chunks, &store);
+        let mut sampled = chunks.clone();
+        let stream = |meta: &ChunkMeta| meta.kind == ChunkKind::Stream && meta.column_id == 6;
+        let samples = SavedQuantizer::Unfitted(ids()[..9].to_vec());
+        sampled.bytes[chunks.position(stream)] =
+            Bytes::from(encode_quantizer(1, &samples).unwrap());
+        for (case, old) in [("fitted", coded), ("before its fit", sampled)] {
+            let (back, listed) = restored(build, &old).unwrap();
+            assert_eq!(listed, vec![NodeId::new(8)], "{case}");
+            assert_eq!(content(&back), content(&index), "{case}");
+            assert_eq!(searches(&back, &store), searches(&index, &store), "{case}");
+            let quantized = back.as_quantized().unwrap();
+            assert_eq!(quantized.code_length(), None, "{case}");
+            assert_eq!(quantized.memory_usage(), 0, "{case}");
+            assert_eq!(back.counted_bytes(), back.heap_memory_bytes(), "{case}");
+            let (again, _) = written(&back, &[NodeId::new(8)], max_bytes);
+            assert_eq!(again.metas, chunks.metas, "{case}");
+            assert_eq!(again.bytes, chunks.bytes, "{case}");
+        }
+    }
+}
+
+/// The codes 0.6.4 saved of a scalar index are checked as before though they are not kept: of
+/// another length, cut short, missing, of more members than the piece has, or beside a quantizer
+/// of other dimensions they are damage.
+#[test]
+fn damaged_codes_of_a_scalar_index_0_6_4_saved_are_refused() {
+    let build = Build::Quantized {
+        quantization: QuantizationType::Scalar,
+        threshold: 10,
+    };
+    let (index, store) = built(build);
+    let (chunks, _) = written(&index, &[], 1 << 20);
+    let old = as_0_6_4_saved(&chunks, &store);
+    let piece = old.position(|meta| meta.kind == ChunkKind::Column);
+    let stream = old.position(|meta| meta.kind == ChunkKind::Stream && meta.column_id == 6);
+    let with = |at: usize, bytes: Vec<u8>| {
+        let mut damaged = old.clone();
+        damaged.bytes[at] = Bytes::from(bytes);
+        damaged
+    };
+    let whole = old.bytes[piece].to_vec();
+    let mut other_length = whole.clone();
+    // The last member's code ends the piece, its length before it.
+    let length = whole.len() - DIMENSIONS - 4;
+    assert_eq!(whole[length..length + 4], 8_u32.to_le_bytes());
+    other_length[length] = 7;
+    let mut more_members = whole.clone();
+    more_members[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let narrow = ScalarQuantizer::train(&[&[0.0; 4], &[1.0; 4]]);
+    let narrow = encode_quantizer(1, &SavedQuantizer::Scalar(narrow)).unwrap();
+    for (case, damaged) in [
+        ("another length", with(piece, other_length)),
+        ("cut short", with(piece, whole[..whole.len() - 1].to_vec())),
+        ("missing", with(piece, chunks.bytes[piece].to_vec())),
+        ("a member too many", with(piece, more_members)),
+        ("a quantizer of 4 dimensions", with(stream, narrow)),
+    ] {
+        let error = restored(build, &damaged).map(drop).unwrap_err();
+        assert!(matches!(error, Error::Corruption(_)), "{case}: {error}");
+    }
+}
+
 #[test]
 fn the_quantizer_stream_round_trips_and_refuses_what_breaks_it() {
-    for build in every_build().into_iter().skip(2) {
-        let (index, _) = built(build);
-        let kind = quantizer_kind(&index).unwrap();
-        let saved = index.as_quantized().unwrap().saved_quantizer();
+    let mut cases: Vec<(String, u8, SavedQuantizer)> = every_build()
+        .into_iter()
+        .skip(2)
+        .map(|build| {
+            let (index, _) = built(build);
+            let saved = index.as_quantized().unwrap().saved_quantizer();
+            (format!("{build:?}"), quantizer_kind(&index).unwrap(), saved)
+        })
+        .collect();
+    let (_, store) = built(Build::Plain);
+    let scalar = SavedQuantizer::Scalar(fitted_scalar(&store));
+    cases.push(("a scalar quantizer of 0.6.4".to_string(), 1, scalar));
+    for (build, kind, saved) in cases {
         assert_eq!(
             decode_quantizer(&encode_quantizer(kind, &saved).unwrap(), kind).unwrap(),
             saved,

@@ -350,6 +350,11 @@ impl<'a> Lexer<'a> {
             '%' => TokenKind::Percent,
             '&' => TokenKind::Ampersand,
             '*' => TokenKind::Star,
+            // A comment that is closed was skipped above.
+            '/' if self.current_char() == '*' => {
+                self.pos = self.source.len();
+                TokenKind::Error
+            }
             '/' => TokenKind::Slash,
             '+' => TokenKind::Plus,
             '.' => TokenKind::Dot,
@@ -453,7 +458,8 @@ impl<'a> Lexer<'a> {
                     self.line += 1;
                     self.column = 1;
                 }
-                '/' if self.peek_char() == '*' => {
+                // A comment that is not closed stays: it is an error token.
+                '/' if self.peek_char() == '*' && self.source[self.pos + 2..].contains("*/") => {
                     // Block comment
                     self.advance(); // /
                     self.advance(); // *
@@ -774,6 +780,27 @@ mod tests {
         let mut lexer = Lexer::new("SELECT /* block\ncomment */ FROM");
         assert_eq!(lexer.next_token().kind, TokenKind::Select);
         assert_eq!(lexer.next_token().kind, TokenKind::From);
+    }
+
+    /// Reported by weeksie in #881.
+    #[test]
+    fn a_block_comment_that_is_not_closed_is_an_error_token() {
+        for comment in ["/*", "/*/", "/* LIMIT 1", "/* a\n* / b", "/* é // /*"] {
+            let source = format!("SELECT /* closed */ {comment}");
+            let mut lexer = Lexer::new(&source);
+            assert_eq!(lexer.next_token().kind, TokenKind::Select);
+            let token = lexer.next_token();
+            assert_eq!(token.kind, TokenKind::Error, "{source}");
+            assert_eq!(token.text, comment);
+            assert_eq!(token.span.start, source.len() - comment.len());
+            assert_eq!(lexer.next_token().kind, TokenKind::Eof, "{source}");
+        }
+        for comment in ["/**/", "/***/", "/*/*/", "/* // */", "/* /* */"] {
+            let source = format!("SELECT {comment}");
+            let mut lexer = Lexer::new(&source);
+            assert_eq!(lexer.next_token().kind, TokenKind::Select);
+            assert_eq!(lexer.next_token().kind, TokenKind::Eof, "{source}");
+        }
     }
 
     #[test]

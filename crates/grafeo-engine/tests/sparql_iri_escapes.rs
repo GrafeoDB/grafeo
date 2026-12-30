@@ -163,3 +163,118 @@ fn a_string_escape_is_its_code_point_too() {
     );
     assert_eq!(names, vec!["\"Kraków \u{1F6B2}\"".to_string()]);
 }
+
+/// An escape in a string that spells no character is an error, and nothing is written: before
+/// 0.6.5 the string was stored without it.
+#[test]
+fn a_string_escape_that_spells_no_character_writes_nothing() {
+    let db = GrafeoDB::new_in_memory();
+    for string in [
+        "'x~uD83Dy'",
+        "'~uD83D~uDE00'",
+        "'~u12'",
+        "\"\"\"~U00110000\"\"\"",
+    ] {
+        let insert = escaped(&format!(
+            "INSERT DATA {{ <http://example.org/mia> <http://example.org/name> {string} }}"
+        ));
+        let error = db.execute_sparql(&insert).expect_err(string).to_string();
+        assert!(error.contains("GRAFEO-Q001"), "{string}: {error}");
+    }
+    let stored = db.execute_sparql("SELECT ?s WHERE { ?s ?p ?o }").unwrap();
+    assert_eq!(stored.row_count(), 0);
+}
+
+/// An update with a prefixed name in angle brackets (`<foaf:name>`) is an error and changes
+/// nothing: read as an IRI of its own, the first of these would delete every triple.
+#[test]
+fn an_update_with_a_prefixed_name_in_angle_brackets_changes_nothing() {
+    let prefix = "PREFIX foaf: <http://xmlns.com/foaf/0.1/>";
+    let db = GrafeoDB::new_in_memory();
+    let data = "foaf:mia foaf:name 'Mia' . GRAPH foaf:g { foaf:butch foaf:name 'Butch' }";
+    db.execute_sparql(&format!("{prefix} INSERT DATA {{ {data} }}"))
+        .unwrap();
+    let stored = "SELECT ?s WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } }";
+    assert_eq!(column(&db, stored).len(), 2);
+    for update in [
+        "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER NOT EXISTS { ?s <foaf:name> ?z } }",
+        "DELETE WHERE { ?s <foaf:name> ?o }",
+        "DELETE DATA { <foaf:mia> foaf:name 'Mia' }",
+        "INSERT DATA { foaf:mia <foaf:name> 'Mia Wallace' }",
+        "WITH <foaf:g> DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+        "CLEAR GRAPH <foaf:g>",
+        "DROP SILENT GRAPH <foaf:g>",
+        "MOVE <foaf:g> TO DEFAULT",
+    ] {
+        let error = db
+            .execute_sparql(&format!("{prefix} {update}"))
+            .expect_err(update)
+            .to_string();
+        assert!(error.contains("GRAFEO-Q001"), "{update}: {error}");
+        assert_eq!(column(&db, stored).len(), 2, "{update}");
+    }
+}
+
+/// SPARQL and Turtle read a prefixed name to the same end: before the dot of its statement, and
+/// past the dots and colons inside it.
+#[test]
+fn sparql_and_turtle_end_a_prefixed_name_alike() {
+    for name in [
+        "o",
+        "a:b",
+        "o.ex:t",
+        "v1.2",
+        "a..b",
+        ".a",
+        "20°C",
+        "a→b",
+        "Kraków",
+        "a\u{1680}",
+    ] {
+        let triple = format!("ex:s ex:p ex:{name}.");
+        let written = GrafeoDB::new_in_memory();
+        written
+            .execute_sparql(&format!("PREFIX ex: <urn:e:> INSERT DATA {{ {triple}}}"))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let loaded = GrafeoDB::new_in_memory();
+        loaded
+            .load_rdf_text(
+                &format!("@prefix ex: <urn:e:> . {triple}"),
+                RdfFormat::Turtle,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        for db in [&written, &loaded] {
+            assert_eq!(
+                column(db, "SELECT ?o WHERE { ?s ?p ?o }"),
+                [format!("<urn:e:{name}>")]
+            );
+        }
+    }
+}
+
+/// A non-breaking or an ideographic space ends a prefixed name, as any white space does, so a
+/// DELETE keeps the triple its FILTER names.
+#[test]
+fn white_space_outside_ascii_ends_a_prefixed_name() {
+    let prefix = "PREFIX ex: <urn:e:>";
+    for end in ["\u{a0}", ".\u{a0}", "\u{a0}.", "\u{3000}", ".\u{3000}"] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute_sparql(&format!(
+            "{prefix} INSERT DATA {{ ex:s\u{a0}ex:p ex:o{end}}}"
+        ))
+        .unwrap_or_else(|error| panic!("{end:?}: {error}"));
+        db.execute_sparql(&format!("{prefix} INSERT DATA {{ ex:t ex:p ex:q }}"))
+            .unwrap();
+        db.execute_sparql(&format!(
+            "{prefix} DELETE {{ ?s ?p ?o }} WHERE {{ ?s ?p ?o FILTER NOT EXISTS {{ ?s ex:p ex:o{end}}} }}"
+        ))
+        .unwrap();
+        assert_eq!(
+            column(&db, "SELECT ?o WHERE { ?s ?p ?o }"),
+            ["<urn:e:o>"],
+            "{end:?}"
+        );
+        assert_eq!(column(&db, "SELECT ?s WHERE { ?s ?p ?o }"), ["<urn:e:s>"]);
+    }
+}

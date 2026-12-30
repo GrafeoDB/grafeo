@@ -29,7 +29,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use grafeo_common::types::Value;
+use grafeo_common::types::{Timestamp, Value};
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::loader::{
     Column, ColumnKind, EdgeLoad, EndKey, LOAD_CHUNK_ROWS, LoadReport, MissingEnd, NodeLoad,
@@ -317,6 +317,41 @@ fn a_bad_value_names_row_and_column_and_loads_nothing() {
         "the column, the value and the line (3, counting the header): {error}"
     );
     assert_eq!(count(&db, "MATCH (n) RETURN count(n)"), 0);
+}
+
+/// A datetime past the last one is such a value, with an offset or without; it was loaded as
+/// another one.
+#[test]
+fn a_datetime_out_of_range_is_a_bad_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = nodes(
+        &["Person"],
+        None,
+        vec![column("seen", ColumnKind::Timestamp)],
+    );
+    for text in [
+        "300000-01-01T00:00:00Z",
+        "300000-01-01T00:00:00",
+        "-300000-01-01 00:00:00",
+        "294247-01-10T04:00:54.775808",
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        let path = file(dir.path(), "far.csv", &format!("seen\n{text}\n"));
+        let error = db.load_nodes_csv(&path, &spec).unwrap_err().to_string();
+        assert!(error.contains("seen") && error.contains(text), "{error}");
+        assert_eq!(count(&db, "MATCH (n) RETURN count(n)"), 0, "{text}");
+    }
+    let db = GrafeoDB::new_in_memory();
+    let path = file(
+        dir.path(),
+        "last.csv",
+        "seen\n294247-01-10T04:00:54.775807\n",
+    );
+    db.load_nodes_csv(&path, &spec).unwrap();
+    assert_eq!(
+        rows(&db, "MATCH (n) RETURN n.seen"),
+        [[Value::Timestamp(Timestamp::from_micros(i64::MAX))]]
+    );
 }
 
 /// A key repeated under a UNIQUE constraint fails the load, and loads

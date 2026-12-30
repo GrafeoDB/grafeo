@@ -8,13 +8,14 @@
 //! outer row holds. [`DelimValuesOperator`] gives those values to the
 //! subquery's plan, [`DelimReplayOperator`] gives the left rows to the join.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-use grafeo_common::types::{HashableValue, LogicalType};
+use grafeo_common::types::{LogicalType, Value};
+use grafeo_common::utils::hash::FxHashSet;
 use parking_lot::Mutex;
 
-use super::{DataChunk, Operator, OperatorResult};
+use super::{DataChunk, HashKey, Operator, OperatorResult};
 use crate::execution::chunk::DEFAULT_CHUNK_SIZE;
 use crate::execution::vector::ValueVector;
 
@@ -66,49 +67,55 @@ impl DelimBuffer {
         if state.filled {
             return Ok(());
         }
-        let mut seen: HashSet<Vec<HashableValue>> = HashSet::new();
-        let mut types: Option<Vec<LogicalType>> = None;
+        // By the key the join looks its rows up with.
+        let mut seen: FxHashSet<HashKey> = FxHashSet::default();
         let mut builder: Option<Vec<ValueVector>> = None;
         let mut distinct = Vec::new();
         let mut kept: usize = 0;
         while let Some(chunk) = state.source.next()? {
-            let types = types.get_or_insert_with(|| {
-                state
-                    .key_columns
+            // The values stay in the types of the chunk they come from. The sides
+            // of a union differ (null in one, a node in the next), and in a
+            // column of another type a node's id would be a number.
+            let fits = |vectors: &Vec<ValueVector>| {
+                vectors
                     .iter()
-                    .map(|&column| {
+                    .zip(&state.key_columns)
+                    .all(|(vector, &column)| {
                         chunk
                             .column(column)
-                            .map_or(LogicalType::Any, |vector| vector.data_type().clone())
+                            .is_some_and(|values| values.data_type() == vector.data_type())
                     })
-                    .collect()
-            });
+            };
+            if builder.as_ref().is_some_and(|vectors| !fits(vectors)) {
+                distinct.extend(
+                    builder
+                        .take()
+                        .map(|vectors| DataChunk::new(vectors).fitted()),
+                );
+            }
             for row in chunk.selected_indices() {
-                let key: Vec<HashableValue> = state
-                    .key_columns
-                    .iter()
-                    .map(|&column| {
-                        HashableValue(
-                            chunk
-                                .column(column)
-                                .and_then(|vector| vector.get_value(row))
-                                .unwrap_or(grafeo_common::types::Value::Null),
-                        )
-                    })
-                    .collect();
-                if !seen.insert(key.clone()) {
+                if !seen.insert(HashKey::of_row(&chunk, row, &state.key_columns)?) {
                     continue;
                 }
                 let vectors = builder.get_or_insert_with(|| {
-                    types
+                    state
+                        .key_columns
                         .iter()
-                        .map(|data_type| {
-                            ValueVector::with_capacity(data_type.clone(), DEFAULT_CHUNK_SIZE)
+                        .map(|&column| {
+                            let data_type = chunk
+                                .column(column)
+                                .map_or(LogicalType::Any, |values| values.data_type().clone());
+                            ValueVector::with_capacity(data_type, DEFAULT_CHUNK_SIZE)
                         })
                         .collect()
                 });
-                for (vector, HashableValue(value)) in vectors.iter_mut().zip(key) {
-                    vector.push_value(value);
+                for (vector, &column) in vectors.iter_mut().zip(&state.key_columns) {
+                    vector.push_value(
+                        chunk
+                            .column(column)
+                            .and_then(|values| values.get_value(row))
+                            .unwrap_or(Value::Null),
+                    );
                 }
                 if vectors.first().map_or(0, ValueVector::len) == DEFAULT_CHUNK_SIZE {
                     distinct.push(DataChunk::new(builder.take().unwrap_or_default()));
@@ -120,9 +127,7 @@ impl DelimBuffer {
             if state.memory.counts() {
                 kept = kept.saturating_add(crate::execution::memory::chunk_bytes(&chunk));
                 let keys = seen.capacity().saturating_mul(
-                    state.key_columns.len().max(1)
-                        * 2
-                        * std::mem::size_of::<grafeo_common::types::Value>(),
+                    state.key_columns.len().max(1) * 2 * std::mem::size_of::<HashKey>(),
                 );
                 state.memory.set(kept.saturating_add(keys))?;
             }
@@ -229,5 +234,65 @@ impl Operator for DelimValuesOperator {
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use grafeo_common::types::NodeId;
+
+    use super::*;
+
+    struct Chunks(std::vec::IntoIter<DataChunk>);
+
+    impl Operator for Chunks {
+        fn next(&mut self) -> OperatorResult {
+            Ok(self.0.next())
+        }
+
+        fn reset(&mut self) {}
+
+        fn name(&self) -> &'static str {
+            "Chunks"
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+            self
+        }
+    }
+
+    /// A column of any type with only nulls, then a node column, and the other
+    /// way round: the distinct values are the null and the nodes, once each,
+    /// never the numbers of their ids.
+    #[test]
+    fn distinct_values_keep_the_type_of_their_chunk() {
+        let nulls = || {
+            let mut column = ValueVector::with_type(LogicalType::Any);
+            column.push_value(Value::Null);
+            column.push_value(Value::Null);
+            DataChunk::new(vec![column])
+        };
+        let nodes = |ids: &[u64]| {
+            let mut column = ValueVector::with_type(LogicalType::Node);
+            for &id in ids {
+                column.push_node_id(NodeId::new(id));
+            }
+            DataChunk::new(vec![column])
+        };
+        for chunks in [
+            vec![nulls(), nodes(&[7, 8, 7]), nodes(&[9, 8])],
+            vec![nodes(&[7, 8, 7]), nulls(), nodes(&[9, 8]), nulls()],
+        ] {
+            let buffer = DelimBuffer::new(Box::new(Chunks(chunks.into_iter())), vec![0]);
+            let mut values = DelimValuesOperator::new(buffer);
+            let mut found = Vec::new();
+            while let Some(chunk) = values.next().unwrap() {
+                let column = chunk.column(0).unwrap();
+                found.extend((0..chunk.row_count()).map(|row| column.kept_value(row).unwrap()));
+            }
+            found.sort_by_key(|value| format!("{value:?}"));
+            let node = |id| Value::NodeRef(NodeId::new(id));
+            assert_eq!(found, [node(7), node(8), node(9), Value::Null]);
+        }
     }
 }

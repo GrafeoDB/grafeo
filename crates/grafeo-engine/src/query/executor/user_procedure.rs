@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use grafeo_adapters::query::limits::ParseLimits;
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, Result};
 use grafeo_core::execution::DataChunk;
@@ -16,22 +17,24 @@ use grafeo_core::execution::operators::{
     Operator, OperatorError, OperatorResult, PathExpansions, ReadCounter, WriteCounter,
 };
 
+use crate::catalog::Catalog;
 use crate::database::QueryResult;
 use crate::query::binder::Binder;
-use crate::query::plan::LogicalPlan;
+use crate::query::plan::{CallWrites, LogicalOperator, LogicalPlan};
 use crate::query::processor::substitute_params;
 use crate::session::StatementPlanning;
 
 /// How deep stored procedure calls nest at most: the body of a call this
 /// deep that calls a procedure fails (a procedure that calls itself, for
-/// one), and the check of whether a statement writes takes such a call to
-/// write.
+/// one).
 pub(crate) const MAX_CALL_DEPTH: u8 = 16;
 
 /// The body of procedure `name` with the call's arguments bound to its
 /// parameters, as a statement's parameters are (values, never query text),
 /// translated and bound as a statement is, so a mistake in it is found when
-/// the call is planned, before anything runs.
+/// the call is planned, before anything runs. Returned with what the procedures
+/// it calls write: `known`, when the call is itself in a body, whose first
+/// caller found it.
 ///
 /// # Errors
 ///
@@ -42,8 +45,10 @@ pub(crate) fn bind_body(
     name: &str,
     body: &str,
     params: &HashMap<String, Value>,
-    limits: &grafeo_adapters::query::limits::ParseLimits,
-) -> Result<LogicalPlan> {
+    catalog: &Catalog,
+    limits: &ParseLimits,
+    known: Option<&Arc<ProcedureWrites>>,
+) -> Result<(LogicalPlan, Arc<ProcedureWrites>)> {
     let in_procedure = |error: Error| match error {
         Error::Query(mut query) => {
             query.message = format!("procedure '{name}': {}", query.message);
@@ -60,11 +65,116 @@ pub(crate) fn bind_body(
         substitute_params(&mut plan, &merged).map_err(in_procedure)?;
     }
     Binder::new().bind(&plan).map_err(in_procedure)?;
-    // A pattern through a node or edge bound before is checked, as in a
-    // session's plan (the optimizer's first pass; the body skips the
-    // optimizer).
-    plan.root = crate::query::optimizer::close_cycles(plan.root);
-    Ok(plan)
+    // A condition runs where the names it reads are bound, and a pattern
+    // through a node or edge bound before is checked, as in a session's plan
+    // (the optimizer's first passes; the body skips the optimizer).
+    plan.root = crate::query::optimizer::place_conditions(plan.root, None);
+    (plan.root, _) = crate::query::optimizer::close_cycles(plan.root, &[]);
+    let known = known
+        .cloned()
+        .unwrap_or_else(|| Arc::new(procedure_writes(&plan.root, catalog, limits)));
+    plan.root = with_calls_marked(plan.root, &known);
+    Ok((plan, known))
+}
+
+/// What each stored procedure a plan reaches writes, by its name.
+pub(crate) type ProcedureWrites = HashMap<String, CallWrites>;
+
+/// `plan`, with what each call of a stored procedure in it writes, by the
+/// procedure's body and the procedures that one calls (see [`CallWrites`]).
+/// Every translated plan passes here before anything reads
+/// [`has_mutations`](LogicalOperator::has_mutations): the optimizer and the
+/// planner treat such a call as the write its body is, written inline.
+pub(crate) fn mark_writes(
+    plan: LogicalOperator,
+    catalog: &Catalog,
+    limits: &ParseLimits,
+) -> LogicalOperator {
+    let found = procedure_writes(&plan, catalog, limits);
+    with_calls_marked(plan, &found)
+}
+
+/// What each stored procedure writes that `plan` calls, or that one of those
+/// calls.
+fn procedure_writes(
+    plan: &LogicalOperator,
+    catalog: &Catalog,
+    limits: &ParseLimits,
+) -> ProcedureWrites {
+    let mut found = HashMap::new();
+    if !catalog.has_procedures() {
+        return found;
+    }
+    // The body of every procedure the plan reaches, translated once and read
+    // one after another: a long chain of calls takes no more stack than one.
+    let mut bodies = Vec::new();
+    let mut open = stored_calls(plan);
+    while let Some(name) = open.pop() {
+        if found.contains_key(&name) {
+            continue;
+        }
+        let Some(procedure) = catalog.get_procedure(&name) else {
+            continue;
+        };
+        found.insert(name.clone(), CallWrites::Nothing);
+        // A body that does not translate fails when the call is planned.
+        if let Ok(body) = crate::query::translators::gql::translate(&procedure.body, limits) {
+            open.extend(stored_calls(&body.root));
+            bodies.push((name, body));
+        }
+    }
+    // Procedures may call each other in a circle, so this goes on until no
+    // answer changes. An answer only ever goes from reading to writing.
+    let mut changed = !bodies.is_empty();
+    while changed {
+        changed = false;
+        // Most bodies were found after the ones that call them.
+        for (name, body) in bodies.iter_mut().rev() {
+            let root = std::mem::replace(&mut body.root, LogicalOperator::Empty);
+            body.root = with_calls_marked(root, &found);
+            let writes = if body.graph.is_none() && body.root.writes_its_graph() {
+                CallWrites::ItsGraph
+            } else if body.root.has_mutations() {
+                CallWrites::AnotherGraph
+            } else {
+                CallWrites::Nothing
+            };
+            changed |= found.insert(name.clone(), writes) != Some(writes);
+        }
+    }
+    found
+}
+
+/// The names of the procedures `plan` calls, but for the load procedures, which
+/// the planner takes before a stored one.
+fn stored_calls(plan: &LogicalOperator) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut open = vec![plan];
+    while let Some(op) = open.pop() {
+        if let LogicalOperator::CallProcedure(call) = op
+            && !crate::loader::is_load(&call.name)
+        {
+            names.push(call.stored_name());
+        }
+        open.extend(op.children());
+    }
+    names
+}
+
+/// `plan`, with what `found` says of each procedure on the calls of it.
+fn with_calls_marked(plan: LogicalOperator, found: &ProcedureWrites) -> LogicalOperator {
+    if found.is_empty() {
+        return plan;
+    }
+    match plan {
+        LogicalOperator::CallProcedure(mut call) if !crate::loader::is_load(&call.name) => {
+            if let Some(writes) = found.get(&call.stored_name()) {
+                call.writes = *writes;
+            }
+            LogicalOperator::CallProcedure(call)
+        }
+        op => op.map_children(|child| with_calls_marked(child, found)),
+    }
 }
 
 /// What the body of a stored procedure runs with.
@@ -93,6 +203,9 @@ pub struct UserProcedureOperator {
     plan: LogicalPlan,
     /// Return column names (from procedure definition).
     return_columns: Vec<String>,
+    /// The output columns declared as a map: a node or an edge there is its
+    /// record.
+    record_columns: Vec<usize>,
     /// YIELD column filter (if specified by caller).
     yield_columns: Option<Vec<String>>,
     /// How the body's planner is built.
@@ -122,21 +235,35 @@ pub struct UserProcedureOperator {
 
 impl UserProcedureOperator {
     /// Creates a new user procedure operator running `plan`, a body
-    /// `bind_body` bound.
+    /// `bind_body` bound, whose columns the procedure declares as `returns`:
+    /// each a name and a type.
     pub(crate) fn new(
         plan: LogicalPlan,
-        return_columns: Vec<String>,
+        returns: &[(String, String)],
         yield_columns: Option<Vec<String>>,
         ctx: ProcedureContext,
     ) -> Self {
+        let return_columns: Vec<String> = returns.iter().map(|(name, _)| name.clone()).collect();
         let output_columns = if let Some(ref yields) = yield_columns {
             yields.clone()
         } else {
             return_columns.clone()
         };
+        let is_map = |column: &String| {
+            returns.iter().any(|(name, declared)| {
+                name == column
+                    && ["MAP", "RECORD"]
+                        .iter()
+                        .any(|map| declared.eq_ignore_ascii_case(map))
+            })
+        };
+        let record_columns = (0..output_columns.len())
+            .filter(|&index| is_map(&output_columns[index]))
+            .collect();
         Self {
             plan,
             return_columns,
+            record_columns,
             yield_columns,
             planning: ctx.planning,
             write_counter: ctx.write_counter,
@@ -172,13 +299,19 @@ impl UserProcedureOperator {
                 .clone()
                 .unwrap_or(grafeo_core::execution::StatementMemory::Unbudgeted),
         );
-        let physical = planner.plan(logical_plan).map_err(OperatorError::from)?;
+        // A body on another graph gives records, any other its nodes and edges.
+        let physical = match logical_plan.graph {
+            Some(_) => planner.plan(logical_plan),
+            None => planner.plan_columns(logical_plan),
+        }
+        .map_err(OperatorError::from)?;
         // Checked before the body runs, so a body that does not fit writes
         // nothing.
         let column_indices = self.projection(physical.columns())?;
 
         // Execute
-        let executor = crate::query::executor::Executor::with_columns(physical.columns().to_vec());
+        let executor = crate::query::executor::Executor::with_columns(physical.columns().to_vec())
+            .keeping_references();
         let mut root_op = physical.into_operator();
         let result: QueryResult = executor
             .execute(root_op.as_mut())
@@ -192,7 +325,7 @@ impl UserProcedureOperator {
             )));
         }
 
-        let rows = match column_indices {
+        let mut rows: Vec<Vec<Value>> = match column_indices {
             None => result.rows,
             Some(indices) => result
                 .rows
@@ -200,6 +333,13 @@ impl UserProcedureOperator {
                 .map(|row| indices.iter().map(|&i| row[i].clone()).collect())
                 .collect(),
         };
+
+        for row in &mut rows {
+            for &column in &self.record_columns {
+                let value = std::mem::replace(&mut row[column], Value::Null);
+                row[column] = planner.record_of(value)?;
+            }
+        }
 
         // The result kept until its rows are read, against the statement's
         // memory: the rows, their values and what those hold on the heap (one

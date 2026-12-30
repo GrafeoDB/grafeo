@@ -4,35 +4,25 @@
 //! and physical execution. Both GQL and Cypher queries are translated to this
 //! common representation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use grafeo_common::types::Value;
+use grafeo_common::types::{STAR, Value};
 
 use crate::auth::ExternalAccess;
+use crate::query::planner::common::output_column_name;
 pub use grafeo_core::execution::operators::BuiltinFunction;
 
 mod always_bound;
+#[cfg(feature = "triple-store")]
+pub(crate) use always_bound::BoundSets;
 pub(crate) use always_bound::always_bound;
+pub use pattern_elements::PatternElements;
 
+mod pattern_elements;
 pub(crate) mod subqueries;
 
-#[cfg(any(
-    feature = "gql",
-    feature = "cypher",
-    feature = "sparql",
-    feature = "sql-pgq",
-    feature = "triple-store",
-    test
-))]
 mod expression_variables;
-#[cfg(any(
-    feature = "gql",
-    feature = "cypher",
-    feature = "sparql",
-    feature = "sql-pgq",
-    feature = "triple-store"
-))]
 pub(crate) use expression_variables::collect_expression_variables;
 
 /// A count expression for SKIP/LIMIT: either a resolved literal or an unresolved parameter.
@@ -196,6 +186,21 @@ pub struct LogicalPlan {
     /// The warnings translation found (a deprecated literal): every run of
     /// the plan, a cached one too, reports them.
     pub warnings: grafeo_common::utils::warning::WarningSet,
+    /// Whether the optimizer found that no write of this plan needs its rows
+    /// read first (see `planner::lpg::after_write`), so that no run of the plan
+    /// looks again. `false` says that one does, or that nobody looked: the
+    /// planner then decides for each write. It follows from the plan alone, so
+    /// it holds as long as the plan does.
+    pub(crate) no_rows_first: bool,
+    /// The paths that only conditions on their edges read, with how many there
+    /// are, as the optimizer found them (see `paths_of_conditions` there). A
+    /// plan that nobody optimized has none, and keeps the columns of its paths.
+    pub(crate) paths_of_conditions: HashMap<String, usize>,
+    /// The words of the statement that start with `_`, as the names the
+    /// engine makes up do: a `*` stands for a column of such a name only when
+    /// the statement writes it (set by the GQL and Cypher translators, see
+    /// [`is_spelled`]).
+    pub(crate) written_names: BTreeSet<String>,
 }
 
 impl LogicalPlan {
@@ -210,6 +215,9 @@ impl LogicalPlan {
             result_kind: crate::database::ResultKind::Rows,
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
+            no_rows_first: false,
+            paths_of_conditions: HashMap::new(),
+            written_names: BTreeSet::new(),
         }
     }
 
@@ -224,6 +232,9 @@ impl LogicalPlan {
             result_kind: crate::database::ResultKind::Rows,
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
+            no_rows_first: false,
+            paths_of_conditions: HashMap::new(),
+            written_names: BTreeSet::new(),
         }
     }
 
@@ -238,9 +249,19 @@ impl LogicalPlan {
             .iter()
             .map(|(name, value)| name.capacity() + value.estimated_size_bytes())
             .fold(0, usize::saturating_add);
+        let written = self
+            .written_names
+            .iter()
+            .map(|name| std::mem::size_of::<String>() + name.capacity())
+            .fold(0, usize::saturating_add);
+        let paths = (self.paths_of_conditions.keys())
+            .map(|name| std::mem::size_of::<(String, usize)>() + name.capacity())
+            .fold(0, usize::saturating_add);
         std::mem::size_of::<Self>()
             .saturating_add(operator_heap_bytes(&self.root))
             .saturating_add(params)
+            .saturating_add(written)
+            .saturating_add(paths)
             .saturating_add(self.graph.as_ref().map_or(0, String::capacity))
     }
 
@@ -262,6 +283,9 @@ impl LogicalPlan {
             result_kind: crate::database::ResultKind::Rows,
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
+            no_rows_first: false,
+            paths_of_conditions: HashMap::new(),
+            written_names: BTreeSet::new(),
         }
     }
 }
@@ -362,10 +386,9 @@ pub enum LogicalOperator {
     /// Anti-join for MINUS patterns.
     AntiJoin(AntiJoinOp),
 
-    /// Every left row, with a boolean column that says whether the right
-    /// side, a decorrelated `EXISTS` subquery, matches it: an `EXISTS` inside
-    /// an `OR` or `NOT` (see `optimizer::delim`).
-    MarkJoin(MarkJoinOp),
+    /// The rows of a filter joined with its decorrelated `EXISTS` subqueries,
+    /// one after the other (see `optimizer::delim`).
+    SubqueryJoin(SubqueryJoinOp),
 
     /// SPARQL CONSTRUCT: evaluate WHERE, substitute bindings into template,
     /// output (subject, predicate, object) columns.
@@ -621,7 +644,7 @@ pub struct OutsideReach {
 /// `child` with `f` applied, in the same box: a rewrite pass allocates no box per operator.
 fn rebox(
     mut child: Box<LogicalOperator>,
-    f: &mut impl FnMut(LogicalOperator) -> LogicalOperator,
+    f: &mut dyn FnMut(LogicalOperator) -> LogicalOperator,
 ) -> Box<LogicalOperator> {
     let taken = std::mem::replace(&mut *child, LogicalOperator::Empty);
     *child = f(taken);
@@ -657,7 +680,7 @@ impl LogicalOperator {
             | Self::Join(_)
             | Self::LeftJoin(_)
             | Self::AntiJoin(_)
-            | Self::MarkJoin(_)
+            | Self::SubqueryJoin(_)
             | Self::MultiWayJoin(_)
             | Self::Aggregate(_)
             | Self::HorizontalAggregate(_)
@@ -790,7 +813,7 @@ impl LogicalOperator {
             | Self::EdgeScan(_)
             | Self::Expand(_)
             | Self::AntiJoin(_)
-            | Self::MarkJoin(_)
+            | Self::SubqueryJoin(_)
             | Self::HorizontalAggregate(_)
             | Self::Limit(_)
             | Self::Skip(_)
@@ -833,6 +856,20 @@ impl LogicalOperator {
     /// Returns `true` if this operator or any of its children perform mutations.
     #[must_use]
     pub fn has_mutations(&self) -> bool {
+        self.writes_or(CallProcedureOp::writes)
+    }
+
+    /// Whether this plan writes the graph it runs on: a mutation, but not a
+    /// call whose procedure writes [another graph](CallWrites::AnotherGraph)
+    /// alone.
+    #[must_use]
+    pub fn writes_its_graph(&self) -> bool {
+        self.writes_or(|call| call.writes == CallWrites::ItsGraph)
+    }
+
+    /// Whether this operator or one below it is a mutation, or a procedure
+    /// call that `call` says writes.
+    fn writes_or(&self, call: fn(&CallProcedureOp) -> bool) -> bool {
         match self {
             // Direct mutation operators
             Self::CreateNode(_)
@@ -858,44 +895,58 @@ impl LogicalOperator {
             | Self::DropPropertyGraph(_) => true,
 
             // Operators with an `input` child
-            Self::Filter(op) => op.input.has_mutations(),
-            Self::Project(op) => op.input.has_mutations(),
-            Self::Aggregate(op) => op.input.has_mutations(),
-            Self::Limit(op) => op.input.has_mutations(),
-            Self::InNamedGraph(op) => op.input.has_mutations(),
-            Self::Skip(op) => op.input.has_mutations(),
-            Self::Sort(op) => op.input.has_mutations(),
-            Self::Distinct(op) => op.input.has_mutations(),
-            Self::Eager(op) => op.input.has_mutations(),
-            Self::Unwind(op) => op.input.has_mutations(),
-            Self::Bind(op) => op.input.has_mutations(),
-            Self::MapCollect(op) => op.input.has_mutations(),
-            Self::Return(op) => op.input.has_mutations(),
-            Self::HorizontalAggregate(op) => op.input.has_mutations(),
-            Self::VectorScan(op) => op.input.as_deref().is_some_and(Self::has_mutations),
-            Self::VectorJoin(op) => op.input.has_mutations(),
+            Self::Filter(op) => op.input.writes_or(call),
+            Self::Project(op) => op.input.writes_or(call),
+            Self::Aggregate(op) => op.input.writes_or(call),
+            Self::Limit(op) => op.input.writes_or(call),
+            Self::InNamedGraph(op) => op.input.writes_or(call),
+            Self::Skip(op) => op.input.writes_or(call),
+            Self::Sort(op) => op.input.writes_or(call),
+            Self::Distinct(op) => op.input.writes_or(call),
+            Self::Eager(op) => op.input.writes_or(call),
+            Self::Unwind(op) => op.input.writes_or(call),
+            Self::Bind(op) => op.input.writes_or(call),
+            Self::MapCollect(op) => op.input.writes_or(call),
+            Self::Return(op) => op.input.writes_or(call),
+            Self::HorizontalAggregate(op) => op.input.writes_or(call),
+            Self::VectorScan(op) => op
+                .input
+                .as_deref()
+                .is_some_and(|input| input.writes_or(call)),
+            Self::VectorJoin(op) => op.input.writes_or(call),
             Self::TextScan(_) => false,
 
             // Operators with two children
-            Self::Join(op) => op.left.has_mutations() || op.right.has_mutations(),
-            Self::LeftJoin(op) => op.left.has_mutations() || op.right.has_mutations(),
-            Self::AntiJoin(op) => op.left.has_mutations() || op.right.has_mutations(),
-            Self::MarkJoin(op) => op.left.has_mutations() || op.right.has_mutations(),
-            Self::Except(op) => op.left.has_mutations() || op.right.has_mutations(),
-            Self::Intersect(op) => op.left.has_mutations() || op.right.has_mutations(),
-            Self::Otherwise(op) => op.left.has_mutations() || op.right.has_mutations(),
-            Self::Union(op) => op.inputs.iter().any(|i| i.has_mutations()),
-            Self::MultiWayJoin(op) => op.inputs.iter().any(|i| i.has_mutations()),
-            Self::Apply(op) => op.input.has_mutations() || op.subplan.has_mutations(),
+            Self::Join(op) => op.left.writes_or(call) || op.right.writes_or(call),
+            Self::LeftJoin(op) => op.left.writes_or(call) || op.right.writes_or(call),
+            Self::AntiJoin(op) => op.left.writes_or(call) || op.right.writes_or(call),
+            Self::SubqueryJoin(op) => {
+                op.left.writes_or(call) || op.sides.iter().any(|side| side.plan.writes_or(call))
+            }
+            Self::Except(op) => op.left.writes_or(call) || op.right.writes_or(call),
+            Self::Intersect(op) => op.left.writes_or(call) || op.right.writes_or(call),
+            Self::Otherwise(op) => op.left.writes_or(call) || op.right.writes_or(call),
+            Self::Union(op) => op.inputs.iter().any(|i| i.writes_or(call)),
+            Self::MultiWayJoin(op) => op.inputs.iter().any(|i| i.writes_or(call)),
+            Self::Apply(op) => op.input.writes_or(call) || op.subplan.writes_or(call),
 
             // Read-only operators whose input may still write, as in
             // `MATCH (a) SET a.x = 1 WITH a MATCH (b) ...` where the second
             // scan runs on top of the SET.
-            Self::NodeScan(op) => op.input.as_deref().is_some_and(Self::has_mutations),
-            Self::EdgeScan(op) => op.input.as_deref().is_some_and(Self::has_mutations),
-            Self::TripleScan(op) => op.input.as_deref().is_some_and(Self::has_mutations),
-            Self::Expand(op) => op.input.has_mutations(),
-            Self::ShortestPath(op) => op.input.has_mutations(),
+            Self::NodeScan(op) => op
+                .input
+                .as_deref()
+                .is_some_and(|input| input.writes_or(call)),
+            Self::EdgeScan(op) => op
+                .input
+                .as_deref()
+                .is_some_and(|input| input.writes_or(call)),
+            Self::TripleScan(op) => op
+                .input
+                .as_deref()
+                .is_some_and(|input| input.writes_or(call)),
+            Self::Expand(op) => op.input.writes_or(call),
+            Self::ShortestPath(op) => op.input.writes_or(call),
 
             // Leaf operators (read-only)
             Self::PropertyPath(_)
@@ -905,9 +956,8 @@ impl LogicalOperator {
             | Self::ParameterScan(_)
             | Self::DelimScan(_)
             | Self::LoadData(_) => false,
-            // A load procedure writes the nodes or edges of its file.
-            Self::CallProcedure(op) => op.writes(),
-            Self::Construct(op) => op.input.has_mutations(),
+            Self::CallProcedure(op) => call(op),
+            Self::Construct(op) => op.input.writes_or(call),
         }
     }
 
@@ -917,60 +967,89 @@ impl LogicalOperator {
     /// plan tree in post-order, matching operators to profiling entries.
     #[must_use]
     pub fn children(&self) -> Vec<&LogicalOperator> {
+        match self.inputs() {
+            (Some(only), None, _) if self.subquery_sides().is_empty() => vec![only],
+            (Some(first), Some(second), _) => vec![first, second],
+            (None, _, list) => list.iter().collect(),
+            _ => self.each_child().collect(),
+        }
+    }
+
+    /// The operators [`Self::children`] lists, one by one, for a walk that runs
+    /// each time a statement is planned.
+    pub(crate) fn each_child(&self) -> impl Iterator<Item = &LogicalOperator> {
+        let (first, second, rest) = self.inputs();
+        let sides = self.subquery_sides().iter().map(|side| &side.plan);
+        first.into_iter().chain(second).chain(rest).chain(sides)
+    }
+
+    /// The subqueries a [`Self::SubqueryJoin`] tests its rows with.
+    #[inline]
+    fn subquery_sides(&self) -> &[SubquerySide] {
+        match self {
+            Self::SubqueryJoin(op) => &op.sides,
+            _ => &[],
+        }
+    }
+
+    /// The child operators: the one or two an operator names, or its list. The
+    /// subqueries of a [`Self::SubqueryJoin`] are in [`Self::subquery_sides`].
+    #[inline]
+    fn inputs(&self) -> (Option<&Self>, Option<&Self>, &[Self]) {
         match self {
             // Optional single input
-            Self::NodeScan(op) => op.input.as_deref().into_iter().collect(),
-            Self::EdgeScan(op) => op.input.as_deref().into_iter().collect(),
-            Self::TripleScan(op) => op.input.as_deref().into_iter().collect(),
-            Self::VectorScan(op) => op.input.as_deref().into_iter().collect(),
-            Self::CreateNode(op) => op.input.as_deref().into_iter().collect(),
-            Self::Create(op) => op.input.as_deref().into_iter().collect(),
-            Self::InsertTriple(op) => op.input.as_deref().into_iter().collect(),
-            Self::DeleteTriple(op) => op.input.as_deref().into_iter().collect(),
+            Self::NodeScan(op) => (op.input.as_deref(), None, &[]),
+            Self::EdgeScan(op) => (op.input.as_deref(), None, &[]),
+            Self::TripleScan(op) => (op.input.as_deref(), None, &[]),
+            Self::VectorScan(op) => (op.input.as_deref(), None, &[]),
+            Self::CreateNode(op) => (op.input.as_deref(), None, &[]),
+            Self::Create(op) => (op.input.as_deref(), None, &[]),
+            Self::InsertTriple(op) => (op.input.as_deref(), None, &[]),
+            Self::DeleteTriple(op) => (op.input.as_deref(), None, &[]),
 
             // Single required input
-            Self::Expand(op) => vec![&*op.input],
-            Self::Filter(op) => vec![&*op.input],
-            Self::Project(op) => vec![&*op.input],
-            Self::Aggregate(op) => vec![&*op.input],
-            Self::Limit(op) => vec![&*op.input],
-            Self::InNamedGraph(op) => vec![&*op.input],
-            Self::Skip(op) => vec![&*op.input],
-            Self::Sort(op) => vec![&*op.input],
-            Self::Distinct(op) => vec![&*op.input],
-            Self::Eager(op) => vec![&*op.input],
-            Self::Return(op) => vec![&*op.input],
-            Self::Unwind(op) => vec![&*op.input],
-            Self::Bind(op) => vec![&*op.input],
-            Self::Construct(op) => vec![&*op.input],
-            Self::MapCollect(op) => vec![&*op.input],
-            Self::ShortestPath(op) => vec![&*op.input],
-            Self::Merge(op) => vec![&*op.input],
-            Self::MergeRelationship(op) => vec![&*op.input],
-            Self::CreateEdge(op) => vec![&*op.input],
-            Self::Delete(op) => vec![&*op.input],
-            Self::SetProperty(op) => vec![&*op.input],
-            Self::AddLabel(op) => vec![&*op.input],
-            Self::RemoveLabel(op) => vec![&*op.input],
-            Self::HorizontalAggregate(op) => vec![&*op.input],
-            Self::VectorJoin(op) => vec![&*op.input],
-            Self::Modify(op) => vec![&*op.where_clause],
+            Self::Expand(op) => (Some(&*op.input), None, &[]),
+            Self::Filter(op) => (Some(&*op.input), None, &[]),
+            Self::Project(op) => (Some(&*op.input), None, &[]),
+            Self::Aggregate(op) => (Some(&*op.input), None, &[]),
+            Self::Limit(op) => (Some(&*op.input), None, &[]),
+            Self::InNamedGraph(op) => (Some(&*op.input), None, &[]),
+            Self::Skip(op) => (Some(&*op.input), None, &[]),
+            Self::Sort(op) => (Some(&*op.input), None, &[]),
+            Self::Distinct(op) => (Some(&*op.input), None, &[]),
+            Self::Eager(op) => (Some(&*op.input), None, &[]),
+            Self::Return(op) => (Some(&*op.input), None, &[]),
+            Self::Unwind(op) => (Some(&*op.input), None, &[]),
+            Self::Bind(op) => (Some(&*op.input), None, &[]),
+            Self::Construct(op) => (Some(&*op.input), None, &[]),
+            Self::MapCollect(op) => (Some(&*op.input), None, &[]),
+            Self::ShortestPath(op) => (Some(&*op.input), None, &[]),
+            Self::Merge(op) => (Some(&*op.input), None, &[]),
+            Self::MergeRelationship(op) => (Some(&*op.input), None, &[]),
+            Self::CreateEdge(op) => (Some(&*op.input), None, &[]),
+            Self::Delete(op) => (Some(&*op.input), None, &[]),
+            Self::SetProperty(op) => (Some(&*op.input), None, &[]),
+            Self::AddLabel(op) => (Some(&*op.input), None, &[]),
+            Self::RemoveLabel(op) => (Some(&*op.input), None, &[]),
+            Self::HorizontalAggregate(op) => (Some(&*op.input), None, &[]),
+            Self::VectorJoin(op) => (Some(&*op.input), None, &[]),
+            Self::Modify(op) => (Some(&*op.where_clause), None, &[]),
+            Self::SubqueryJoin(op) => (Some(&*op.left), None, &[]),
 
             // Two children (left + right)
-            Self::Join(op) => vec![&*op.left, &*op.right],
-            Self::LeftJoin(op) => vec![&*op.left, &*op.right],
-            Self::AntiJoin(op) => vec![&*op.left, &*op.right],
-            Self::MarkJoin(op) => vec![&*op.left, &*op.right],
-            Self::Except(op) => vec![&*op.left, &*op.right],
-            Self::Intersect(op) => vec![&*op.left, &*op.right],
-            Self::Otherwise(op) => vec![&*op.left, &*op.right],
+            Self::Join(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::LeftJoin(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::AntiJoin(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::Except(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::Intersect(op) => (Some(&*op.left), Some(&*op.right), &[]),
+            Self::Otherwise(op) => (Some(&*op.left), Some(&*op.right), &[]),
 
             // Two children (input + subplan)
-            Self::Apply(op) => vec![&*op.input, &*op.subplan],
+            Self::Apply(op) => (Some(&*op.input), Some(&*op.subplan), &[]),
 
             // Vec children
-            Self::Union(op) => op.inputs.iter().collect(),
-            Self::MultiWayJoin(op) => op.inputs.iter().collect(),
+            Self::Union(op) => (None, None, &op.inputs),
+            Self::MultiWayJoin(op) => (None, None, &op.inputs),
 
             // Leaf operators
             Self::Empty
@@ -990,7 +1069,7 @@ impl LogicalOperator {
             | Self::CreatePropertyGraph(_)
             | Self::DropPropertyGraph(_)
             | Self::LoadData(_)
-            | Self::TextScan(_) => vec![],
+            | Self::TextScan(_) => (None, None, &[]),
         }
     }
 
@@ -1002,199 +1081,208 @@ impl LogicalOperator {
     /// at every call site, eliminating a "forgot to recurse into the new
     /// variant" bug class.
     #[must_use]
+    #[inline]
     pub fn map_children<F: FnMut(LogicalOperator) -> LogicalOperator>(self, mut f: F) -> Self {
+        self.map_children_with(&mut f)
+    }
+
+    /// [`map_children`](Self::map_children) over one closure type: the walk is compiled once,
+    /// not once per caller's closure.
+    fn map_children_with(self, f: &mut dyn FnMut(LogicalOperator) -> LogicalOperator) -> Self {
         match self {
             // Optional single input
             Self::NodeScan(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::NodeScan(op)
             }
             Self::EdgeScan(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::EdgeScan(op)
             }
             Self::TripleScan(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::TripleScan(op)
             }
             Self::VectorScan(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::VectorScan(op)
             }
             Self::CreateNode(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::CreateNode(op)
             }
             Self::Create(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::Create(op)
             }
             Self::InsertTriple(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::InsertTriple(op)
             }
             Self::DeleteTriple(mut op) => {
-                op.input = op.input.map(|i| rebox(i, &mut f));
+                op.input = op.input.map(|i| rebox(i, &mut *f));
                 Self::DeleteTriple(op)
             }
 
             // Single required input
             Self::Expand(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Expand(op)
             }
             Self::Filter(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Filter(op)
             }
             Self::Project(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Project(op)
             }
             Self::Aggregate(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Aggregate(op)
             }
             Self::InNamedGraph(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::InNamedGraph(op)
             }
             Self::Limit(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Limit(op)
             }
             Self::Skip(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Skip(op)
             }
             Self::Sort(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Sort(op)
             }
             Self::Distinct(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Distinct(op)
             }
             Self::Eager(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Eager(op)
             }
             Self::Return(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Return(op)
             }
             Self::Unwind(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Unwind(op)
             }
             Self::Bind(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Bind(op)
             }
             Self::Construct(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Construct(op)
             }
             Self::MapCollect(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::MapCollect(op)
             }
             Self::ShortestPath(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::ShortestPath(op)
             }
             Self::Merge(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Merge(op)
             }
             Self::MergeRelationship(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::MergeRelationship(op)
             }
             Self::CreateEdge(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::CreateEdge(op)
             }
             Self::Delete(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::Delete(op)
             }
             Self::SetProperty(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::SetProperty(op)
             }
             Self::AddLabel(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::AddLabel(op)
             }
             Self::RemoveLabel(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::RemoveLabel(op)
             }
             Self::HorizontalAggregate(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::HorizontalAggregate(op)
             }
             Self::VectorJoin(mut op) => {
-                op.input = rebox(op.input, &mut f);
+                op.input = rebox(op.input, &mut *f);
                 Self::VectorJoin(op)
             }
             Self::Modify(mut op) => {
-                op.where_clause = rebox(op.where_clause, &mut f);
+                op.where_clause = rebox(op.where_clause, &mut *f);
                 Self::Modify(op)
             }
 
             // Two children (left + right)
             Self::Join(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::Join(op)
             }
             Self::LeftJoin(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::LeftJoin(op)
             }
             Self::AntiJoin(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::AntiJoin(op)
             }
-            Self::MarkJoin(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
-                Self::MarkJoin(op)
+            Self::SubqueryJoin(mut op) => {
+                op.left = rebox(op.left, &mut *f);
+                for side in &mut op.sides {
+                    side.plan = f(std::mem::replace(&mut side.plan, Self::Empty));
+                }
+                Self::SubqueryJoin(op)
             }
             Self::Except(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::Except(op)
             }
             Self::Intersect(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::Intersect(op)
             }
             Self::Otherwise(mut op) => {
-                op.left = rebox(op.left, &mut f);
-                op.right = rebox(op.right, &mut f);
+                op.left = rebox(op.left, &mut *f);
+                op.right = rebox(op.right, &mut *f);
                 Self::Otherwise(op)
             }
 
             // Two children (input + subplan)
             Self::Apply(mut op) => {
-                op.input = rebox(op.input, &mut f);
-                op.subplan = rebox(op.subplan, &mut f);
+                op.input = rebox(op.input, &mut *f);
+                op.subplan = rebox(op.subplan, &mut *f);
                 Self::Apply(op)
             }
 
             // Vec children
             Self::Union(mut op) => {
-                op.inputs = op.inputs.into_iter().map(&mut f).collect();
+                op.inputs = op.inputs.into_iter().map(&mut *f).collect();
                 Self::Union(op)
             }
             Self::MultiWayJoin(mut op) => {
-                op.inputs = op.inputs.into_iter().map(&mut f).collect();
+                op.inputs = op.inputs.into_iter().map(&mut *f).collect();
                 Self::MultiWayJoin(op)
             }
 
@@ -1324,7 +1412,10 @@ impl LogicalOperator {
             }
             Self::LeftJoin(_) => String::new(),
             Self::AntiJoin(_) => String::new(),
-            Self::MarkJoin(op) => op.column.clone(),
+            Self::SubqueryJoin(op) => match op.sides.as_slice() {
+                [side] => side.display_label(),
+                sides => format!("{} subqueries", sides.len()),
+            },
             Self::Unwind(op) => op.variable.clone(),
             Self::Bind(op) => op.variable.clone(),
             Self::MapCollect(op) => op.alias.clone(),
@@ -1365,6 +1456,35 @@ impl LogicalOperator {
             _ => String::new(),
         }
     }
+}
+
+/// Whether one of the sort `keys` reads, through an alias of `ret`, a name
+/// that the record of a node or an edge has and the node or edge itself has
+/// not (`RETURN n AS m ORDER BY m._id`).
+pub(crate) fn reads_a_record(keys: &[SortKey], ret: &ReturnOp) -> bool {
+    fn reads(expression: &LogicalExpression, ret: &ReturnOp) -> bool {
+        match expression {
+            LogicalExpression::Variable(_) | LogicalExpression::Literal(_) => false,
+            LogicalExpression::Property { variable, property } => {
+                matches!(
+                    property.as_str(),
+                    "_id" | "_labels" | "_type" | "_source" | "_target"
+                ) && ret
+                    .items
+                    .iter()
+                    .any(|item| item.alias.as_ref() == Some(variable))
+            }
+            nested => {
+                let mut found = false;
+                let _ = nested.clone().map_children(|child| {
+                    found |= reads(&child, ret);
+                    child
+                });
+                found
+            }
+        }
+    }
+    keys.iter().any(|key| reads(&key.expression, ret))
 }
 
 /// Whether `expr` has an `EXISTS`, `COUNT` or value subquery or a pattern
@@ -1438,6 +1558,33 @@ pub(crate) fn has_subquery(expr: &LogicalExpression) -> bool {
     }
 }
 
+/// What the generated name of a path starts with where a GQL `MATCH` gives a path
+/// the name `p` of a bound variable: a filter `p = _joined_path_0` above the
+/// match keeps the rows with the same path. The binder refuses a `p` that
+/// cannot hold a path.
+pub(crate) const JOINED_PATH: &str = "_joined_path_";
+
+/// The `p` of such a filter's `condition`.
+pub(crate) fn joined_path(condition: &LogicalExpression) -> Option<&str> {
+    let LogicalExpression::Binary { left, op, right } = condition else {
+        return None;
+    };
+    match (&**left, op, &**right) {
+        (LogicalExpression::Variable(name), BinaryOp::Eq, LogicalExpression::Variable(path)) => {
+            path.starts_with(JOINED_PATH).then_some(name.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Adds `more` to `bound`, with room for all of it first: a set that grows on
+/// the way allocates by the random order of `more`, and Work per Query counts
+/// allocations.
+pub(crate) fn add_all(bound: &mut HashSet<String>, more: HashSet<String>) {
+    bound.reserve(more.len());
+    bound.extend(more);
+}
+
 impl LogicalOperator {
     /// The variables the rows of this operator hold, or `None` when they are
     /// not known here (a procedure without `YIELD`, a `RETURN *` of a
@@ -1451,8 +1598,13 @@ impl LogicalOperator {
         &self,
         imports: Option<&HashSet<String>>,
     ) -> Option<HashSet<String>> {
+        // A pattern has a few filters for each of its elements: they take no stack
+        let mut op = self;
+        while let Self::Filter(filter) = op {
+            op = &filter.input;
+        }
         let mut bound = HashSet::new();
-        match self {
+        match op {
             Self::Empty => {}
             Self::NodeScan(scan) => {
                 if let Some(input) = &scan.input {
@@ -1520,17 +1672,17 @@ impl LogicalOperator {
             }
             Self::Join(join) => {
                 for side in join.passed_on() {
-                    bound.extend(side.bound_variables(imports)?);
+                    add_all(&mut bound, side.bound_variables(imports)?);
                 }
             }
             Self::LeftJoin(join) => {
                 bound = join.left.bound_variables(imports)?;
-                bound.extend(join.right.bound_variables(imports)?);
+                add_all(&mut bound, join.right.bound_variables(imports)?);
             }
             // A subquery starts from the variables it imports from the row it
             // runs for: the ones its `WITH` names, or all of them for `WITH *`.
             Self::ParameterScan(scan) => {
-                if scan.columns.iter().any(|column| column == "*") {
+                if scan.columns.iter().any(|column| column == STAR) {
                     return imports.cloned();
                 }
                 bound.extend(scan.columns.iter().cloned());
@@ -1539,22 +1691,20 @@ impl LogicalOperator {
             // `CALL { ... }` adds the columns its subquery returns to each row.
             Self::Apply(apply) => {
                 bound = apply.input.bound_variables(imports)?;
-                apply.subplan.add_returned_variables(&mut bound)?;
+                for name in apply.added_columns() {
+                    if name == STAR {
+                        return None;
+                    }
+                    bound.insert(name);
+                }
             }
             Self::Return(ret) => {
                 for item in &ret.items {
-                    match (&item.alias, &item.expression) {
-                        (Some(alias), _) => {
-                            bound.insert(alias.clone());
-                        }
-                        (None, LogicalExpression::Variable(name)) if name == "*" => {
-                            return ret.input.bound_variables(imports);
-                        }
-                        (None, LogicalExpression::Variable(name)) => {
-                            bound.insert(name.clone());
-                        }
-                        _ => {}
+                    let name = output_column_name(item.alias.as_deref(), &item.expression);
+                    if name == STAR && item.alias.is_none() {
+                        return ret.input.bound_variables(imports);
                     }
+                    bound.insert(name);
                 }
             }
             // A write passes its input's rows on, with what it creates.
@@ -1630,17 +1780,17 @@ impl LogicalOperator {
             // The rows of a filtering join are the left side's; those of a
             // set operation have the columns of every branch.
             Self::AntiJoin(join) => return join.left.bound_variables(imports),
-            Self::MarkJoin(join) => {
+            Self::SubqueryJoin(join) => {
                 let mut bound = join.left.bound_variables(imports)?;
-                bound.insert(join.column.clone());
+                bound.extend(join.marks().map(str::to_string));
                 return Some(bound);
             }
             Self::Union(_) | Self::Except(_) | Self::Intersect(_) | Self::Otherwise(_) => {
-                return self.set_operation_columns()?.bound_variables(imports);
+                return op.set_operation_columns()?.bound_variables(imports);
             }
             Self::MultiWayJoin(join) => {
                 for input in &join.inputs {
-                    bound.extend(input.bound_variables(imports)?);
+                    add_all(&mut bound, input.bound_variables(imports)?);
                 }
             }
             // The row an EXISTS runs for: its names are its columns.
@@ -1666,36 +1816,111 @@ impl LogicalOperator {
         Some(bound)
     }
 
-    /// Adds the variables a subquery's `RETURN` names, or returns `None` for a
-    /// `RETURN *` (the translators expand the one that ends a `CALL`
-    /// subquery, so one left here returns variables not known here).
-    fn add_returned_variables(&self, bound: &mut HashSet<String>) -> Option<()> {
-        match self {
-            Self::Return(ret) => {
-                for item in &ret.items {
-                    match (&item.alias, &item.expression) {
-                        (Some(alias), _) => {
-                            bound.insert(alias.clone());
-                        }
-                        (None, LogicalExpression::Variable(name)) if name == "*" => return None,
-                        (None, LogicalExpression::Variable(name)) => {
-                            bound.insert(name.clone());
-                        }
-                        _ => {}
-                    }
-                }
-                Some(())
+    /// The names this subquery's columns have in the query around it, in their
+    /// order, with `*` for a `RETURN *` (the translators expand the one that
+    /// ends a `CALL` subquery, so one left here returns variables not known
+    /// here). Of the items without an alias only a variable and a property have
+    /// one. A procedure called without `YIELD` gives none: its columns are not
+    /// known here.
+    pub(crate) fn returned_names(&self) -> Vec<String> {
+        self.returned(&|item| match (&item.alias, &item.expression) {
+            (Some(alias), _) => Some(alias.clone()),
+            (None, LogicalExpression::Variable(_) | LogicalExpression::Property { .. }) => {
+                Some(output_column_name(None, &item.expression))
             }
-            Self::Sort(sort) => sort.input.add_returned_variables(bound),
-            Self::Limit(limit) => limit.input.add_returned_variables(bound),
-            Self::Skip(skip) => skip.input.add_returned_variables(bound),
-            Self::Distinct(distinct) => distinct.input.add_returned_variables(bound),
+            _ => None,
+        })
+    }
+
+    /// The columns this subquery adds to each row, which a `*` after it stands
+    /// for: [`Self::returned_names`], and the items without an alias, by the
+    /// text of their expression.
+    pub(crate) fn returned_columns(&self) -> Vec<String> {
+        self.returned(&|item| Some(output_column_name(item.alias.as_deref(), &item.expression)))
+    }
+
+    /// The columns this subquery returns as a bare variable, which is how the
+    /// translators write out a `*`.
+    pub(crate) fn returned_variables(&self) -> Vec<String> {
+        self.returned(&|item| match (&item.alias, &item.expression) {
+            (None, LogicalExpression::Variable(name)) => Some(name.clone()),
+            _ => None,
+        })
+    }
+
+    /// The columns this subquery returns, those of a `RETURN` as `name` has them.
+    fn returned(&self, name: &dyn Fn(&ReturnItem) -> Option<String>) -> Vec<String> {
+        match self {
+            Self::Return(ret) => ret.items.iter().filter_map(name).collect(),
+            Self::CallProcedure(call) => call
+                .yield_items
+                .iter()
+                .flatten()
+                .map(|item| item.alias.as_ref().unwrap_or(&item.field_name).clone())
+                .collect(),
+            // The `WHERE` that follows a procedure's `YIELD`.
+            Self::Filter(filter) if matches!(*filter.input, Self::CallProcedure(_)) => {
+                filter.input.returned(name)
+            }
+            Self::Aggregate(aggregate) => aggregate
+                .aggregates
+                .iter()
+                .filter_map(|aggregate| aggregate.alias.clone())
+                .collect(),
+            Self::InNamedGraph(graph) => {
+                let mut names = graph.input.returned(name);
+                if let NamedGraph::Variable(variable) = &graph.graph {
+                    names.push(variable.clone());
+                }
+                names
+            }
+            Self::Sort(sort) => sort.input.returned(name),
+            Self::Limit(limit) => limit.input.returned(name),
+            Self::Skip(skip) => skip.input.returned(name),
+            Self::Distinct(distinct) => distinct.input.returned(name),
             // The branches of a set operation return the same names.
             Self::Union(_) | Self::Except(_) | Self::Intersect(_) | Self::Otherwise(_) => self
                 .set_operation_columns()
-                .map_or(Some(()), |branch| branch.add_returned_variables(bound)),
-            _ => Some(()),
+                .map_or_else(Vec::new, |side| side.returned(name)),
+            _ => Vec::new(),
         }
+    }
+
+    /// The names that two columns of a row have: a `CALL { ... }` may return a
+    /// column without an alias beside one of its name (`CALL { ... RETURN 1 }
+    /// CALL { ... RETURN 1 }`), and no name can tell the two apart.
+    #[cfg(any(feature = "gql", feature = "cypher"))]
+    pub(crate) fn repeated_columns(&self, imports: Option<&HashSet<String>>) -> HashSet<String> {
+        fn add(
+            plan: &LogicalOperator,
+            imports: Option<&HashSet<String>>,
+            repeated: &mut HashSet<String>,
+        ) {
+            match plan {
+                // These give columns of their own.
+                LogicalOperator::Return(_)
+                | LogicalOperator::Aggregate(_)
+                | LogicalOperator::Union(_)
+                | LogicalOperator::Except(_)
+                | LogicalOperator::Intersect(_)
+                | LogicalOperator::Otherwise(_) => {}
+                LogicalOperator::Project(project) if !project.pass_through_input => {}
+                LogicalOperator::Apply(apply) => {
+                    let held = apply.input.bound_variables(imports).unwrap_or_default();
+                    let added = apply.added_columns().into_iter();
+                    repeated.extend(added.filter(|name| held.contains(name)));
+                    add(&apply.input, imports, repeated);
+                }
+                _ => {
+                    for child in plan.children() {
+                        add(child, imports, repeated);
+                    }
+                }
+            }
+        }
+        let mut repeated = HashSet::new();
+        add(self, imports, &mut repeated);
+        repeated
     }
 
     /// The branch whose columns a set operation returns: the first input of a `UNION`, the left
@@ -1715,15 +1940,13 @@ impl LogicalOperator {
 }
 
 /// The text of an EXPLAIN plan, the expands the planner runs as a
-/// reachability search, and the clauses it reads after a write, which it
-/// marks.
+/// reachability search, the clauses it reads after a write and the writes it
+/// gives their rows once they are all read, which it marks.
 struct ExplainText<'a> {
     text: String,
-    reachability: Vec<(
-        &'a ExpandOp,
-        crate::query::planner::lpg::reachability::ReachabilityMode,
-    )>,
+    reachability: Vec<crate::query::planner::lpg::reachability::ReachabilityExpand<'a>>,
     after_write: Vec<&'a LogicalOperator>,
+    rows_first: Vec<&'a LogicalOperator>,
 }
 
 impl fmt::Write for ExplainText<'_> {
@@ -1736,13 +1959,24 @@ impl fmt::Write for ExplainText<'_> {
 impl LogicalOperator {
     /// Formats this operator tree as a human-readable plan for EXPLAIN output.
     pub fn explain_tree(&self) -> String {
-        self.explain_tree_with(crate::query::optimizer::PlannerRules::all())
+        self.explain_tree_with(
+            crate::query::optimizer::PlannerRules::all(),
+            grafeo_common::types::StatementLanguage::default(),
+        )
     }
 
-    /// [`Self::explain_tree`] of a plan that runs with `rules`.
-    pub(crate) fn explain_tree_with(&self, rules: crate::query::optimizer::PlannerRules) -> String {
+    /// [`Self::explain_tree`] of a statement in `language` that runs with `rules`.
+    pub(crate) fn explain_tree_with(
+        &self,
+        rules: crate::query::optimizer::PlannerRules,
+        language: grafeo_common::types::StatementLanguage,
+    ) -> String {
+        use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
         let reachability = if rules.has(crate::query::optimizer::PlannerRule::Reachability) {
-            crate::query::planner::lpg::reachability::reachability_expands(self)
+            crate::query::planner::lpg::reachability::reachability_expands(
+                self,
+                EqualAcrossKinds::of(language),
+            )
         } else {
             Vec::new()
         };
@@ -1750,18 +1984,23 @@ impl LogicalOperator {
             text: String::new(),
             reachability,
             after_write: crate::query::planner::lpg::after_write::clauses_after_a_write(self),
+            rows_first: crate::query::planner::lpg::after_write::writes_with_their_rows_first(self),
         };
         self.fmt_tree(&mut output, 0);
-        output.text
+        without_marks(&output.text)
     }
 
     fn fmt_tree(&self, out: &mut ExplainText<'_>, depth: usize) {
         use std::fmt::Write;
 
         let indent = "  ".repeat(depth);
-        // A clause the planner reads after a write in the statement.
-        let after = if out.after_write.iter().any(|op| std::ptr::eq(*op, self)) {
+        // A clause the planner reads after a write in the statement, or a
+        // write whose rows it reads first.
+        let marked = |ops: &[&Self]| ops.iter().any(|op| std::ptr::eq(*op, self));
+        let after = if marked(&out.after_write) {
             format!(" {}", crate::query::planner::lpg::after_write::MARKER)
+        } else if marked(&out.rows_first) {
+            format!(" {}", crate::query::planner::lpg::after_write::ROWS_FIRST)
         } else {
             String::new()
         };
@@ -1803,8 +2042,8 @@ impl LogicalOperator {
                 let mode = out
                     .reachability
                     .iter()
-                    .find(|(expand, _)| std::ptr::eq(*expand, op))
-                    .map_or(String::new(), |(_, mode)| format!(" {}", mode.marker()));
+                    .find(|found| std::ptr::eq(found.expand, op))
+                    .map_or(String::new(), |found| format!(" {}", found.mode.marker()));
                 let _ = writeln!(
                     out,
                     "{indent}Expand ({from}){dir}[{edge}]{dir}({to}){mode}",
@@ -1984,16 +2223,7 @@ impl LogicalOperator {
                 op.left.fmt_tree(out, depth + 1);
                 op.right.fmt_tree(out, depth + 1);
             }
-            Self::MarkJoin(op) => {
-                let _ = writeln!(
-                    out,
-                    "{indent}MarkJoin ({column} on {shared})",
-                    column = op.column,
-                    shared = op.shared.join(", ")
-                );
-                op.left.fmt_tree(out, depth + 1);
-                op.right.fmt_tree(out, depth + 1);
-            }
+            Self::SubqueryJoin(op) => op.fmt_tree(out, depth),
             Self::Unwind(op) => {
                 let _ = writeln!(out, "{indent}Unwind ({var}){after}", var = op.variable);
                 op.input.fmt_tree(out, depth + 1);
@@ -2013,7 +2243,7 @@ impl LogicalOperator {
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::Apply(op) => {
-                let _ = writeln!(out, "{indent}Apply");
+                let _ = writeln!(out, "{indent}Apply{after}");
                 op.input.fmt_tree(out, depth + 1);
                 op.subplan.fmt_tree(out, depth + 1);
             }
@@ -2133,7 +2363,7 @@ impl LogicalOperator {
                 let labels = op.labels.join(":");
                 let _ = writeln!(
                     out,
-                    "{indent}CreateNode ({var}:{labels})",
+                    "{indent}CreateNode ({var}:{labels}){after}",
                     var = op.variable
                 );
                 if let Some(input) = &op.input {
@@ -2144,7 +2374,7 @@ impl LogicalOperator {
                 let var = op.variable.as_deref().unwrap_or("?");
                 let _ = writeln!(
                     out,
-                    "{indent}CreateEdge ({from})-[{var}:{ty}]->({to})",
+                    "{indent}CreateEdge ({from})-[{var}:{ty}]->({to}){after}",
                     from = op.from_variable,
                     ty = op.edge_type,
                     to = op.to_variable
@@ -2152,13 +2382,13 @@ impl LogicalOperator {
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::Create(op) => {
-                let _ = writeln!(out, "{indent}Create {}", op.describe());
+                let _ = writeln!(out, "{indent}Create {}{after}", op.describe());
                 if let Some(input) = &op.input {
                     input.fmt_tree(out, depth + 1);
                 }
             }
             Self::Delete(op) => {
-                let _ = writeln!(out, "{indent}Delete ({})", op.variables.join(", "));
+                let _ = writeln!(out, "{indent}Delete ({}){after}", op.variables.join(", "));
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::SetProperty(op) => {
@@ -2169,21 +2399,25 @@ impl LogicalOperator {
                     .collect();
                 let _ = writeln!(
                     out,
-                    "{indent}SetProperty ({props})",
+                    "{indent}SetProperty ({props}){after}",
                     props = props.join(", ")
                 );
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::AddLabel(op) => {
                 let labels = op.labels.join(":");
-                let _ = writeln!(out, "{indent}AddLabel ({var}:{labels})", var = op.variable);
+                let _ = writeln!(
+                    out,
+                    "{indent}AddLabel ({var}:{labels}){after}",
+                    var = op.variable
+                );
                 op.input.fmt_tree(out, depth + 1);
             }
             Self::RemoveLabel(op) => {
                 let labels = op.labels.join(":");
                 let _ = writeln!(
                     out,
-                    "{indent}RemoveLabel ({var}:{labels})",
+                    "{indent}RemoveLabel ({var}:{labels}){after}",
                     var = op.variable
                 );
                 op.input.fmt_tree(out, depth + 1);
@@ -2331,6 +2565,12 @@ fn hash_join_hint(keys: &[(LogicalExpression, LogicalExpression)]) -> String {
         .map(|(scanned, row)| format!("{} = {}", fmt_expr(scanned), fmt_expr(row)))
         .collect();
     format!(" [hash join: {}]", keys.join(", "))
+}
+
+/// The text of a plan as EXPLAIN and PROFILE show it: without the control characters of [`STAR`] and
+/// [`HIDDEN_COLUMN`].
+pub(crate) fn without_marks(text: &str) -> String {
+    (text.replace(STAR, "*")).replace(['\u{1}', '\u{2}', '\u{3}'], " ")
 }
 
 /// Format a logical expression compactly for EXPLAIN output.
@@ -2923,6 +3163,11 @@ impl Callee {
 }
 
 impl LogicalExpression {
+    /// Whether this is the `*` of a `RETURN *`, not a variable of that name.
+    pub(crate) fn is_star(&self) -> bool {
+        matches!(self, Self::Variable(name) if name == STAR)
+    }
+
     /// A call of `function` the planner or a translator makes itself (a
     /// label in a pattern becomes `hasLabel`), named by the function's name.
     #[must_use]
@@ -3168,6 +3413,10 @@ pub struct ProjectOp {
     /// projections are appended as additional output columns. Used by GQL
     /// LET clauses which add bindings without replacing the existing scope.
     pub pass_through_input: bool,
+    /// The names that a repeated GQL pattern binds here, or below for this to
+    /// pass on, each to the list of the elements it names, one per repetition
+    /// (group variables, ISO/IEC 39075:2024 16.7), with what its items are.
+    pub group_variables: Vec<(String, EntityKind)>,
 }
 
 /// A single projection (column selection or computation).
@@ -3204,6 +3453,10 @@ pub struct SortOp {
     pub keys: Vec<SortKey>,
     /// Input operator.
     pub input: Box<LogicalOperator>,
+    /// Whether the nodes and edges of the RETURN it sorts go on as references, for a query around
+    /// it, where a statement's own result gets their records. The planner sets it for the body of
+    /// a `CALL` or a `VALUE`, and the GQL translator for a RETURN before `NEXT`.
+    pub passes_on: bool,
 }
 
 /// A sort key.
@@ -3249,9 +3502,99 @@ pub struct EagerOp {
 pub struct DistinctOp {
     /// Input operator.
     pub input: Box<LogicalOperator>,
-    /// Optional columns to use for deduplication.
-    /// If None, all columns are used.
-    pub columns: Option<Vec<String>>,
+    /// The columns to compare.
+    pub columns: DistinctColumns,
+}
+
+/// The columns a [`DistinctOp`] compares.
+#[derive(Debug, Clone)]
+pub enum DistinctColumns {
+    /// Every column.
+    All,
+    /// The columns with these names, or every column when there is none.
+    Only(Vec<String>),
+    /// The columns a `*` stands for: every one but those the engine adds for
+    /// what a pattern leaves unnamed (see `is_unnamed`). It holds the names
+    /// the translator made up for such a node, edge or path.
+    Star(BTreeSet<String>),
+}
+
+/// How the names start that the planner and the optimizer give to what a
+/// pattern leaves unnamed, and to the parts of a path beside the path itself.
+const PATTERN_COLUMNS: [&str; 6] = [
+    "_anon_edge_",
+    "_cycle_end_",
+    "_bound_edge_",
+    "_path_nodes_",
+    "_path_edges_",
+    "_path_length_",
+];
+
+/// Whether the column `name` is one the engine added for what a pattern leaves
+/// unnamed: a name of `unnamed`, or one the planner makes up for a pattern, and
+/// none of `written` (see [`is_spelled`]).
+pub(crate) fn is_unnamed(
+    name: &str,
+    unnamed: &BTreeSet<String>,
+    written: &BTreeSet<String>,
+) -> bool {
+    let made_up = unnamed.contains(name)
+        || PATTERN_COLUMNS
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+    made_up && !is_spelled(name, written)
+}
+
+/// Whether a statement can name the column `name`. The names the engine makes
+/// up (for an unnamed node or edge, the parts of a path, a helper column) are
+/// one word that starts with `_` and that the statement does not spell;
+/// `written` holds the words of the statement that start so. A name in
+/// backquotes can be more than its first word.
+pub(crate) fn is_spelled(name: &str, written: &BTreeSet<String>) -> bool {
+    let word = name
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or(name);
+    !name.starts_with('_') || written.contains(word) || written.contains(name)
+}
+
+/// The start of the name a column of a `CALL` without `YIELD` has where the
+/// statement gives its own name to something else. Its control character keeps
+/// it apart from any name a person writes, as do the ones in the marks in
+/// a `CALL (*)` body: `\u{2}` for all such columns, `\u{1}n` for no longer `n`. A projection of
+/// `\u{3}7\u{3}` notes the names of the rows below a `WITH`; `\u{3}7\u{3}n` in a bare pattern above
+/// it is an error where they have `n`, and `\u{2}\u{3}n` one where no column is `n`.
+pub(crate) const HIDDEN_COLUMN: &str = "_hidden\u{1}";
+
+/// The name a result gives `column`, one of `columns`: its own, also for a
+/// [`HIDDEN_COLUMN`], or `None` when another column has that name.
+pub(crate) fn shown_name<'a>(column: &'a str, columns: &[String]) -> Option<&'a str> {
+    (column.strip_prefix(HIDDEN_COLUMN)).map_or(Some(column), |name| {
+        (!columns.iter().any(|other| other == name)).then_some(name)
+    })
+}
+
+/// Whether a `RETURN *` gives the column `name`: one [`is_spelled`], and not
+/// of a form the engine names its own columns by without asking `written`,
+/// which holds the words of comments and strings too. A `DISTINCT` asks
+/// [`is_unnamed`] instead: a column too many repeats a row, one too few loses it.
+pub(crate) fn is_in_star(name: &str, written: &BTreeSet<String>) -> bool {
+    const HELPER_COLUMNS: [&str; 12] = [
+        "_edge_count",
+        "_vscore_",
+        "_tscore_",
+        "__subquery_",
+        "__delete_expr_",
+        "__set_expr_",
+        "__expr_",
+        "__list__",
+        "__unwind_list__",
+        "__mark_",
+        "__tp_",
+        "__counted",
+    ];
+    is_spelled(name, written)
+        && !(PATTERN_COLUMNS.iter().chain(&HELPER_COLUMNS)).any(|form| name.starts_with(form))
 }
 
 /// Create the nodes and edges of the patterns of an `INSERT` or `CREATE`
@@ -3269,8 +3612,8 @@ pub struct CreateOp {
     /// Input operator; `None` for a clause that starts the statement, which
     /// runs once.
     pub input: Option<Box<LogicalOperator>>,
-    /// The MERGE pattern the elements create, claimed for each row before
-    /// they are created: set on the create branch of a MERGE, `None` for an
+    /// The MERGE pattern the elements create, claimed for each row once they
+    /// are created: set on the create branch of a MERGE, `None` for an
     /// INSERT or CREATE. Shared, as a cached plan is cloned for each run.
     pub claim: Option<std::sync::Arc<PatternClaim>>,
 }
@@ -3657,7 +4000,7 @@ pub fn graphs_read<'a>(
 ) -> GraphsRead<'a> {
     let once = |names: &'a [String]| {
         let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
-        names.sort_unstable();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut names, Ord::cmp);
         names.dedup();
         GraphsRead::Named(names)
     };
@@ -3777,6 +4120,29 @@ pub struct ApplyOp {
     pub unit: bool,
 }
 
+impl ApplyOp {
+    /// The names of the columns the subplan adds to each row (see
+    /// [`LogicalOperator::returned_names`]): none when it runs only for its
+    /// writes, also where its last clause is a `CALL ... YIELD`.
+    pub(crate) fn added_names(&self) -> Vec<String> {
+        if self.unit {
+            Vec::new()
+        } else {
+            self.subplan.returned_names()
+        }
+    }
+
+    /// The columns the subplan adds to each row, as [`Self::added_names`] and
+    /// with those that only a `*` reads (see [`LogicalOperator::returned_columns`]).
+    pub(crate) fn added_columns(&self) -> Vec<String> {
+        if self.unit {
+            Vec::new()
+        } else {
+            self.subplan.returned_columns()
+        }
+    }
+}
+
 /// Parameter scan: leaf operator for correlated subquery inner plans.
 ///
 /// Emits a single row containing the values injected from the outer Apply.
@@ -3788,9 +4154,9 @@ pub struct ParameterScanOp {
 }
 
 /// The leaf of a decorrelated subquery: one row per distinct value of
-/// `columns` among the rows of the left input of the nearest semi or anti
-/// join above, so the subquery runs once over those values and never over
-/// rows no outer row holds.
+/// `columns` among the rows the nearest [`SubqueryJoinOp`] above gives it, so
+/// the subquery runs once over those values and never over rows no outer row
+/// holds.
 #[derive(Debug, Clone)]
 pub struct DelimScanOp {
     /// The left input's columns whose distinct values it gives.
@@ -3808,20 +4174,101 @@ pub struct LeftJoinOp {
     pub condition: Option<LogicalExpression>,
 }
 
-/// Every row of `left`, with `column`: whether `right`, a decorrelated
-/// `EXISTS` subquery that starts from a [`DelimScanOp`] of the `shared`
-/// columns, gives a row with the same values of them. A row with a null
-/// there matches nothing. DuckDB calls it a mark join.
+/// The rows of `left`, each at most once, joined with the decorrelated `EXISTS`
+/// subqueries of a filter in the order of `sides`: each side tests the rows the
+/// side before it keeps. A list, so a filter of any number of them is one level
+/// of the plan.
 #[derive(Debug, Clone)]
-pub struct MarkJoinOp {
-    /// The rows, each kept once.
+pub struct SubqueryJoinOp {
+    /// The rows.
     pub left: Box<LogicalOperator>,
-    /// The subquery, from the distinct values of `shared` among the rows.
-    pub right: Box<LogicalOperator>,
+    /// The subqueries; never empty.
+    pub sides: Vec<SubquerySide>,
+}
+
+impl SubqueryJoinOp {
+    /// One line per side, over its subquery, under a line for the whole when there
+    /// are more. The first side reads the rows, and each other one the rows the side
+    /// before it gives.
+    #[inline(never)]
+    fn fmt_tree(&self, out: &mut ExplainText<'_>, mut depth: usize) {
+        use std::fmt::Write;
+
+        if self.sides.len() > 1 {
+            let _ = writeln!(
+                out,
+                "{}SubqueryJoin ({} subqueries)",
+                "  ".repeat(depth),
+                self.sides.len()
+            );
+            depth += 1;
+        }
+        let indent = "  ".repeat(depth);
+        let mut rows = Some(&self.left);
+        for side in &self.sides {
+            let _ = match &side.test {
+                SubqueryTest::Exists => writeln!(out, "{indent}Join (Semi)"),
+                SubqueryTest::NotExists => writeln!(out, "{indent}Join (Anti)"),
+                SubqueryTest::Mark(column) => writeln!(
+                    out,
+                    "{indent}MarkJoin ({column} on {shared})",
+                    shared = side.shared.join(", ")
+                ),
+            };
+            if let Some(rows) = rows.take() {
+                rows.fmt_tree(out, depth + 1);
+            }
+            side.plan.fmt_tree(out, depth + 1);
+        }
+    }
+
+    /// The columns the sides add, in order.
+    pub(crate) fn marks(&self) -> impl Iterator<Item = &str> {
+        self.sides.iter().filter_map(|side| match &side.test {
+            SubqueryTest::Mark(column) => Some(column.as_str()),
+            SubqueryTest::Exists | SubqueryTest::NotExists => None,
+        })
+    }
+}
+
+/// One subquery of a [`SubqueryJoinOp`]. A row matches when the subquery gives a
+/// row with the same values of `shared`, where a null is the same as a null.
+#[derive(Debug, Clone)]
+pub struct SubquerySide {
+    /// The subquery, which starts from a [`DelimScanOp`]: the distinct values of
+    /// `shared` among the rows.
+    pub plan: LogicalOperator,
     /// The columns the rows and the subquery match on.
     pub shared: Vec<String>,
-    /// The boolean column it adds.
-    pub column: String,
+    /// What its patterns use the names of the rows as.
+    pub elements: PatternElements,
+    /// Which rows ask for it, if not all: one that the guard rejects may hold anything.
+    pub guard: Option<LogicalExpression>,
+    /// What a match does.
+    pub test: SubqueryTest,
+}
+
+impl SubquerySide {
+    /// The label `PROFILE` shows for it.
+    pub(crate) fn display_label(&self) -> String {
+        match &self.test {
+            SubqueryTest::Exists => "Semi".to_string(),
+            SubqueryTest::NotExists => "Anti".to_string(),
+            SubqueryTest::Mark(column) => column.clone(),
+        }
+    }
+}
+
+/// What a match does with a row of a [`SubqueryJoinOp`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubqueryTest {
+    /// Keeps the rows with a match (a semi join).
+    Exists,
+    /// Keeps the rows without a match (an anti join).
+    NotExists,
+    /// Keeps every row, with this boolean column: whether it has a match (a mark
+    /// join, as DuckDB calls it).
+    Mark(String),
 }
 
 /// Anti-join for MINUS patterns.
@@ -4386,6 +4833,13 @@ pub struct ReturnOp {
     pub input: Box<LogicalOperator>,
 }
 
+impl ReturnOp {
+    /// Whether it returns every column (`RETURN *`).
+    pub(crate) fn is_star(&self) -> bool {
+        self.items.iter().any(|item| item.expression.is_star())
+    }
+}
+
 /// A single return item.
 #[derive(Debug, Clone)]
 pub struct ReturnItem {
@@ -4473,9 +4927,51 @@ pub struct CallProcedureOp {
     pub arguments: Vec<LogicalExpression>,
     /// Optional YIELD clause: which columns to expose + aliases.
     pub yield_items: Option<Vec<ProcedureYield>>,
+    /// What the procedure writes. The plan of a statement gets a stored
+    /// procedure's answer from its body, once it is translated.
+    pub writes: CallWrites,
+}
+
+/// What a procedure call writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallWrites {
+    /// Nothing.
+    Nothing,
+    /// Another graph than the one the call runs on, which the `USE` of a
+    /// stored procedure's body names.
+    AnotherGraph,
+    /// The graph the call runs on.
+    ItsGraph,
 }
 
 impl CallProcedureOp {
+    /// A call of the procedure `name`, which writes what the built-in
+    /// procedure of that name declares (see [`Procedure::graph_access`](crate::procedures::Procedure::graph_access)):
+    /// only the load procedures write. A call of a stored procedure gets its
+    /// answer from the session.
+    #[must_use]
+    pub fn new(
+        name: Vec<String>,
+        arguments: Vec<LogicalExpression>,
+        yield_items: Option<Vec<ProcedureYield>>,
+    ) -> Self {
+        let loads = crate::procedures::registry()
+            .get(&name)
+            .is_some_and(|procedure| {
+                procedure.graph_access() == crate::procedures::GraphAccess::Writes
+            });
+        Self {
+            name,
+            arguments,
+            yield_items,
+            writes: if loads {
+                CallWrites::ItsGraph
+            } else {
+                CallWrites::Nothing
+            },
+        }
+    }
+
     /// The name a stored procedure is looked up by: the whole name as
     /// written, its parts joined with dots (`CALL test.doNothing()` calls the
     /// procedure `test.doNothing`, never one named `doNothing`).
@@ -4484,17 +4980,10 @@ impl CallProcedureOp {
         self.name.join(".")
     }
 
-    /// Whether the procedure writes the graph, as the built-in procedure it
-    /// names declares it (see [`Procedure::graph_access`](crate::procedures::Procedure::graph_access)):
-    /// the load procedures do. A name the registry does not hold writes
-    /// nothing here: planning resolves it, or refuses it.
+    /// Whether the procedure writes, any graph (see [`CallWrites`]).
     #[must_use]
     pub fn writes(&self) -> bool {
-        crate::procedures::registry()
-            .get(&self.name)
-            .is_some_and(|procedure| {
-                procedure.graph_access() == crate::procedures::GraphAccess::Writes
-            })
+        self.writes != CallWrites::Nothing
     }
 }
 
@@ -4850,7 +5339,13 @@ impl LogicalExpression {
     /// (an `EXISTS`, a pattern comprehension's) is not an expression and stays as it is. A new
     /// variant fails to compile here until it says what it holds.
     #[must_use]
+    #[inline]
     pub fn map_children<F: FnMut(Self) -> Self>(self, mut f: F) -> Self {
+        self.map_children_with(&mut f)
+    }
+
+    /// The one body of [`Self::map_children`], shared by every closure.
+    fn map_children_with(self, f: &mut dyn FnMut(Self) -> Self) -> Self {
         match self {
             Self::Literal(_)
             | Self::Variable(_)
@@ -4879,14 +5374,14 @@ impl LogicalExpression {
             } => Self::FunctionCall {
                 callee,
                 name,
-                args: args.into_iter().map(f).collect(),
+                args: args.into_iter().map(&mut *f).collect(),
                 distinct,
             },
             Self::SparqlCall { name, args } => Self::SparqlCall {
                 name,
-                args: args.into_iter().map(f).collect(),
+                args: args.into_iter().map(&mut *f).collect(),
             },
-            Self::List(items) => Self::List(items.into_iter().map(f).collect()),
+            Self::List(items) => Self::List(items.into_iter().map(&mut *f).collect()),
             Self::Map(pairs) => Self::Map(
                 pairs
                     .into_iter()
@@ -4993,7 +5488,11 @@ impl LogicalExpression {
     /// (see [`crate::query::limits`]).
     #[must_use]
     pub fn balanced(op: BinaryOp, operands: impl IntoIterator<Item = Self>) -> Option<Self> {
-        let mut layer: Vec<Self> = operands.into_iter().collect();
+        Self::join_balanced(op, operands.into_iter().collect())
+    }
+
+    /// [`Self::balanced`] over a list, so that it is compiled once.
+    fn join_balanced(op: BinaryOp, mut layer: Vec<Self>) -> Option<Self> {
         while layer.len() > 1 {
             let mut joined = Vec::with_capacity(layer.len().div_ceil(2));
             let mut operands = layer.into_iter();
@@ -5117,6 +5616,12 @@ pub enum UnaryOp {
     IsNull,
     /// IS NOT NULL check.
     IsNotNull,
+    /// Whether a variable holds a node: false for a null, a value and an edge, and never an
+    /// error. No language writes it.
+    IsNode,
+    /// The check that the names of three lists, of nodes, of edges and of lists of edges, hold
+    /// these or nulls: any other row is an error. No language writes it.
+    HoldsElements,
 }
 
 #[cfg(test)]
@@ -5438,6 +5943,7 @@ mod tests {
                 pushdown_hint: Some(PushdownHint::LabelFirst),
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
 
         let tree = plan.explain_tree();
@@ -5489,6 +5995,7 @@ mod tests {
                 pushdown_hint: None,
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         assert!(with_mutation.has_mutations());
 
@@ -5505,6 +6012,7 @@ mod tests {
                 pushdown_hint: None,
             })),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         assert!(!read_only.has_mutations());
     }
@@ -5755,6 +6263,7 @@ mod tests {
             projections: vec![],
             input: Box::new(base()),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         assert!(project.has_mutations());
 
@@ -5781,12 +6290,13 @@ mod tests {
         let sort = LogicalOperator::Sort(SortOp {
             keys: vec![],
             input: Box::new(base()),
+            passes_on: false,
         });
         assert!(sort.has_mutations());
 
         let distinct = LogicalOperator::Distinct(DistinctOp {
             input: Box::new(base()),
-            columns: None,
+            columns: DistinctColumns::All,
         });
         assert!(distinct.has_mutations());
 
@@ -5971,11 +6481,11 @@ mod tests {
             .has_mutations()
         );
         assert!(
-            !LogicalOperator::CallProcedure(CallProcedureOp {
-                name: vec!["grafeo".into(), "pagerank".into()],
-                arguments: vec![],
-                yield_items: None,
-            })
+            !LogicalOperator::CallProcedure(CallProcedureOp::new(
+                vec!["grafeo".into(), "pagerank".into()],
+                vec![],
+                None
+            ))
             .has_mutations()
         );
         assert!(
@@ -6003,17 +6513,61 @@ mod tests {
 
     // ==================== children() ====================
 
+    /// The names of a join take the same room each time: a set that grew by the
+    /// random order of the names both sides have would make the allocations of a
+    /// plan differ from run to run.
+    #[test]
+    fn the_bound_variables_of_a_join_take_the_same_room_each_time() {
+        let side = |names: std::ops::Range<usize>| {
+            LogicalOperator::ParameterScan(ParameterScanOp {
+                columns: names.map(|name| name.to_string()).collect(),
+            })
+        };
+        for (left, right, shared) in (1..9).flat_map(|left| {
+            (1..9).flat_map(move |right| (0..=left.min(right)).map(move |both| (left, right, both)))
+        }) {
+            let sides = || {
+                let first = left - shared;
+                [side(0..left), side(first..first + right)]
+            };
+            let [a, b] = sides().map(Box::new);
+            let inner = LogicalOperator::Join(JoinOp {
+                left: a,
+                right: b,
+                join_type: JoinType::Inner,
+                conditions: vec![],
+            });
+            let [a, b] = sides().map(Box::new);
+            let optional = LogicalOperator::LeftJoin(LeftJoinOp {
+                left: a,
+                right: b,
+                condition: None,
+            });
+            let many = LogicalOperator::MultiWayJoin(MultiWayJoinOp {
+                inputs: sides().into(),
+                conditions: vec![],
+                shared_variables: vec![],
+            });
+            for join in [inner, optional, many] {
+                let rooms = (0..50)
+                    .map(|_| {
+                        let bound = join.bound_variables(None).unwrap();
+                        assert_eq!(bound.len(), left + right - shared);
+                        bound.capacity()
+                    })
+                    .collect::<HashSet<_>>();
+                assert_eq!(rooms.len(), 1, "{left}, {right}, {shared}: {join:?}");
+            }
+        }
+    }
+
     #[test]
     fn children_of_leaf_operators() {
         assert!(LogicalOperator::Empty.children().is_empty());
         assert!(
-            LogicalOperator::CallProcedure(CallProcedureOp {
-                name: vec!["p".into()],
-                arguments: vec![],
-                yield_items: None,
-            })
-            .children()
-            .is_empty()
+            LogicalOperator::CallProcedure(CallProcedureOp::new(vec!["p".into()], vec![], None))
+                .children()
+                .is_empty()
         );
         assert!(
             LogicalOperator::CreateGraph(CreateGraphOp {
@@ -6220,6 +6774,7 @@ mod tests {
             ],
             input: leaf_empty(),
             pass_through_input: false,
+            group_variables: Vec::new(),
         });
         let s = proj.display_label();
         assert!(s.contains("person"));
@@ -6267,6 +6822,7 @@ mod tests {
                 },
             ],
             input: leaf_empty(),
+            passes_on: false,
         });
         let s = sort.display_label();
         assert!(s.contains("a ASC"));
@@ -6274,7 +6830,7 @@ mod tests {
 
         let distinct = LogicalOperator::Distinct(DistinctOp {
             input: leaf_empty(),
-            columns: None,
+            columns: DistinctColumns::All,
         });
         assert_eq!(distinct.display_label(), "");
 
@@ -6451,11 +7007,11 @@ mod tests {
         });
         assert_eq!(rm_lbl.display_label(), "n:A");
 
-        let call = LogicalOperator::CallProcedure(CallProcedureOp {
-            name: vec!["grafeo".into(), "pagerank".into()],
-            arguments: vec![],
-            yield_items: None,
-        });
+        let call = LogicalOperator::CallProcedure(CallProcedureOp::new(
+            vec!["grafeo".into(), "pagerank".into()],
+            vec![],
+            None,
+        ));
         assert_eq!(call.display_label(), "grafeo.pagerank");
 
         let load = LogicalOperator::LoadData(LoadDataOp {
@@ -6650,6 +7206,7 @@ mod tests {
             ],
             input: leaf_empty(),
             pass_through_input: true,
+            group_variables: Vec::new(),
         });
         let s = proj.explain_tree();
         assert!(s.contains("Project"));
@@ -6694,6 +7251,7 @@ mod tests {
                 nulls: None,
             }],
             input: leaf_empty(),
+            passes_on: false,
         });
         assert!(sort.explain_tree().contains("age DESC"));
 
@@ -6723,7 +7281,7 @@ mod tests {
 
         let distinct = LogicalOperator::Distinct(DistinctOp {
             input: leaf_empty(),
-            columns: None,
+            columns: DistinctColumns::All,
         });
         assert!(distinct.explain_tree().contains("Distinct"));
     }
@@ -6974,11 +7532,11 @@ mod tests {
 
     #[test]
     fn explain_tree_call_and_load_data() {
-        let call = LogicalOperator::CallProcedure(CallProcedureOp {
-            name: vec!["grafeo".into(), "pagerank".into()],
-            arguments: vec![],
-            yield_items: None,
-        });
+        let call = LogicalOperator::CallProcedure(CallProcedureOp::new(
+            vec!["grafeo".into(), "pagerank".into()],
+            vec![],
+            None,
+        ));
         assert!(
             call.explain_tree()
                 .contains("CallProcedure (grafeo.pagerank)")
@@ -7217,7 +7775,46 @@ mod tests {
             call(vec![item("b")]).bound_variables(None),
             Some(HashSet::from(["a".to_string(), "b".to_string()]))
         );
-        assert_eq!(call(vec![item("*")]).bound_variables(None), None);
+        assert_eq!(call(vec![item(STAR)]).bound_variables(None), None);
+    }
+
+    /// A procedure call adds the names it yields, also under the `WHERE` that
+    /// follows; without a `YIELD` its columns are not known here.
+    #[test]
+    fn bound_variables_through_a_procedure_call() {
+        let yielded = |field: &str, alias: Option<&str>| ProcedureYield {
+            field_name: field.into(),
+            alias: alias.map(Into::into),
+        };
+        let call = |items| {
+            let name = vec!["grafeo".to_string(), "labels".to_string()];
+            LogicalOperator::CallProcedure(CallProcedureOp::new(name, vec![], items))
+        };
+        let apply = |subplan, unit| {
+            LogicalOperator::Apply(ApplyOp {
+                input: Box::new(LogicalOperator::Empty),
+                subplan: Box::new(subplan),
+                shared_variables: vec![],
+                optional: false,
+                unit,
+            })
+            .bound_variables(None)
+        };
+        let after = |subplan| apply(subplan, false);
+        let items = || Some(vec![yielded("label", Some("m")), yielded("count", None)]);
+        let names = Some(HashSet::from(["m".to_string(), "count".to_string()]));
+        assert_eq!(after(call(items())), names);
+        assert_eq!(
+            after(LogicalOperator::Filter(FilterOp {
+                predicate: LogicalExpression::Literal(Value::Bool(true)),
+                input: Box::new(call(items())),
+                pushdown_hint: None,
+            })),
+            names
+        );
+        assert_eq!(after(call(None)), Some(HashSet::new()));
+        // A subquery without a result adds nothing.
+        assert_eq!(apply(call(items()), true), Some(HashSet::new()));
     }
 
     /// The row an `EXISTS` runs for binds its names: its columns are known.
@@ -7264,7 +7861,7 @@ mod catalogue {
     catalogue!(
         logical_operator_name,
         LOGICAL_OPERATOR_NAMES,
-        LogicalOperator: NodeScan, EdgeScan, Expand, Filter, Project, Join, Aggregate, Limit, Skip, Sort, Distinct, CreateNode, CreateEdge, Create, Delete, SetProperty, AddLabel, RemoveLabel, Return, Empty, TripleScan, PropertyPath, NamedGraphs, RowValues, InNamedGraph, Union, LeftJoin, AntiJoin, MarkJoin, Construct, Bind, Unwind, MapCollect, Merge, MergeRelationship, ShortestPath, InsertTriple, DeleteTriple, Modify, ClearGraph, CreateGraph, DropGraph, LoadGraph, CopyGraph, MoveGraph, AddGraph, HorizontalAggregate, VectorScan, VectorJoin, TextScan, Except, Intersect, Otherwise, Apply, ParameterScan, DelimScan, CreatePropertyGraph, DropPropertyGraph, MultiWayJoin, CallProcedure, LoadData, Eager
+        LogicalOperator: NodeScan, EdgeScan, Expand, Filter, Project, Join, Aggregate, Limit, Skip, Sort, Distinct, CreateNode, CreateEdge, Create, Delete, SetProperty, AddLabel, RemoveLabel, Return, Empty, TripleScan, PropertyPath, NamedGraphs, RowValues, InNamedGraph, Union, LeftJoin, AntiJoin, SubqueryJoin, Construct, Bind, Unwind, MapCollect, Merge, MergeRelationship, ShortestPath, InsertTriple, DeleteTriple, Modify, ClearGraph, CreateGraph, DropGraph, LoadGraph, CopyGraph, MoveGraph, AddGraph, HorizontalAggregate, VectorScan, VectorJoin, TextScan, Except, Intersect, Otherwise, Apply, ParameterScan, DelimScan, CreatePropertyGraph, DropPropertyGraph, MultiWayJoin, CallProcedure, LoadData, Eager
     );
 
     catalogue!(
@@ -7282,7 +7879,7 @@ mod catalogue {
     catalogue!(
         unary_op_name,
         UNARY_OP_NAMES,
-        UnaryOp: Not, Neg, Pos, IsNull, IsNotNull
+        UnaryOp: Not, Neg, Pos, IsNull, IsNotNull, IsNode, HoldsElements
     );
 
     catalogue!(

@@ -7,6 +7,8 @@ use std::str::Chars;
 
 use grafeo_common::utils::error::SourceSpan;
 
+use crate::query::keywords::unicode_escape;
+
 /// Token types for GraphQL.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -253,6 +255,7 @@ impl<'a> Lexer<'a> {
 
     fn read_string(&mut self) -> TokenKind {
         let mut value = String::new();
+        let mut invalid_escape = false;
         loop {
             match self.advance() {
                 Some('\\') => {
@@ -267,17 +270,15 @@ impl<'a> Lexer<'a> {
                             'r' => value.push('\r'),
                             't' => value.push('\t'),
                             'u' => {
-                                // Unicode escape
-                                let mut hex = String::new();
-                                for _ in 0..4 {
-                                    if let Some(h) = self.advance() {
-                                        hex.push(h);
-                                    }
-                                }
-                                if let Ok(code) = u32::from_str_radix(&hex, 16)
-                                    && let Some(c) = char::from_u32(code)
-                                {
+                                if let Some((c, length)) = unicode_escape(self.chars.clone(), 4) {
                                     value.push(c);
+                                    for _ in 0..length {
+                                        self.advance();
+                                    }
+                                } else {
+                                    // Read on to the closing quote, so the
+                                    // error stands for the whole string.
+                                    invalid_escape = true;
                                 }
                             }
                             _ => value.push(escaped),
@@ -288,6 +289,13 @@ impl<'a> Lexer<'a> {
                 Some(c) => value.push(c),
                 None => break,
             }
+        }
+        if invalid_escape {
+            return TokenKind::Error(
+                "Invalid \\u escape in a string: it takes four hex digits, and a character \
+                 past U+FFFF two escapes (a surrogate pair); a backslash itself is \\\\"
+                    .to_string(),
+            );
         }
         TokenKind::String(value)
     }
@@ -576,5 +584,45 @@ mod tests {
         let mut lexer = Lexer::new("-2.5e3");
         let token = lexer.next_token();
         assert_eq!(token.kind, TokenKind::Float(-2.5e3));
+    }
+
+    #[test]
+    fn unicode_escapes_are_read_by_character() {
+        for (text, expected) in [
+            (r#""caf\u00e9""#, "café"),
+            (r#""\ud83d\ude00!""#, "\u{1F600}!"),
+        ] {
+            let token = Lexer::new(text).next_token();
+            assert_eq!(
+                token.kind,
+                TokenKind::String(expected.to_string()),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_unicode_escape_without_a_character_is_an_error() {
+        for text in [
+            r#""a\ud83d-""#,
+            r#""\ude00\ud83d""#,
+            r#""a\u+041-""#,
+            r#""\u{1F600}""#,
+            r#""C:\usr""#,
+            r#""\u12""#,
+        ] {
+            let tokens = Lexer::new(&format!("{text} name")).tokenize();
+            assert!(
+                matches!(&tokens[0].kind, TokenKind::Error(message) if message.contains("\\u escape")),
+                "{text}: {:?}",
+                tokens[0].kind
+            );
+            // The string ends at its own closing quote.
+            assert_eq!(
+                tokens[1].kind,
+                TokenKind::Name("name".to_string()),
+                "{text}"
+            );
+        }
     }
 }

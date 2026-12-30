@@ -213,7 +213,15 @@ fn sorted_counts<S: serde::Serializer>(
     counts: &Arc<std::collections::HashMap<String, u64>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_map(counts.iter().collect::<BTreeMap<_, _>>())
+    serializer.collect_map(counts_by_replica(counts))
+}
+
+/// A counter's entries in replica order, whatever order its map iterates in.
+#[must_use]
+pub fn counts_by_replica(counts: &std::collections::HashMap<String, u64>) -> Vec<(&String, &u64)> {
+    let mut entries: Vec<_> = counts.iter().collect();
+    entries.sort_unstable_by_key(|&(replica, _)| replica);
+    entries
 }
 
 impl Value {
@@ -366,8 +374,58 @@ impl Value {
     pub fn as_vector_component(&self) -> Option<f32> {
         match self {
             Value::Float64(f) => Some(*f as f32),
-            Value::Int64(i) => Some(*i as f32),
+            // By way of `f64`, as the float and the decimal `=` finds equal to it go.
+            Value::Int64(i) => Some(*i as f64 as f32),
             Value::Decimal(d) => Some(d.to_f64() as f32),
+            _ => None,
+        }
+    }
+
+    /// The vector a list of numbers is stored as where a vector is asked for: a property
+    /// with a vector index, `vector()`, a distance function. `None` for any other value, a
+    /// list with an item that is no number too.
+    #[must_use]
+    pub fn list_as_vector(&self) -> Option<Self> {
+        let Value::List(items) = self else {
+            return None;
+        };
+        let vector: Option<Vec<f32>> = items.iter().map(Self::as_vector_component).collect();
+        vector.map(|vector| Value::Vector(vector.into()))
+    }
+
+    /// This value with every list of numbers in it, at any depth, as the vector it equals: a value
+    /// that holds a vector has one form with each value `=` finds equal to it. `None` when it holds
+    /// no such list.
+    #[must_use]
+    pub fn lists_as_vectors(&self) -> Option<Self> {
+        match self {
+            Value::List(items) => {
+                if let Some(vector) = self.list_as_vector() {
+                    return Some(vector);
+                }
+                let changed: Vec<Option<Self>> = items.iter().map(Self::lists_as_vectors).collect();
+                changed.iter().any(Option::is_some).then(|| {
+                    let items = changed.into_iter().zip(items.iter());
+                    Value::List(
+                        items
+                            .map(|(new, item)| new.unwrap_or_else(|| item.clone()))
+                            .collect(),
+                    )
+                })
+            }
+            Value::Map(map) => {
+                let changed: Vec<Option<Self>> = map.values().map(Self::lists_as_vectors).collect();
+                changed.iter().any(Option::is_some).then(|| {
+                    let entries = changed.into_iter().zip(map.iter());
+                    Value::Map(Arc::new(
+                        entries
+                            .map(|(new, (key, value))| {
+                                (key.clone(), new.unwrap_or_else(|| value.clone()))
+                            })
+                            .collect(),
+                    ))
+                })
+            }
             _ => None,
         }
     }
@@ -1305,6 +1363,17 @@ impl HashableValue {
     pub fn into_inner(self) -> Value {
         self.0
     }
+
+    /// Whether `a` and `b` are equal as hashable values, without wrapping either.
+    #[must_use]
+    pub fn same(a: &Value, b: &Value) -> bool {
+        values_hash_eq(a, b)
+    }
+
+    /// Hashes `value` as a hashable value hashes, without wrapping it.
+    pub fn hash_of<H: Hasher>(value: &Value, state: &mut H) {
+        hash_value(value, state);
+    }
 }
 
 /// Hashes a `Value` by reference without cloning nested values.
@@ -1357,31 +1426,11 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
                 hash_value(v, state);
             }
         }
-        Value::GCounter(counts) => {
-            // Sort keys for deterministic hash order.
-            let mut pairs: Vec<_> = counts.iter().collect();
-            pairs.sort_by_key(|(k, _)| k.as_str());
-            pairs.len().hash(state);
-            for (k, v) in pairs {
-                k.hash(state);
-                v.hash(state);
-            }
-        }
+        // In replica order, so equal counters hash alike.
+        Value::GCounter(counts) => counts_by_replica(counts).hash(state),
         Value::OnCounter { pos, neg } => {
-            let mut pos_pairs: Vec<_> = pos.iter().collect();
-            pos_pairs.sort_by_key(|(k, _)| k.as_str());
-            pos_pairs.len().hash(state);
-            for (k, v) in pos_pairs {
-                k.hash(state);
-                v.hash(state);
-            }
-            let mut neg_pairs: Vec<_> = neg.iter().collect();
-            neg_pairs.sort_by_key(|(k, _)| k.as_str());
-            neg_pairs.len().hash(state);
-            for (k, v) in neg_pairs {
-                k.hash(state);
-                v.hash(state);
-            }
+            counts_by_replica(pos).hash(state);
+            counts_by_replica(neg).hash(state);
         }
     }
 }
@@ -2302,6 +2351,63 @@ mod tests {
         v1.hash(&mut h1);
         v2.hash(&mut h2);
         assert_eq!(h1.finish(), h2.finish());
+    }
+
+    /// What a hash is made of: every byte written to the hasher.
+    #[derive(Default)]
+    struct Written(Vec<u8>);
+
+    impl Hasher for Written {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+
+        fn finish(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn a_counter_hashes_its_length_and_its_entries_in_replica_order() {
+        let counter = |entries: &[(&str, u64)]| {
+            Arc::new(
+                entries
+                    .iter()
+                    .map(|&(replica, count)| (replica.to_string(), count))
+                    .collect::<std::collections::HashMap<_, _>>(),
+            )
+        };
+        let expected = |value: &Value, sides: &[&[(&str, u64)]]| {
+            let mut written = Written::default();
+            std::mem::discriminant(value).hash(&mut written);
+            for side in sides {
+                side.len().hash(&mut written);
+                for (replica, count) in *side {
+                    replica.hash(&mut written);
+                    count.hash(&mut written);
+                }
+            }
+            written.0
+        };
+        let written = |value: &Value| {
+            let mut written = Written::default();
+            HashableValue::new(value.clone()).hash(&mut written);
+            written.0
+        };
+
+        let grown = Value::GCounter(counter(&[("prague", 3), ("amsterdam", 1), ("berlin", 2)]));
+        assert_eq!(
+            written(&grown),
+            expected(&grown, &[&[("amsterdam", 1), ("berlin", 2), ("prague", 3)]])
+        );
+        let both = Value::OnCounter {
+            pos: counter(&[("paris", 5), ("barcelona", 4)]),
+            neg: counter(&[]),
+        };
+        assert_eq!(
+            written(&both),
+            expected(&both, &[&[("barcelona", 4), ("paris", 5)], &[]])
+        );
     }
 
     #[test]

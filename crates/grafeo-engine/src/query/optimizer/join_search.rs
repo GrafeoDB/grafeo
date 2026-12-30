@@ -231,7 +231,7 @@ pub(super) fn best_order(
             return None;
         }
         let mut sorted: Vec<&String> = bound.iter().collect();
-        sorted.sort_unstable();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut sorted, Ord::cmp);
         let mut binds = 0_u64;
         for name in sorted {
             let next = variables.len();

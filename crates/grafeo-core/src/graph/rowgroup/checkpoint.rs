@@ -3,9 +3,9 @@
 //!
 //! Every row group carries marks of what changed in it since the image its
 //! store's chunks were last written to or read from (the store's baseline):
-//! rows created or deleted, the property keys and labels whose values or
-//! rows changed (each with the vectors of 2,048 rows it changed in), and the
-//! nodes' outgoing and incoming adjacency. A write
+//! where rows were created or deleted, to 64 rows; the property keys and
+//! labels whose values or rows changed, each with the vectors of 2,048 rows it
+//! changed in; and the nodes' outgoing and incoming adjacency. A write
 //! sets them as it takes effect for readers: a write stamped at once
 //! (replay, an immediate write) when it is applied, a transaction's at its
 //! commit, when `stamp` gives it its epoch. A rollback undoes what nothing
@@ -22,15 +22,22 @@
 //!
 //! - writes nothing new for a group without marks: the new image points at
 //!   the chunks of the image it follows ([`SectionSink::reuse_chunk`]);
-//! - re-encodes only the marked columns of a group whose rows did not
-//!   change (no create or delete), within the chunk boundaries of that
-//!   image and only for the chunks whose rows the marks name, and its
-//!   adjacency when it changed;
-//! - writes every chunk of any other group, as a full checkpoint does.
+//! - takes a changed group a cut at a time (the chunks of one run of rows,
+//!   one per column). A cut's territory is the rows from its first to the next
+//!   cut's (the first one's from the group's start, the last one's to its
+//!   end), so every row lies in one, also one whose id was given out early. A
+//!   territory with a row that shares its mark with a created or deleted one is
+//!   cut anew, those side by side together; of any other only the chunks of the
+//!   marked columns are re-encoded. Cuts written anew take in a neighbour that fits
+//!   with them in one, so a group holds at most about twice the cuts its rows
+//!   need;
+//! - writes its adjacency, a direction at a time, when it changed;
+//! - writes every chunk of a group with history, as a full checkpoint does.
 //!
 //! A row group checks the image's row count of it besides its marks: a group
-//! without history whose count changed is written anew whatever the marks
-//! say.
+//! without history whose count changed and which marks no row is written anew
+//! whatever the marks say, and a debug build compares the rows of each cut it
+//! reuses in a group with marked rows.
 //!
 //! A database that keeps history has the rows deleted since its history's
 //! start in the image too, a deleted edge in three places: its own row group
@@ -64,6 +71,79 @@ use super::residency::{Missing, PartKind};
 use super::section::SavedCounts;
 use super::versions::VECTOR_ROWS;
 use super::{Inner, ROWS_PER_GROUP, RowGroupStore, locate};
+
+/// The vectors of 2,048 rows that hold one of `rows`, rows of a row group, a
+/// bit each.
+fn vectors_of(rows: std::ops::Range<usize>) -> u32 {
+    if rows.is_empty() {
+        return 0;
+    }
+    let (first, last) = (rows.start / VECTOR_ROWS, (rows.end - 1) / VECTOR_ROWS);
+    (u32::MAX << first) & (u32::MAX >> (31 - last))
+}
+
+/// The rows a bit of [`RowMarks`] stands for: few enough that a cut of large
+/// values (a chunk holds 1 MiB) is written for a change near it alone.
+const MARKED_ROWS: usize = 64;
+
+/// Where in a row group rows were created or deleted, a bit per
+/// [`MARKED_ROWS`] rows. On the heap from the first mark on: the row groups lie
+/// by value in a map whose smallest block has room for eleven.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct RowMarks(Option<Box<[u64; MARK_WORDS]>>);
+
+/// The bytes of the marks of a row group with any.
+pub(super) const ROW_MARKS_BYTES: usize = MARK_WORDS * std::mem::size_of::<u64>();
+
+const MARK_WORDS: usize = 16;
+const _: () = assert!((MARK_WORDS * 64 * MARKED_ROWS) as u64 == ROWS_PER_GROUP);
+
+/// A row for each bit of [`RowMarks`] that `rows` lie under.
+fn one_of_each_mark(rows: std::ops::Range<usize>) -> impl Iterator<Item = usize> {
+    rows.clone().step_by(MARKED_ROWS).chain(rows.last())
+}
+
+impl RowMarks {
+    /// Marks row `row` of the group.
+    #[inline]
+    pub(super) fn mark(&mut self, row: usize) {
+        let bit = row / MARKED_ROWS;
+        self.0.get_or_insert_default()[bit / 64] |= 1 << (bit % 64);
+    }
+
+    /// Whether row `row` of the group shares its mark with one created or
+    /// deleted, or is one.
+    #[inline]
+    fn holds(&self, row: usize) -> bool {
+        let bit = row / MARKED_ROWS;
+        self.0
+            .as_ref()
+            .is_some_and(|marks| marks[bit / 64] & (1 << (bit % 64)) != 0)
+    }
+
+    /// Marks the rows `rows` of the group.
+    pub(super) fn mark_range(&mut self, rows: std::ops::Range<usize>) {
+        for row in one_of_each_mark(rows) {
+            self.mark(row);
+        }
+    }
+
+    /// Marks every row of the group.
+    pub(super) fn mark_all(&mut self) {
+        self.0 = Some(Box::new([u64::MAX; MARK_WORDS]));
+    }
+
+    /// Whether no row was created or deleted.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Whether a row that shares its mark with one of `rows`, rows of the
+    /// group, was created or deleted.
+    pub(super) fn touches(&self, rows: std::ops::Range<usize>) -> bool {
+        one_of_each_mark(rows).any(|row| self.holds(row))
+    }
+}
 
 /// The columns of a row group (property keys, or labels) whose values or
 /// rows changed, each with the vectors of 2,048 rows it changed in, a bit
@@ -109,14 +189,9 @@ impl ColumnMarks {
 
     /// Whether column `id` changed in one of `rows`, rows of the group.
     pub(super) fn touches(&self, id: u32, rows: std::ops::Range<usize>) -> bool {
-        let Some(mask) = self.0.get(id as usize) else {
-            return false;
-        };
-        if rows.is_empty() {
-            return false;
-        }
-        (rows.start / VECTOR_ROWS..=(rows.end - 1) / VECTOR_ROWS)
-            .any(|vector| mask & (1 << vector) != 0)
+        self.0
+            .get(id as usize)
+            .is_some_and(|mask| mask & vectors_of(rows) != 0)
     }
 }
 
@@ -130,10 +205,15 @@ pub(super) struct AdjacencyMarks {
 }
 
 /// What changed in a row group since its store's baseline image.
+///
+/// The marks of rows are only ever cleared together with those of keys and
+/// labels: a change under a row's mark leaves no mark of its key or label
+/// ([`mark_key`](Self::mark_key)), so a reader takes any mark of rows as a
+/// change of every column around them.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Marks {
-    /// Rows were created or deleted: every chunk of the group changes.
-    pub(super) rows: bool,
+    /// The rows created or deleted: every column changes around them.
+    pub(super) rows: RowMarks,
     /// The nodes' adjacency that changed.
     adjacency: AdjacencyMarks,
     /// The property keys whose values changed, by key id.
@@ -149,6 +229,26 @@ pub(super) struct Marks {
 }
 
 impl Marks {
+    /// Marks the value of key `key` changed at row `row` of the group, unless
+    /// the row's own mark is set: the cut around it is then written with all
+    /// its columns, and a key's mark, which stands for 2,048 rows, would have
+    /// the column written in the cuts beside it too.
+    #[inline]
+    pub(super) fn mark_key(&mut self, key: u32, row: usize) {
+        if !self.rows.holds(row) {
+            self.keys.mark(key, row);
+        }
+    }
+
+    /// Marks label `label` changed at row `row` of the group, as
+    /// [`mark_key`](Self::mark_key) does a key.
+    #[inline]
+    pub(super) fn mark_label(&mut self, label: u32, row: usize) {
+        if !self.rows.holds(row) {
+            self.labels.mark(label, row);
+        }
+    }
+
     /// Marks the nodes' outgoing (`outgoing`) or incoming adjacency changed.
     pub(super) fn mark_adjacency(&mut self, outgoing: bool) {
         if outgoing {
@@ -181,7 +281,7 @@ impl Marks {
     /// Whether nothing the LPG section writes changed: a collect that
     /// settled the group leaves its state at every later epoch as it was.
     pub(super) fn lpg_unchanged(&self) -> bool {
-        !self.rows
+        self.rows.is_empty()
             && self.adjacency == AdjacencyMarks::default()
             && self.keys.is_empty()
             && self.labels.is_empty()
@@ -576,7 +676,7 @@ impl Inner {
 
     /// Marks an edge's row group and its ends' adjacency.
     pub(super) fn mark_edge_and_ends(&mut self, id: u64, ends: Option<(u64, u64)>) {
-        self.mark_edge(id, |marks| marks.rows = true);
+        self.mark_edge(id, |marks| marks.rows.mark(locate(id).1));
         if let Some((src, dst)) = ends {
             self.mark_node(src, |marks| marks.mark_adjacency(true));
             self.mark_node(dst, |marks| marks.mark_adjacency(false));
@@ -648,7 +748,8 @@ impl Inner {
     pub(super) fn mark_op(&mut self, op: &DataOp) -> (usize, usize) {
         match op {
             DataOp::CreateNode { id, .. } | DataOp::DeleteNode { id } => {
-                self.mark_node(id.as_u64(), |marks| marks.rows = true);
+                let row = locate(id.as_u64()).1;
+                self.mark_node(id.as_u64(), |marks| marks.rows.mark(row));
                 (0, 0)
             }
             DataOp::CreateEdge { id, src, dst, .. } => {
@@ -669,7 +770,7 @@ impl Inner {
                     return (0, 0);
                 };
                 let row = locate(id.as_u64()).1;
-                let grown = self.mark_node(id.as_u64(), |marks| marks.keys.mark(key, row));
+                let grown = self.mark_node(id.as_u64(), |marks| marks.mark_key(key, row));
                 (grown, 0)
             }
             DataOp::SetEdgeProperty { id, key, .. } | DataOp::RemoveEdgeProperty { id, key } => {
@@ -677,7 +778,7 @@ impl Inner {
                     return (0, 0);
                 };
                 let row = locate(id.as_u64()).1;
-                let grown = self.mark_edge(id.as_u64(), |marks| marks.keys.mark(key, row));
+                let grown = self.mark_edge(id.as_u64(), |marks| marks.mark_key(key, row));
                 (0, grown)
             }
             DataOp::AddNodeLabel { id, label } | DataOp::RemoveNodeLabel { id, label } => {
@@ -685,7 +786,7 @@ impl Inner {
                     return (0, 0);
                 };
                 let row = locate(id.as_u64()).1;
-                let grown = self.mark_node(id.as_u64(), |marks| marks.labels.mark(label, row));
+                let grown = self.mark_node(id.as_u64(), |marks| marks.mark_label(label, row));
                 (grown, 0)
             }
             DataOp::InsertTriple { .. } | DataOp::DeleteTriple { .. } => (0, 0),
@@ -699,29 +800,32 @@ impl Inner {
         }
         let first = locate(range.ids.start).0;
         let last = locate(range.ids.end - 1).0;
+        // The range's rows of group `index` only: a transaction of several bulk
+        // writes into one group walks each row once, not the whole group per write.
+        let rows_in = |index: u64| {
+            let base = index * ROWS_PER_GROUP;
+            let start = range.ids.start.max(base) - base;
+            let end = range.ids.end.min(base + ROWS_PER_GROUP) - base;
+            usize::try_from(start).expect("a row below 65,536")
+                ..usize::try_from(end).expect("a row count up to 65,536")
+        };
         match range.table {
             Table::Nodes => {
-                for (_, group) in self.nodes.range_mut(first..=last) {
-                    group.marks.rows = true;
+                for (index, group) in self.nodes.range_mut(first..=last) {
+                    group.marks.rows.mark_range(rows_in(*index));
                 }
             }
             Table::Edges => {
                 let mut ends: Vec<(u64, u64)> = Vec::new();
                 for (index, group) in self.edges.range_mut(first..=last) {
-                    group.marks.rows = true;
-                    let base = index * ROWS_PER_GROUP;
+                    let rows = rows_in(*index);
+                    group.marks.rows.mark_range(rows.clone());
                     // The bulk write made these parts: they are in memory.
                     let (Some(versions), Some(group_ends)) =
                         (group.versions.get(), group.ends.get())
                     else {
                         continue;
                     };
-                    // The range's rows only: a transaction of several bulk writes into one
-                    // group walks each row once, not the whole group per write.
-                    let start = range.ids.start.max(base) - base;
-                    let end = range.ids.end.min(base + ROWS_PER_GROUP) - base;
-                    let rows = usize::try_from(start).expect("a row below 65,536")
-                        ..usize::try_from(end).expect("a row count up to 65,536");
                     for row in rows.filter(|row| versions.exists(*row)) {
                         let (src, dst, _) = group_ends.at(row);
                         ends.push((src, dst));

@@ -63,12 +63,9 @@ impl QueryLanguage {
     pub const fn equal_across_kinds(
         &self,
     ) -> grafeo_core::execution::operators::value_utils::EqualAcrossKinds {
-        use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
-        #[cfg(feature = "sql-pgq")]
-        if matches!(self, Self::SqlPgq) {
-            return EqualAcrossKinds::Raises;
-        }
-        EqualAcrossKinds::False
+        grafeo_core::execution::operators::value_utils::EqualAcrossKinds::of(
+            self.statement_language(),
+        )
     }
 
     /// The statement language whose value rules a statement in this language follows.
@@ -138,6 +135,7 @@ fn statement_context(language: QueryLanguage) -> grafeo_core::execution::operato
             TemporalComparison::default()
         },
         language,
+        warnings: Some(Arc::default()),
         ..Default::default()
     }
 }
@@ -380,7 +378,7 @@ impl QueryProcessor {
         let start_time = grafeo_common::clock::Instant::now();
 
         // 1. Parse and translate to logical plan
-        let mut logical_plan = self.translate_lpg(query, language)?;
+        let mut logical_plan = self.translate_lpg(query, language, params)?;
 
         // 2. Substitute parameters if provided (merge defaults from the plan first)
         let has_defaults = !logical_plan.default_params.is_empty();
@@ -429,6 +427,7 @@ impl QueryProcessor {
             return Ok(explain_result(
                 &plan,
                 crate::query::optimizer::PlannerRules::all(),
+                language.statement_language(),
             ));
         }
 
@@ -555,8 +554,17 @@ impl QueryProcessor {
             .map(Some)
     }
 
-    /// Translates an LPG query to a logical plan.
-    fn translate_lpg(&self, query: &str, language: QueryLanguage) -> Result<LogicalPlan> {
+    /// Translates an LPG query to a logical plan; `params` decide the
+    /// directives of a GraphQL query.
+    fn translate_lpg(
+        &self,
+        query: &str,
+        language: QueryLanguage,
+        params: Option<&QueryParams>,
+    ) -> Result<LogicalPlan> {
+        // Only GraphQL takes them here.
+        #[cfg(not(feature = "graphql"))]
+        let _ = params;
         let _span = grafeo_debug_span!("grafeo::query::parse", ?language);
         match language {
             #[cfg(feature = "gql")]
@@ -577,7 +585,11 @@ impl QueryProcessor {
             #[cfg(feature = "graphql")]
             QueryLanguage::GraphQL => {
                 use crate::query::translators::graphql;
-                graphql::translate(query, &ParseLimits::default())
+                graphql::translate_with_params(
+                    query,
+                    params.unwrap_or(&QueryParams::new()),
+                    &ParseLimits::default(),
+                )
             }
             #[cfg(feature = "sql-pgq")]
             QueryLanguage::SqlPgq => {
@@ -672,7 +684,7 @@ impl QueryProcessor {
         substitute_with_defaults(&mut logical_plan, params)?;
 
         // 3. Semantic validation
-        let mut binder = Binder::new();
+        let mut binder = Binder::for_rdf_plan();
         let _binding_context = binder.bind(&logical_plan)?;
 
         // 3. Optimize the plan (use RDF statistics for cost-based optimization)
@@ -751,15 +763,15 @@ impl QueryProcessor {
     }
 
     /// Translates an RDF query to a logical plan; a SPARQL query binds
-    /// `params` as its initial bindings.
+    /// `params` as its initial bindings, and they decide the directives of a GraphQL one.
     fn translate_rdf(
         &self,
         query: &str,
         language: QueryLanguage,
         params: Option<&std::collections::HashMap<String, Value>>,
     ) -> Result<LogicalPlan> {
-        // Only SPARQL takes them here.
-        #[cfg(not(feature = "sparql"))]
+        // Only SPARQL and GraphQL take them here.
+        #[cfg(not(any(feature = "sparql", all(feature = "graphql", feature = "triple-store"))))]
         let _ = params;
         match language {
             #[cfg(feature = "sparql")]
@@ -782,7 +794,12 @@ impl QueryProcessor {
                     grafeo_core::graph::rdf::LatestUse::Test,
                 );
                 let names = graphql_rdf::StoreNames::new(store, &view);
-                graphql_rdf::translate(query, &names, &ParseLimits::default())
+                graphql_rdf::translate_with_params(
+                    query,
+                    &names,
+                    params.unwrap_or(&QueryParams::new()),
+                    &ParseLimits::default(),
+                )
             }
             // Only a build with a property graph language has other ones.
             #[cfg(lpg_language)]
@@ -839,6 +856,14 @@ fn annotate_hints(
             let later = after_a_write || right_side_runs_after_a_write(left);
             annotate_hints(left, store, rules, writes, after_a_write);
             annotate_hints(right, store, rules, writes, later);
+            return;
+        }
+        LogicalOperator::SubqueryJoin(join) => {
+            let later = after_a_write || right_side_runs_after_a_write(&join.left);
+            annotate_hints(&mut join.left, store, rules, writes, after_a_write);
+            for side in &mut join.sides {
+                annotate_hints(&mut side.plan, store, rules, writes, later);
+            }
             return;
         }
         LogicalOperator::Apply(apply) => {
@@ -957,24 +982,16 @@ fn annotate_hints(
 }
 
 /// The property whose index `merge` looks its node up through: the first of
-/// its match properties with a property index and a value that is not a
-/// null literal, as the merge operator picks it (a null value matches no
-/// index entry, so a row with one scans the label).
+/// its match properties with a property index, as the merge operator picks it.
 fn merge_index_hint(
     merge: &crate::query::plan::MergeOp,
     store: &dyn grafeo_core::graph::GraphStore,
 ) -> Option<String> {
-    use crate::query::plan::LogicalExpression;
-    use grafeo_common::types::Value;
-
     let labels: Vec<&str> = merge.labels.iter().map(String::as_str).collect();
     merge
         .match_properties
         .iter()
-        .find(|(key, value)| {
-            !matches!(value, LogicalExpression::Literal(Value::Null))
-                && store.index_serves(&labels, key)
-        })
+        .find(|(key, _)| store.index_serves(&labels, key))
         .map(|(key, _)| key.clone())
 }
 
@@ -1104,12 +1121,13 @@ fn value_join_hint(
     })
 }
 
-/// Builds a `QueryResult` containing the EXPLAIN plan tree text.
+/// Builds a `QueryResult` containing the EXPLAIN plan tree text of a statement in `language`.
 pub(crate) fn explain_result(
     plan: &LogicalPlan,
     rules: crate::query::optimizer::PlannerRules,
+    language: grafeo_common::types::StatementLanguage,
 ) -> QueryResult {
-    let tree_text = plan.root.explain_tree_with(rules);
+    let tree_text = plan.root.explain_tree_with(rules, language);
     QueryResult {
         columns: vec!["plan".to_string()],
         column_types: vec![grafeo_common::types::LogicalType::String],
@@ -1477,9 +1495,14 @@ fn substitute_in_operator(op: &mut LogicalOperator, params: &Substitution<'_>) -
             substitute_in_operator(&mut anti.left, params)?;
             substitute_in_operator(&mut anti.right, params)?;
         }
-        LogicalOperator::MarkJoin(mark) => {
-            substitute_in_operator(&mut mark.left, params)?;
-            substitute_in_operator(&mut mark.right, params)?;
+        LogicalOperator::SubqueryJoin(join) => {
+            substitute_in_operator(&mut join.left, params)?;
+            for side in &mut join.sides {
+                substitute_in_operator(&mut side.plan, params)?;
+                if let Some(guard) = &mut side.guard {
+                    substitute_in_expression(guard, params)?;
+                }
+            }
         }
         LogicalOperator::Bind(bind) => {
             substitute_in_expression(&mut bind.expression, params)?;
@@ -1860,7 +1883,9 @@ mod tests {
         );
 
         // Planned now, run after A's index is gone.
-        let logical = processor.translate_lpg(query, QueryLanguage::Gql).unwrap();
+        let logical = processor
+            .translate_lpg(query, QueryLanguage::Gql, None)
+            .unwrap();
         Binder::new().bind(&logical).unwrap();
         let optimized = Optimizer::from_graph_store(&*store)
             .optimize(logical)

@@ -1,0 +1,54 @@
+# An OPTIONAL MATCH that comes back to its start found nothing after one between
+# bound nodes (#866).
+# Reported by weeksie in #866.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: A cycle in an OPTIONAL MATCH after another OPTIONAL MATCH
+  dataset: empty
+
+tests:
+
+  - name: optional_cycle_after_an_optional_match_between_bound_nodes
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (a)-[:LIVES_IN]->(:City {name: 'Oslo'})"
+    query: "MATCH (c:City), (p:Person {name: 'Alix'}) OPTIONAL MATCH (p)-->(c) OPTIONAL MATCH (p)-->(q)-->(p) RETURN p.name, q.name"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: optional_cycle_after_an_optional_match_and_a_with
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (a)-[:LIVES_IN]->(:City {name: 'Oslo'})"
+    query: "MATCH (c:City), (p:Person {name: 'Alix'}) OPTIONAL MATCH (p)-->(c) WITH c, p OPTIONAL MATCH (p)-->(q)-->(p) RETURN p.name, q.name"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: optional_cycle_after_an_optional_match_and_a_with_star
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (a)-[:LIVES_IN]->(:City {name: 'Oslo'})"
+    query: "MATCH (c:City), (p:Person {name: 'Alix'}) OPTIONAL MATCH (p)-->(c) WITH * OPTIONAL MATCH (p)-->(q)-->(p) RETURN p.name, q.name"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: optional_cycle_alone
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (a)-[:LIVES_IN]->(:City {name: 'Oslo'})"
+    query: "MATCH (c:City), (p:Person {name: 'Alix'}) OPTIONAL MATCH (p)-->(q)-->(p) RETURN p.name, q.name"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: set_after_an_optional_cycle_after_an_optional_match
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a), (a)-[:LIVES_IN]->(:City {name: 'Oslo'})"
+    statements:
+      - "MATCH (c:City), (p:Person {name: 'Alix'}) OPTIONAL MATCH (p)-->(c) OPTIONAL MATCH (p)-->(q)-->(p) SET p.friend = q.name"
+      - "MATCH (p:Person {name: 'Alix'}) RETURN p.friend"
+    expect:
+      rows:
+        - [Gus]

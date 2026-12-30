@@ -37,6 +37,48 @@ tests:
       count: 1
 
   # ---------------------------------------------------------------------------
+  # A path name is given once: two paths of one MATCH with one name are an
+  # error (ISO/IEC 39075:2024 4.11), and a later MATCH keeps the rows with the
+  # same path (16.3). The last path won, so a write changed too many nodes.
+  # Setup: Alix -> Gus -> Vincent -> Alix.
+  # ---------------------------------------------------------------------------
+
+  - name: two_paths_of_one_match_need_two_names
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Vincent'})-[:KNOWS]->(a)"
+    query: "MATCH p = (a)-[:KNOWS]->(b), p = (c {name: 'Alix'})-[:KNOWS]->(d) DETACH DELETE a"
+    expect:
+      error: "names two paths of one MATCH"
+
+  - name: a_later_match_of_a_path_keeps_the_rows_with_that_path
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Vincent'})-[:KNOWS]->(a)"
+    query: "MATCH p = (a)-[:KNOWS]->(b) MATCH p = (c {name: 'Alix'})-[:KNOWS]->(d) RETURN a.name AS a, b.name AS b, c.name AS c, d.name AS d"
+    expect:
+      rows:
+        - [Alix, Gus, Alix, Gus]
+
+  - name: the_matches_of_a_value_share_their_variables
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Vincent'})-[:KNOWS]->(a)"
+    query: "RETURN VALUE { MATCH (a:Person {name: 'Alix'}) MATCH (a)-[:KNOWS]->(b) RETURN max(b.name) AS m } AS m"
+    expect:
+      rows:
+        - [Gus]
+
+  # Only Alix is two steps from Vincent; every node went.
+  - name: a_delete_on_a_value_of_two_matches_removes_the_right_node
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Vincent'})-[:KNOWS]->(a)"
+    statements:
+      - "MATCH (n:Person) WHERE VALUE { MATCH (n)-[:KNOWS]->(b) MATCH (b)-[:KNOWS]->(c) RETURN max(c.name) AS m } = 'Vincent' DETACH DELETE n"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Gus]
+        - [Vincent]
+
+  # ---------------------------------------------------------------------------
   # length(p) function
   # ---------------------------------------------------------------------------
 
@@ -208,3 +250,35 @@ tests:
       rows:
         - [1, "[Alix, Gus]", 1]
         - [2, "[Alix, Vincent, Mia]", 2]
+
+  # ---------------------------------------------------------------------------
+  # The path of a subquery is its own, also where the row has the name.
+  # Setup: a chain of four nodes, 1 to 4.
+  # ---------------------------------------------------------------------------
+
+  - name: a_not_exists_with_its_own_path_deletes_nothing
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2})-[:R]->(:P {k: 3})-[:R]->(:P {k: 4})"
+    statements:
+      - "MATCH p = (a:P {k: 1})-->(b:P) WHERE NOT EXISTS { MATCH p = (b)-->()-->(d) } DETACH DELETE a"
+      - "MATCH (n:P) RETURN count(n) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: an_exists_reads_the_length_of_its_own_path
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2})-[:R]->(:P {k: 3})-[:R]->(:P {k: 4})"
+    query: "MATCH p = (a:P)-->(b:P) WHERE EXISTS { MATCH p = (b)-->()-->(d) WHERE length(p) = 2 } RETURN a.k AS k, length(p) AS len"
+    expect:
+      rows:
+        - [1, 1]
+
+  - name: a_repeated_path_in_a_call_is_its_own
+    setup:
+      - "INSERT (:P {k: 1})-[:R]->(:P {k: 2})-[:R]->(:P {k: 3})-[:R]->(:P {k: 4})"
+    query: "MATCH p = (a:P {k: 1})-->(b:P) CALL { MATCH p = ((c)-[:R]->(m)-[:R]->(d)){1,2} RETURN length(p) AS n } RETURN n, length(p) AS len"
+    expect:
+      rows:
+        - [2, 1]
+        - [2, 1]

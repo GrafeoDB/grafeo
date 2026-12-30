@@ -1,0 +1,69 @@
+# A VALUE subquery that returns a node, an edge, a path or a list of nodes gives them as
+# they are: compared, matched from and read for their labels.
+
+meta:
+  language: gql
+  model: lpg
+  title: Nodes from a VALUE subquery
+  dataset: pied_piper
+
+tests:
+
+  - name: the_node_compared
+    query: "MATCH (z:Person) WHERE z = VALUE { MATCH (y:Person {name: 'Jared'}) RETURN y } RETURN z.name AS name"
+    expect:
+      rows:
+        - [Jared]
+
+  - name: the_other_nodes
+    query: "MATCH (z:Person) WHERE z <> VALUE { MATCH (y:Person {name: 'Jared'}) RETURN y } RETURN z.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+        - [Richard]
+
+  - name: no_node_to_compare
+    query: "MATCH (z:Person) WHERE z <> VALUE { MATCH (y:Person {name: 'Monica'}) RETURN y } RETURN z.name AS name"
+    expect:
+      empty: true
+
+  - name: labels_of_the_node
+    query: "MATCH (c:Company) LET n = VALUE { MATCH (y:Person {name: 'Jared'}) RETURN y } RETURN n.name AS name, 'Person' IN labels(n) AS v"
+    expect:
+      rows:
+        - [Jared, true]
+
+  - name: a_match_from_the_node
+    query: "MATCH (c:Company) LET n = VALUE { MATCH (y:Person {name: 'Jared'}) RETURN y } MATCH (n)-[:KNOWS]->(x) RETURN x.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Dinesh]
+
+  - name: a_node_for_each_row
+    query: "MATCH (p:Person) WHERE p.name IN ['Dinesh', 'Gilfoyle'] LET n = VALUE { MATCH (p)-[:KNOWS]->(y) RETURN y } RETURN p.name AS p, n.name AS n, EXISTS { MATCH (p)-[:KNOWS]->(n) } AS v"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, true]
+        - [Gilfoyle, Richard, true]
+
+  - name: the_edge
+    query: "MATCH (c:Company) LET e = VALUE { MATCH (:Person {name: 'Dinesh'})-[k:KNOWS]->() RETURN k } RETURN type(e) AS t, e.since AS since"
+    expect:
+      rows:
+        - [KNOWS, 2014]
+
+  - name: the_nodes_of_the_path
+    query: "MATCH (z:Person) WHERE z IN nodes(VALUE { MATCH w = (:Person {name: 'Dinesh'})-[:KNOWS]->() RETURN w }) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+
+  - name: the_nodes_of_a_collected_list
+    query: "MATCH (z:Person) WHERE z IN VALUE { MATCH (:Person {name: 'Dinesh'})-[:KNOWS]->(y) RETURN collect(y) } RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]

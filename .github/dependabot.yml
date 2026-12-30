@@ -12,6 +12,11 @@ updates:
           - "*"
     commit-message:
       prefix: "deps(rust)"
+    ignore:
+      # smallvec 2 changes the type of the public field `Node.labels`, so it breaks Rust
+      # users: 0.7.0 takes it.
+      - dependency-name: "smallvec"
+        versions: [">=2"]
 
   # GitHub Actions
   - package-ecosystem: "github-actions"

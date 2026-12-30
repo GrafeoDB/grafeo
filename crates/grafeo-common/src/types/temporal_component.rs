@@ -13,8 +13,8 @@ impl Value {
     /// are compared without case.
     ///
     /// - Date (and the date of a datetime): `year`, `quarter`, `month`, `week`
-    ///   and `weekYear` (ISO 8601), `day`, `ordinalDay`, `dayOfWeek` (Monday
-    ///   is 1), `dayOfQuarter`.
+    ///   and `weekYear` (ISO 8601), `day`, `ordinalDay`, `dayOfWeek` or
+    ///   `weekDay` (Monday is 1), `dayOfQuarter`.
     /// - Time (and the time of a datetime): `hour`, `minute`, `second`,
     ///   `millisecond`, `microsecond` and `nanosecond` (each of the second);
     ///   with an offset also `offset` and `timezone` (`+02:00`, `Z`),
@@ -94,7 +94,7 @@ fn date_component(date: Date, name: &str) -> Option<Value> {
             let first_month = (month - 1) / 3 * 3 + 1;
             int(days - i64::from(Date::from_ymd(year, first_month, 1)?.as_days()) + 1)
         }
-        "dayofweek" => int(iso_day_of_week(days)),
+        "dayofweek" | "weekday" => int(iso_day_of_week(days)),
         "week" => int(iso_week(date)?.1),
         "weekyear" => int(iso_week(date)?.0),
         _ => None,
@@ -129,7 +129,7 @@ fn time_component(time: Time, name: &str) -> Option<Value> {
 }
 
 /// An offset from UTC as text: `Z`, `+02:00`, or `-03:30:19` with seconds.
-fn offset_text(offset: i32) -> String {
+pub(super) fn offset_text(offset: i32) -> String {
     if offset == 0 {
         return "Z".to_string();
     }
@@ -215,11 +215,13 @@ mod tests {
                 Some(Value::Int64(week)),
                 "{value:?}"
             );
-            assert_eq!(
-                value.temporal_component("dayOfWeek"),
-                Some(Value::Int64(day_of_week)),
-                "{value:?}"
-            );
+            for name in ["dayOfWeek", "weekDay"] {
+                assert_eq!(
+                    value.temporal_component(name),
+                    Some(Value::Int64(day_of_week)),
+                    "{value:?} {name}"
+                );
+            }
         }
     }
 

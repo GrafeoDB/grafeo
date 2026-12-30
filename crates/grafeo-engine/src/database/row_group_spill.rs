@@ -251,7 +251,7 @@ impl RowGroupVectorConsumer {
             .iter()
             .map(|(_, property, _)| PropertyKey::new(property))
             .collect();
-        properties.sort_unstable();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut properties, Ord::cmp);
         properties.dedup();
         properties
     }

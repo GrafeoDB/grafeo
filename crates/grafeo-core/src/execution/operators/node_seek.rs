@@ -114,7 +114,7 @@ pub fn find_indexed_as_compared(
         && !value.is_null()
         && !store
             .index_kinds(labels, property)
-            .is_some_and(|held| held.within(ValueKinds::of(value)))
+            .is_some_and(|held| held.within(ValueKinds::of(value).comparable()))
     {
         return Ok(None);
     }
@@ -252,7 +252,9 @@ impl NodeSeekOperator {
             })
             .collect();
         schema.push(LogicalType::Node);
-        let mut output = DataChunk::with_capacity(&schema, self.chunk_capacity);
+        // Room for a match per row: under a write the rows come one at a time.
+        let room = chunk.row_count() - self.next_row + self.matches.len() - self.next_match;
+        let mut output = DataChunk::with_capacity(&schema, room.min(self.chunk_capacity));
         let mut count = 0;
         while count < self.chunk_capacity {
             if self.next_match >= self.matches.len() {

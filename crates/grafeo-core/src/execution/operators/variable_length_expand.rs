@@ -256,7 +256,15 @@ pub struct VariableLengthExpandOperator {
     /// A condition every edge of a path meets (see
     /// [`Self::with_edge_condition`]).
     edge_condition: Option<Box<dyn Predicate>>,
+    /// What the condition said of an edge, when it reads nothing else: walks meet an edge again
+    /// and again.
+    verdicts: Option<FxHashMap<EdgeId, bool>>,
 }
+
+/// The most edges whose verdict is kept: they fill a table of 65,536 places, about 1.1 MiB. It
+/// belongs to the operator and stays from one input row to the next, so it is no part of the
+/// budget, which bounds one search.
+const MAX_VERDICTS: usize = 7 << 13;
 
 /// Which rows a variable-length expand emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,6 +468,7 @@ impl VariableLengthExpandOperator {
             emitted_across_rows: FxHashSet::default(),
             reached: None,
             edge_condition: None,
+            verdicts: None,
         }
     }
 
@@ -468,10 +477,13 @@ impl VariableLengthExpandOperator {
     /// being enumerated whole and filtered after: the property map or the
     /// `WHERE` of a variable-length edge pattern. The condition reads one
     /// row: the columns of the input row, then the candidate edge in the
-    /// column after them.
+    /// column after them. `of_the_edge` says that it reads the edge alone, that
+    /// its answer cannot change while the operator lives, and that walks may
+    /// meet an edge again: then each edge is asked once.
     #[must_use]
-    pub fn with_edge_condition(mut self, condition: Box<dyn Predicate>) -> Self {
+    pub fn with_edge_condition(mut self, condition: Box<dyn Predicate>, of_the_edge: bool) -> Self {
         self.edge_condition = Some(condition);
+        self.verdicts = of_the_edge.then(FxHashMap::default);
         self
     }
 
@@ -712,7 +724,7 @@ impl VariableLengthExpandOperator {
     /// [`visible_edges_from`]) and the edge condition, which reads
     /// `condition_row` (see [`condition_row`](Self::condition_row)).
     fn get_edges(
-        &self,
+        &mut self,
         node_id: NodeId,
         condition_row: Option<&mut DataChunk>,
         allowance: Option<&mut Allowance>,
@@ -734,9 +746,13 @@ impl VariableLengthExpandOperator {
         if let (Some(condition), Some(row)) = (&self.edge_condition, condition_row) {
             let edge_column = row.column_count() - 1;
             let mut failure = None;
+            let verdicts = &mut self.verdicts;
             edges.retain(|&(_, edge)| {
                 if failure.is_some() {
                     return false;
+                }
+                if let Some(&known) = verdicts.as_ref().and_then(|known| known.get(&edge)) {
+                    return known;
                 }
                 let Some(column) = row.column_mut(edge_column) else {
                     return false;
@@ -744,7 +760,14 @@ impl VariableLengthExpandOperator {
                 column.clear();
                 column.push_edge_id(edge);
                 match condition.evaluate(row, 0) {
-                    Ok(passes) => passes,
+                    Ok(passes) => {
+                        if let Some(known) = verdicts
+                            && known.len() < MAX_VERDICTS
+                        {
+                            known.insert(edge, passes);
+                        }
+                        passes
+                    }
                     Err(error) => {
                         failure = Some(error);
                         false
@@ -1424,6 +1447,7 @@ mod tests {
     use super::*;
     use crate::execution::operators::ScanOperator;
     use crate::graph::rowgroup::RowGroupStore;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
     #[test]
     fn test_variable_length_expand_chain() {
@@ -2928,6 +2952,64 @@ mod tests {
         assert!(first.len() > 1);
         expand.reset();
         assert_eq!(targets(&mut expand), first);
+    }
+
+    /// A condition that counts what it is asked, and takes every edge while `open`.
+    struct Counting {
+        asked: Arc<AtomicUsize>,
+        open: Arc<AtomicBool>,
+    }
+
+    impl Predicate for Counting {
+        fn evaluate(&self, _: &DataChunk, _: usize) -> Result<bool, OperatorError> {
+            self.asked.fetch_add(1, Relaxed);
+            Ok(self.open.load(Relaxed))
+        }
+    }
+
+    /// A condition that reads the edge alone is asked once for each edge, however many walks
+    /// pass it and however often the search runs; one that reads the row is asked each time.
+    #[test]
+    fn a_condition_of_the_edge_alone_is_asked_once_for_each_edge() {
+        // Two nodes with two edges each way
+        let store = Arc::new(RowGroupStore::new());
+        let a = store.create_node(&["Node"]);
+        let b = store.create_node(&["Node"]);
+        for (from, to) in [(a, b), (a, b), (b, a), (b, a)] {
+            store.create_edge(from, to, "R");
+        }
+        // From each of the two: 2 + 4 + 8 walks, which read 2 + 4 + 8 edges
+        for (of_the_edge, asked_for, next) in [(true, 4, (28, 0)), (false, 28, (0, 4))] {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let open = Arc::new(AtomicBool::new(true));
+            let condition = Counting {
+                asked: Arc::clone(&asked),
+                open: Arc::clone(&open),
+            };
+            let mut expand = VariableLengthExpandOperator::new(
+                Arc::clone(&store) as Arc<dyn GraphStore>,
+                scan(&store, "Node"),
+                0,
+                Direction::Outgoing,
+                vec![],
+                1,
+                3,
+                ReadView::latest(),
+            )
+            .with_edge_condition(Box::new(condition), of_the_edge);
+            let mut rows = |open_now| {
+                open.store(open_now, Relaxed);
+                asked.store(0, Relaxed);
+                let mut rows = 0;
+                while let Some(chunk) = expand.next().unwrap() {
+                    rows += chunk.row_count();
+                }
+                expand.reset();
+                (rows, asked.load(Relaxed))
+            };
+            assert_eq!(rows(true), (28, asked_for), "{of_the_edge}");
+            assert_eq!(rows(false), next, "{of_the_edge}");
+        }
     }
 
     #[test]

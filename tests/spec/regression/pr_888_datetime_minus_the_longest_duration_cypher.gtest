@@ -1,0 +1,22 @@
+# A datetime minus the longest negative duration, about 292 years, is that much later: it was
+# 292 years earlier. Reported by Threadwise in PR #888.
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: A datetime minus the longest negative duration
+  dataset: empty
+
+tests:
+
+  - name: a_local_datetime_minus_the_longest_negative_duration
+    query: "RETURN toString(localdatetime('1970-01-01T00:00:00') - duration({nanoseconds: -9223372036854775807 - 1})) AS longest, toString(localdatetime('1970-01-01T00:00:00') - duration({nanoseconds: -9223372036854775807})) AS next"
+    expect:
+      rows:
+        - ["2262-04-11T23:47:16.854775", "2262-04-11T23:47:16.854775"]
+
+  - name: a_zoned_datetime_minus_the_longest_negative_duration
+    query: "RETURN toString(datetime('2024-01-01T00:00:00+02:00') - duration({nanoseconds: -9223372036854775807 - 1})) AS later"
+    expect:
+      rows:
+        - ["2316-04-11T23:47:16.854775+02:00"]

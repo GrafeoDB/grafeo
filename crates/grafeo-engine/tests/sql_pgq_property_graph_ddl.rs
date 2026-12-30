@@ -414,3 +414,44 @@ fn a_property_graph_survives_a_reopen() {
         .unwrap();
     db.close().unwrap();
 }
+
+/// A named constraint on a table's node type refuses the statements that would take the type
+/// away, and all of it stays. A replacement that still has the table keeps the rule.
+#[test]
+fn a_named_constraint_on_a_table_refuses_its_drop() {
+    let db = GrafeoDB::new_in_memory();
+    let session = shop(&db);
+    session
+        .execute("CREATE CONSTRAINT names FOR (n:Item) ON (n.name) UNIQUE")
+        .unwrap();
+    for statement in [
+        "DROP PROPERTY GRAPH Shop",
+        "DROP PROPERTY GRAPH IF EXISTS Shop",
+        "CREATE OR REPLACE PROPERTY GRAPH Shop NODE TABLES (Box (code VARCHAR))",
+    ] {
+        let error = sql(&session, statement).expect_err(statement);
+        assert_eq!(status(&error), "42000", "{statement}: {error}");
+        assert!(
+            (error.to_string()).contains("constraint 'names' is on it: drop the constraint first"),
+            "{statement}: {error}"
+        );
+    }
+    let twice = |id: u8| {
+        let insert = |id: u8| format!("INSERT (:Item {{id: {id}, name: 'Lamp'}})");
+        session.execute("USE GRAPH Shop").unwrap();
+        session.execute(&insert(id)).unwrap();
+        session.execute(&insert(id + 1)).is_err()
+    };
+    assert!(twice(1), "the rule still holds in the graph that stayed");
+    sql(
+        &session,
+        "CREATE OR REPLACE PROPERTY GRAPH Shop \
+         NODE TABLES (Item (id BIGINT PRIMARY KEY, name VARCHAR))",
+    )
+    .unwrap();
+    assert!(twice(3), "and in the one that replaced it");
+    session.execute("DROP CONSTRAINT names").unwrap();
+    sql(&session, "DROP PROPERTY GRAPH Shop").unwrap();
+    let types = session.execute("SHOW NODE TYPES").unwrap();
+    assert!(types.rows().is_empty(), "{:?}", types.rows());
+}

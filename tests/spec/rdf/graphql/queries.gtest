@@ -104,3 +104,41 @@ tests:
     query: "mutation { deletePerson(name: \"Alix\") }"
     expect:
       error: "Only Query"
+
+  # ---------------------------------------------------------------------------
+  # Fragments and equal fields
+  # ---------------------------------------------------------------------------
+
+  - name: a_fragment_in_a_fragment
+    query: |
+      { person { name ...F } }
+      fragment F on Person { name ...G }
+      fragment G on Person { age }
+    expect:
+      columns: [name, age]
+      rows:
+        - [Alix, 30]
+        - [Gus, 25]
+        - [Mia, 32]
+
+  - name: a_fragment_that_includes_itself
+    query: |
+      { person { ...F } }
+      fragment F on Person { name ...G }
+      fragment G on Person { ...F }
+    expect:
+      error: "fragment 'F' includes itself"
+
+  - name: a_fragment_that_is_not_defined
+    query: "{ person { name ...Missing } }"
+    expect:
+      error: "fragment 'Missing' is not defined"
+
+  - name: include_reads_its_variable
+    query: "query($i: Boolean!) { organization { name city @include(if: $i) } }"
+    params:
+      i: false
+    expect:
+      columns: [name]
+      rows:
+        - [Grafeo OSS]

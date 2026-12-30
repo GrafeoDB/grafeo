@@ -493,7 +493,7 @@ fn sql_pgq_two_argument_aggregates_read_both_arguments() {
     assert_eq!(result[0][1], Value::Int64(3), "REGR_COUNT: {result:?}");
     assert_eq!(
         result[0][2],
-        Value::Float64(88.0),
+        Value::Int64(88),
         "PERCENTILE_DISC: {result:?}"
     );
 }

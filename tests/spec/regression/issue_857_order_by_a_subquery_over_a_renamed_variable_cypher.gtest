@@ -1,0 +1,50 @@
+# ORDER BY a subquery over a variable that WITH renames (#857): the rows stayed unsorted, so a LIMIT kept and a DELETE removed the wrong one.
+# Reported by weeksie in #857.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: ORDER BY a subquery over a variable that WITH renames
+  dataset: empty
+
+tests:
+
+  - name: with_renames_the_node_a_count_reads
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:City), (b:Person {name: 'Gus'})-[:KNOWS]->(:City), (b)-[:KNOWS]->(:City)"
+    query: "MATCH (p:Person) WITH p AS who ORDER BY COUNT { (p)-->() } DESC RETURN who.name"
+    expect:
+      ordered: true
+      rows:
+        - [Gus]
+        - [Alix]
+
+  - name: return_renames_the_node_a_count_reads
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:City), (b:Person {name: 'Gus'})-[:KNOWS]->(:City), (b)-[:KNOWS]->(:City)"
+    query: "MATCH (p:Person) RETURN p.name AS who ORDER BY COUNT { (p)-->() } DESC"
+    expect:
+      ordered: true
+      rows:
+        - [Gus]
+        - [Alix]
+
+  - name: with_renames_the_node_a_count_reads_and_limit
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:City), (b:Person {name: 'Gus'})-[:KNOWS]->(:City), (b)-[:KNOWS]->(:City)"
+    query: "MATCH (p:Person) WITH p AS who ORDER BY COUNT { (p)-->() } DESC LIMIT 1 RETURN who.name"
+    expect:
+      ordered: true
+      rows:
+        - [Gus]
+
+  - name: delete_after_a_sort_by_a_count_of_a_renamed_node
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:City), (b:Person {name: 'Gus'})-[:KNOWS]->(:City), (b)-[:KNOWS]->(:City)"
+      - "MATCH (p:Person) WITH p AS who ORDER BY COUNT { (p)-->() } DESC LIMIT 1 DETACH DELETE who"
+    query: "MATCH (p:Person) RETURN p.name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix]

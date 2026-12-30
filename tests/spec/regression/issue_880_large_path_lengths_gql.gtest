@@ -1,0 +1,33 @@
+# A number of repetitions past 32 bits is a syntax error in GQL, so nothing is matched or deleted
+# at another length (#880).
+# Reported by weeksie in #880.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: "Large path lengths"
+  dataset: empty
+
+tests:
+
+  - name: length_past_32_bits
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (a:Person)-[:KNOWS]->{4294967297}(b) RETURN b.name AS name"
+    expect:
+      error: "Invalid path length"
+
+  - name: lower_bound_past_32_bits
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (a:Person)-[:KNOWS]->{4294967297,}(b) RETURN b.name AS name"
+    expect:
+      error: "Invalid path length"
+
+  - name: delete_at_a_length_past_32_bits
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (a:Person)-[:KNOWS]->{4294967297}(b) DETACH DELETE b"
+    expect:
+      error: "Invalid path length"

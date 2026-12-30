@@ -56,6 +56,22 @@ public sealed class TemporalTests : IDisposable
         Assert.True(TypedBack(gqlType, back).Typed, $"{back}, read back, did not arrive as {gqlType} again");
     }
 
+    /// <summary>
+    /// An offset with seconds, which openCypher has and the types here do not hold, comes back as
+    /// its tag, and the tag goes in again as the value.
+    /// </summary>
+    [Theory]
+    [InlineData("TIME", "$time", "12:34:56+02:05:59")]
+    [InlineData("ZONED DATETIME", "$zoned_datetime", "2024-03-15T12:34:56-02:05:07")]
+    public void AnOffsetWithSecondsComesBackAsItsTag(string gqlType, string tag, string text)
+    {
+        var tagged = new Dictionary<string, object?> { [tag] = text };
+        var (typed, back) = TypedBack(gqlType, tagged);
+        Assert.True(typed);
+        Assert.Equal(tagged, Assert.IsType<Dictionary<string, object?>>(back));
+        Assert.True(TypedBack(gqlType, back).Typed);
+    }
+
     /// <summary>Microseconds are kept, also before 1970, where a finer part is dropped downwards.</summary>
     [Fact]
     public void ATimestampKeepsItsMicroseconds()

@@ -141,6 +141,37 @@ fn a_scan_counts_what_it_reads_from_the_store() {
     );
 }
 
+/// The first read after an open loads the chunks of a text column one by one, and reads each row
+/// once: a batch whose rows lie in several chunks goes on where it stopped to load one, so only
+/// the row that met the chunk counts twice. Texts of 45,000 bytes, distinct, fill six chunks of
+/// at most 1 MiB.
+#[cfg(all(grafeo_work_counters, feature = "grafeo-file"))]
+#[test]
+fn the_first_read_of_a_reopened_file_reads_each_row_once() {
+    use grafeo_common::work::Work;
+    const ROWS: u64 = 120;
+    const CHUNKS: u64 = 6;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("texts.grafeo");
+    let db = GrafeoDB::open(&path).unwrap();
+    for i in 0..ROWS {
+        let text = format!("{i} {}", "Pied Piper ".repeat(4_090));
+        db.create_node_with_props(&["N"], [("text", Value::from(text.as_str()))])
+            .unwrap();
+    }
+    db.close().unwrap();
+    drop(db);
+    let db = GrafeoDB::open(&path).unwrap();
+    let query = "MATCH (n:N) RETURN count(n.text)";
+    let first = work_of(&db, query).get(Work::ColumnRead);
+    let second = work_of(&db, query).get(Work::ColumnRead);
+    assert_eq!(second, ROWS, "with every chunk in memory");
+    assert!(
+        first > ROWS && first <= ROWS + CHUNKS,
+        "{first} values read for {ROWS} rows in {CHUNKS} chunks"
+    );
+}
+
 /// Every visibility test counts, whichever path makes it, and a scan tests a word of rows at a
 /// time. Five `:P` nodes and three `:Q` nodes, written by one statement, so their word reads alike:
 /// - a label scan returning `id(n)` tests the word once and reads no column;
@@ -254,6 +285,46 @@ fn a_top_k_reads_the_deferred_items_for_its_rows_only() {
         "each read looks its node up: {} against {}",
         deferred.describe(),
         every.describe()
+    );
+    // A key that is not returned (#890), a SKIP and an item without a name: the ten ids and the
+    // texts of the kept rows, those the SKIP drops not among them
+    for query in [
+        "MATCH (m:C) RETURN m.content AS content ORDER BY m.id LIMIT 2",
+        "MATCH (m:C) RETURN m.content ORDER BY m.id LIMIT 2",
+        "MATCH (m:C) RETURN m.content AS content ORDER BY m.id SKIP 3 LIMIT 2",
+        "MATCH (m:C) RETURN m.id AS id, m.content AS content ORDER BY id SKIP 3 LIMIT 2",
+    ] {
+        let work = work_of(&db, query);
+        assert_eq!(
+            work.get(Work::ColumnRead),
+            10 + 2,
+            "`{query}`: {}",
+            work.describe()
+        );
+    }
+}
+
+/// After a WITH the key reads the property of the node once a row too, with no second read that
+/// checks whether there is one.
+#[cfg(grafeo_work_counters)]
+#[test]
+fn a_key_over_a_hiding_column_after_a_with_reads_each_property_once() {
+    use grafeo_common::work::Work;
+    let db = people();
+    let work = |name: &str| {
+        let hop = "MATCH (a:P)-[:K]->(b:P) WITH b AS";
+        work_of(
+            &db,
+            &format!("{hop} {name}, a.g AS g ORDER BY {name}.x RETURN g"),
+        )
+    };
+    let (hiding, other) = (work("a"), work("c"));
+    assert_eq!(
+        hiding.get(Work::ColumnRead),
+        other.get(Work::ColumnRead),
+        "{} against {}",
+        hiding.describe(),
+        other.describe()
     );
 }
 
@@ -542,6 +613,56 @@ fn a_hub_deleted_with_its_relationships_reads_them_a_bounded_number_of_times() {
             left,
             Value::Int64(i64::try_from(DEGREE).unwrap()),
             "{language}: {query}"
+        );
+    }
+}
+
+/// A write that adds nodes its own lookup reads does work in line with its rows: four times the
+/// rows are at most five times the work. The looked-up property has an index: without one every
+/// row scans the label, whatever the statement does with the node.
+#[cfg(all(grafeo_work_counters, feature = "cypher"))]
+#[test]
+fn a_write_of_the_nodes_its_lookup_reads_works_in_line_with_its_rows() {
+    use grafeo_common::work::{Work, take};
+    let work = |language: &str, write: &str, rows: u64| {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(&format!(
+            "UNWIND range(1, {rows}) AS i INSERT (:W {{i: i, v: 1}})"
+        ))
+        .unwrap();
+        db.create_property_index("i").unwrap();
+        let query = format!("UNWIND range(1, ROWS) AS i MATCH (n:W {{i: i}}) {write}")
+            .replace("ROWS", &rows.to_string());
+        let _ = take();
+        match language {
+            "gql" => db.execute(&query),
+            _ => db.execute_cypher(&query),
+        }
+        .unwrap_or_else(|error| panic!("{language}: {query}: {error}"));
+        let work = take();
+        let nodes = db.execute("MATCH (n:W) RETURN count(n)").unwrap().rows()[0][0].clone();
+        assert_eq!(
+            nodes,
+            Value::Int64(i64::try_from(2 * rows).unwrap()),
+            "{language}: {query}"
+        );
+        Work::ALL.iter().map(|class| work.get(*class)).sum::<u64>()
+    };
+    for (language, write) in [
+        ("gql", "MERGE (:W {i: i + ROWS})"),
+        ("cypher", "MERGE (:W {i: i + ROWS})"),
+        ("gql", "MERGE (n)-[:R]->(:W {i: i + ROWS})"),
+        ("cypher", "MERGE (n)-[:R]->(:W {i: i + ROWS})"),
+        ("gql", "INSERT (:W {i: i + ROWS})"),
+        ("cypher", "CREATE (:W {i: i + ROWS})"),
+        ("gql", "CALL (i) { INSERT (:W {i: i + ROWS}) }"),
+        ("cypher", "FOREACH (x IN [i] | CREATE (:W {i: x + ROWS}))"),
+    ] {
+        let (few, many) = (work(language, write, 500), work(language, write, 2_000));
+        assert!(few > 500, "{language}: {write}: {few} counted");
+        assert!(
+            many <= 5 * few,
+            "{language}: {write}: {few} for 500 rows, {many} for 2,000"
         );
     }
 }

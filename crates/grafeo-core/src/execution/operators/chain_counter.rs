@@ -477,7 +477,7 @@ fn terms_of(hops: usize, different: &[(usize, usize)]) -> Vec<Term> {
             }
         })
         .collect();
-    terms.sort_by(|a, b| a.blocks.cmp(&b.blocks));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut terms, |a, b| a.blocks.cmp(&b.blocks));
     terms
 }
 

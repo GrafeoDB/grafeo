@@ -94,7 +94,7 @@ fn path_search(op: &LogicalOperator) -> Option<PathSearch> {
         | Op::Union(_)
         | Op::LeftJoin(_)
         | Op::AntiJoin(_)
-        | Op::MarkJoin(_)
+        | Op::SubqueryJoin(_)
         | Op::Construct(_)
         | Op::Bind(_)
         | Op::Unwind(_)

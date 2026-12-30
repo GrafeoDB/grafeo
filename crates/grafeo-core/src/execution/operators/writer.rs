@@ -31,6 +31,7 @@ use grafeo_common::change::{
 use grafeo_common::storage::value_codec::{MAX_PROPERTY_VALUE_DEPTH, nests_too_deep};
 use grafeo_common::types::{
     ArcStr, EdgeId, EpochId, NodeId, PropertyKey, PropertyMap, ReadView, TransactionId, Value,
+    map_of_entries,
 };
 use grafeo_common::utils::hash::FxHashSet;
 
@@ -44,8 +45,8 @@ use crate::graph::rowgroup::RowGroupStore;
 use crate::graph::{Direction, GraphStore};
 
 /// The property name of a map assignment: `SET n = {...}` or `SET n += {...}`
-/// arrive as one `("*", map)` pair.
-pub const MAP_ASSIGNMENT: &str = "*";
+/// arrive as one `(MAP_ASSIGNMENT, map)` pair.
+pub const MAP_ASSIGNMENT: &str = grafeo_common::types::STAR;
 
 /// A node or an edge, for the writes both have.
 #[derive(Clone, Copy)]
@@ -240,8 +241,28 @@ impl GraphWriter {
         self
     }
 
-    /// Claims the MERGE pattern `key` for the writer's transaction before a
-    /// MERGE creates it (see [`ConstraintValidator::claim_pattern`]); nothing
+    /// Replaces each list that a new node with `labels` stores as a vector, because one of them has
+    /// a vector index on the property, by that vector: a MERGE claims the value it stores.
+    pub(super) fn store_lists_as_vectors(
+        &self,
+        labels: &[String],
+        properties: &mut [(String, Value)],
+    ) {
+        let Some(validator) = &self.validator else {
+            return;
+        };
+        for (key, value) in properties {
+            if matches!(value, Value::List(_))
+                && let Some(vector @ Value::Vector(_)) =
+                    validator.convert_node_property(labels, key, value)
+            {
+                *value = vector;
+            }
+        }
+    }
+
+    /// Claims the MERGE pattern `key` for the writer's transaction, which
+    /// creates it (see [`ConstraintValidator::claim_pattern`]); nothing
     /// without a validator.
     ///
     /// # Errors
@@ -440,7 +461,7 @@ impl GraphWriter {
             validator.validate_node_properties_declared(labels, &properties)?;
             self.check_node_values(validator.as_ref(), labels, &properties, None)?;
             validator.validate_node_complete(labels, &properties)?;
-            validator.check_unique_node(labels, &properties, None)?;
+            validator.check_unique_node(labels, &properties, None, None)?;
         }
         let _writing = self.write_in_progress();
         self.insert_node(labels, &properties)
@@ -482,7 +503,7 @@ impl GraphWriter {
             self.check_node_values(validator.as_ref(), labels, &derived, Some(id))?;
             let all = overlay(properties, &derived);
             validator.validate_node_complete(labels, &all)?;
-            validator.check_unique_node(labels, &all, Some(id))?;
+            validator.check_unique_node(labels, &all, Some(id), None)?;
         }
         let _writing = self.write_in_progress();
         self.write_values(Entity::Node(id), &derived)?;
@@ -491,7 +512,7 @@ impl GraphWriter {
 
     /// Sets properties of a node, checked against its labels' constraints.
     ///
-    /// `assignments` are `(key, value)` pairs, where a `("*", map)` pair
+    /// `assignments` are `(key, value)` pairs, where a `(MAP_ASSIGNMENT, map)` pair
     /// assigns every entry of the map and a null map entry removes the
     /// property. With `replace`, a map assignment also removes the
     /// properties the map leaves out (`SET n = {...}`). A null map changes
@@ -612,7 +633,7 @@ impl GraphWriter {
                 // checks cannot find the node itself.
                 self.check_node_values(validator.as_ref(), &added, &values, None)?;
                 validator.validate_node_complete(&added, &values)?;
-                validator.check_unique_node(&added, &values, Some(id))?;
+                validator.check_unique_node(&added, &values, Some(id), None)?;
             }
         }
         let _writing = self.write_in_progress();
@@ -973,7 +994,7 @@ impl GraphWriter {
                 validator.validate_node_properties_declared(labels, &properties)?;
                 self.check_node_values(validator.as_ref(), labels, &properties, None)?;
                 validator.validate_node_complete(labels, &properties)?;
-                validator.check_unique_node(labels, &properties, None)?;
+                validator.check_unique_node(labels, &properties, None, None)?;
             }
             let id = NodeId::new(raw);
             chunk.push(DataOp::CreateNode {
@@ -1223,7 +1244,7 @@ impl GraphWriter {
                 None => false,
             };
             if !unchanged {
-                validator.check_unique_node_property(labels, name, value)?;
+                validator.check_unique_node_property(labels, name, value, own)?;
             }
         }
         Ok(())
@@ -1243,7 +1264,12 @@ impl GraphWriter {
         let changes = expand_assignments(&existing, assignments, replace);
         validator.validate_node_properties_declared(&labels, &changes)?;
         self.check_node_values(validator, &labels, &changes, Some(node.id))?;
-        validator.check_unique_node(&labels, &overlay(existing, &changes), Some(node.id))
+        validator.check_unique_node(
+            &labels,
+            &overlay(existing, &changes),
+            Some(node.id),
+            Some(node),
+        )
     }
 
     /// Checks an edge's type and endpoint labels.
@@ -1778,7 +1804,7 @@ fn convert_assignments(
                         (key.clone(), converted.unwrap_or_else(|| entry.clone()))
                     })
                     .collect();
-                converted_any.then(|| Value::Map(Arc::new(entries)))
+                converted_any.then(|| Value::Map(Arc::new(map_of_entries(entries))))
             }
             _ if name == MAP_ASSIGNMENT => None,
             _ => convert(name, value),
@@ -1937,7 +1963,7 @@ mod tests {
         ));
         assert!(
             writer
-                .set_node_properties(alix, &pairs("*", &map), false)
+                .set_node_properties(alix, &pairs(super::MAP_ASSIGNMENT, &map), false)
                 .is_err(),
             "SET n += {{trips: ...}}"
         );
@@ -2018,6 +2044,7 @@ mod tests {
             _: &[String],
             _: &str,
             _: &Value,
+            _: Option<NodeId>,
         ) -> Result<(), OperatorError> {
             Ok(())
         }

@@ -234,6 +234,27 @@ fn a_row_sees_what_earlier_rows_created() {
     }
 }
 
+/// The same over more rows than a chunk holds, with an index on both ends: a
+/// row finds its first node through the index, and the index holds what the
+/// rows before it created. Before, each row scanned every `:A`.
+#[test]
+fn repeated_rows_find_their_paths_through_an_index() {
+    let merge = "UNWIND [1, 2] AS pass UNWIND range(1, 2100) AS i \
+                 MERGE (a:A {k: i})-[:R]->(b:B {k: i})";
+    for language in LANGUAGES {
+        let db = GrafeoDB::new_in_memory();
+        db.create_property_index("k").unwrap();
+        rows(&db, language, merge);
+        assert_eq!(size(&db), counts(4200, 2100), "{language}: created");
+        let plan = rows(&db, language, &format!("PROFILE {merge}"));
+        assert_eq!(size(&db), counts(4200, 2100), "{language}: matched");
+        let Value::String(plan) = &plan[0][0] else {
+            panic!("PROFILE returns text, not {:?}", plan[0][0]);
+        };
+        assert!(plan.contains("NodeSeek (a:A)"), "{language}:\n{plan}");
+    }
+}
+
 /// An undirected relationship matches either way and is created from left to
 /// right.
 #[test]

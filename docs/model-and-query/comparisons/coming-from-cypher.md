@@ -233,6 +233,13 @@ with an optional map of fields to set after. `duration.between(a, b)` and `durat
 does in both languages, `date.transaction()` the instant the transaction began, and `date.realtime()` the clock on each
 call; `time`, `localtime`, `datetime` and `localdatetime` take the same three.
 
+The constructors read openCypher's text forms: a week, a quarter, a day of the year, a date without its day or month,
+and a date or a time without separators, as in `date('2015-W30-2')`, `date('2015-202')` and `time('2140-02')`; a
+duration takes a fraction in any part (`duration('P2.5W')`). In GQL those texts give null. A map takes the same fields
+in both languages, `date({year: 2015, week: 30, dayOfWeek: 2})`, and a value to start from,
+`datetime({date: d, time: t, timezone: '+02:00'})`; fields that exclude each other, such as `week` and `month`, raise
+`22G05`.
+
 GQL has no dotted function call: it reads `date.truncate` as a property and refuses the `(` after it as a syntax error.
 Two of these have a GQL form. `date_trunc(unit, value)`, also written `truncate`, truncates to a year, a month, a day,
 an hour, a minute or a second, without the other units or a map of fields. `current_date`, `current_time` and

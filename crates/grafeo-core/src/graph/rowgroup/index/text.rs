@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 
 use super::super::residency::{Missing, ReadError};
 use super::super::{Inner, ROWS_PER_GROUP, Read, RowGroupStore, Touched};
-use super::key::{SearchKey, search_key};
+use super::key::{SearchKey, SearchKeyRef, search_key};
 use super::slots::{Kind, Slot};
 use super::{EVERY_GROUP, IndexSearch};
 use crate::index::text::{InvertedIndex, TextIndexOptions};
@@ -73,6 +73,23 @@ impl TextEntry {
     fn note(&self, index: &InvertedIndex) {
         self.counted.store(index.counted_bytes(), Ordering::Relaxed);
     }
+
+    /// Takes the nodes `ids`, which are in order, out in one walk. Without one
+    /// to take it waits for no reader, such as a checkpoint that writes the
+    /// index.
+    fn remove_all(&self, ids: &[NodeId]) {
+        let holds_any = || {
+            let index = self.index.read();
+            ids.iter().any(|id| index.contains(*id))
+        };
+        if ids.is_empty() || !holds_any() {
+            return;
+        }
+        let mut index = self.index.write();
+        if index.remove_all(ids) {
+            self.note(&index);
+        }
+    }
 }
 
 /// Which documents a text search returns, best first.
@@ -98,6 +115,15 @@ impl Inner {
         if !group.label(label)?.is_some_and(|rows| rows.get(row)) {
             return Ok(None);
         }
+        self.property_text(raw, entry)
+    }
+
+    /// The newest value of `entry`'s key of node `raw`, whatever its labels,
+    /// when it is a string.
+    fn property_text(&self, raw: u64, entry: &TextEntry) -> Result<Option<ArcStr>, Missing> {
+        let Some((group, row)) = self.node(raw)? else {
+            return Ok(None);
+        };
         let Some(key) = self.keys.get_id(entry.property.as_str()) else {
             return Ok(None);
         };
@@ -107,36 +133,48 @@ impl Inner {
         })
     }
 
+    /// Whether the text index on `on` holds node `raw`, by its newest state.
+    pub(super) fn takes_text(&self, raw: u64, on: SearchKeyRef<'_>) -> Result<bool, Missing> {
+        let entry = self.indexes.text.get(&on);
+        let text = entry.map(|on| self.newest_text(raw, on)).transpose()?;
+        Ok((text.flatten().zip(entry)).is_some_and(|(text, on)| on.index.read().takes(&text)))
+    }
+
     /// Brings `entry`'s index in line with node `raw`'s newest state: it
-    /// holds the node's text, taken again when `value_changed` or when it
-    /// lacks it, or it does not hold the node.
+    /// holds the node's text, taken again when `value_changed` (from
+    /// `replaced`, if from a value) or when it lacks it, or it does not hold
+    /// the node.
     pub(super) fn sync_text_entry(
         &self,
         raw: u64,
         entry: &TextEntry,
         value_changed: bool,
+        replaced: Option<&Value>,
     ) -> Result<(), Missing> {
         let id = NodeId::new(raw);
-        match self.newest_text(raw, entry)? {
-            Some(text) => {
-                let mut index = entry.index.write();
-                if value_changed || !index.contains(id) {
-                    index.insert(id, &text);
-                    entry.note(&index);
-                }
-            }
-            None => {
-                // Writes of the store hold its lock: no one adds the node
-                // between the test and the removal but the engine, which
-                // the removal then undoes as the newest state wants.
-                let held = entry.index.read().contains(id);
-                if held {
-                    let mut index = entry.index.write();
-                    index.remove(id);
-                    entry.note(&index);
-                }
-            }
+        let text = self.newest_text(raw, entry)?;
+        // Writes of the store hold its lock: no one adds the node after this
+        // test but the engine, which the change below undoes as the newest
+        // state wants.
+        let held = entry.index.read().contains(id);
+        if !held && text.is_none() || held && text.is_some() && !value_changed {
+            return Ok(());
         }
+        // The text the index holds, by which it finds the document. A write
+        // that replaced none can meet only what an earlier node of the id
+        // left, whose text no one knows: the newest is as good as any.
+        let old = match replaced {
+            Some(Value::String(replaced)) => Some(replaced.clone()),
+            _ if text.is_some() => text.clone(),
+            _ => self.property_text(raw, entry)?,
+        };
+        let mut index = entry.index.write();
+        let entered = index.replace(id, old.as_deref(), text.as_deref());
+        debug_assert!(
+            entered.is_ok() || !index.contains(id),
+            "a document the index cannot count is not indexed"
+        );
+        entry.note(&index);
         Ok(())
     }
 
@@ -149,6 +187,7 @@ impl Inner {
         key: Option<&str>,
         label: Option<&str>,
         value_changed: bool,
+        replaced: Option<&Value>,
     ) -> Result<(), Missing> {
         for entry in self.indexes.kept_text() {
             if key.is_some_and(|key| key != entry.property.as_str())
@@ -156,20 +195,30 @@ impl Inner {
             {
                 continue;
             }
-            self.sync_text_entry(raw, entry, value_changed)?;
+            self.sync_text_entry(raw, entry, value_changed, replaced)?;
         }
         Ok(())
     }
 
-    /// Takes node `id` out of every text index.
-    pub(in crate::graph::rowgroup) fn unindex_text(&self, id: NodeId) {
+    /// Takes node `raw`, whose row is there still, out of every text index.
+    pub(in crate::graph::rowgroup) fn unindex_text(&self, raw: u64) -> Result<(), Missing> {
+        let id = NodeId::new(raw);
         for entry in self.indexes.kept_text() {
             let held = entry.index.read().contains(id);
             if held {
+                let old = self.property_text(raw, entry)?;
                 let mut index = entry.index.write();
-                index.remove(id);
+                let _removed = index.replace(id, old.as_deref(), None);
                 entry.note(&index);
             }
+        }
+        Ok(())
+    }
+
+    /// Takes the nodes `ids`, which are in order, out of every text index.
+    pub(in crate::graph::rowgroup) fn unindex_texts(&self, ids: &[NodeId]) {
+        for entry in self.indexes.kept_text() {
+            entry.remove_all(ids);
         }
     }
 
@@ -179,14 +228,24 @@ impl Inner {
     /// wrote and the nodes deleted since an older reader's epoch.
     fn reconcile_text(&self, entry: &TextEntry) -> Result<(), Missing> {
         let key = self.keys.get_id(entry.property.as_str());
+        // The nodes with another text before: the index may hold any of them.
+        let mut changed = Vec::new();
         // Only the listed row groups hold stamps or chains (`collect`).
         for (number, group) in self.listed_node_groups() {
             let base = number * ROWS_PER_GROUP;
             for row in Self::unsettled_rows(group, key)? {
-                let value_changed =
-                    key.is_some_and(|key| group.columns.kept(key, row).next().is_some());
-                self.sync_text_entry(base + row as u64, entry, value_changed)?;
+                let raw = base + row as u64;
+                if key.is_some_and(|key| group.columns.kept(key, row).next().is_some()) {
+                    changed.push(NodeId::new(raw));
+                } else {
+                    self.sync_text_entry(raw, entry, false, None)?;
+                }
             }
+        }
+        changed.sort_unstable();
+        entry.remove_all(&changed);
+        for id in changed {
+            self.sync_text_entry(id.as_u64(), entry, false, None)?;
         }
         Ok(())
     }
@@ -392,6 +451,8 @@ impl RowGroupStore {
         property: &str,
         index: Arc<RwLock<InvertedIndex>>,
     ) -> grafeo_common::utils::error::Result<()> {
+        // Outside the store's lock: what it reconciles below is a few rows.
+        index.write().shrink_to_fit();
         self.with_index_parts(Some(label), property, EVERY_GROUP, |inner| {
             let entry = TextEntry::new(label, property, index);
             inner.reconcile_text(&entry)?;
@@ -499,24 +560,22 @@ impl RowGroupStore {
         &self,
         counted: bool,
     ) -> Vec<(String, String, usize, usize)> {
-        self.inner
-            .read()
-            .indexes
-            .text
-            .iter()
-            .map(|(key, entry)| {
-                (
-                    key.label.clone(),
-                    key.property.clone(),
-                    if counted {
-                        entry.counted_bytes()
-                    } else {
-                        entry.walk_bytes()
-                    },
-                    entry.index.read().len(),
-                )
-            })
-            .collect()
+        let inner = self.inner.read();
+        let indexes = &inner.indexes;
+        let figures = indexes.text.iter().map(|(key, entry)| {
+            let waiting = indexes.members_counted(Kind::Text, key);
+            (
+                key.label.clone(),
+                key.property.clone(),
+                if counted {
+                    entry.counted_bytes()
+                } else {
+                    entry.walk_bytes()
+                },
+                waiting.unwrap_or_else(|| entry.index.read().len()),
+            )
+        });
+        figures.collect()
     }
 
     /// Returns all text indexes as `(label, property, index)`: one that waits

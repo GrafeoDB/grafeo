@@ -16,8 +16,11 @@ PR_NUMBER="${4:?}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Load per-benchmark thresholds ──────────────────────────────────────
-# Build an associative array: pattern -> "threshold_pct:fail_ci"
+# Build an associative array pattern -> "threshold_pct:fail_ci", and an indexed array of the
+# patterns in file order: bench-thresholds.toml promises the first matching pattern wins, and an
+# associative array's key order is the hash order, not the file order.
 declare -A THRESHOLDS
+declare -a THRESHOLD_ORDER=()
 DEFAULT_THRESHOLD=15
 DEFAULT_FAIL_CI="false"
 
@@ -30,13 +33,14 @@ while IFS=$'\t' read -r pattern threshold fail_ci; do
     DEFAULT_FAIL_CI="$fail_ci"
   else
     THRESHOLDS["$pattern"]="${threshold}:${fail_ci}"
+    THRESHOLD_ORDER+=("$pattern")
   fi
 done < <(python3 "$SCRIPT_DIR/parse-thresholds.py" "$CONFIG")
 
 # Resolve threshold for a given benchmark name.
 resolve_threshold() {
   local bench_name="$1"
-  for pattern in "${!THRESHOLDS[@]}"; do
+  for pattern in "${THRESHOLD_ORDER[@]}"; do
     # Use bash pattern matching (fnmatch-style via case). critcmp names a
     # benchmark of a group `group/function`: a pattern matches the whole name
     # or the function.

@@ -209,7 +209,8 @@ fn outcome(session: &Session, language: Language, op: &str, a: &Value, b: &Value
 
 const OPS: [&str; 6] = ["=", "<>", "<", "<=", ">", ">="];
 
-/// The design's rule for two values of different families.
+/// The design's rule for two values of different families. `<` does not order a list and a vector:
+/// the two may be equal, and no two vectors have an order.
 fn across(op: &str, a: (&str, u8), b: (&str, u8), language: Language) -> &'static str {
     if a.0 == "null" || b.0 == "null" {
         return "null";
@@ -218,6 +219,7 @@ fn across(op: &str, a: (&str, u8), b: (&str, u8), language: Language) -> &'stati
         ("=", _) => "false",
         ("<>", _) => "true",
         (_, Language::Cypher) => "null",
+        _ if matches!((a.0, b.0), ("list", "vector") | ("vector", "list")) => "null",
         _ => {
             let order = a.1.cmp(&b.1);
             let held = match op {

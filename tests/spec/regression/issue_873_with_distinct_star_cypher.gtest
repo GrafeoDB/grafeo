@@ -1,0 +1,134 @@
+# `WITH DISTINCT *` compares the variables of the statement (#873): it compared the unnamed node and edge too, so a row came out once per edge and a clause after it ran as often.
+# Reported by weeksie in #873.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: WITH DISTINCT * after a pattern with an unnamed node or edge
+  dataset: empty
+
+tests:
+
+  - name: an_unnamed_node_and_edge
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (a)-->() WITH DISTINCT * RETURN a.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: the_same_by_name
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (a)-->() WITH DISTINCT a RETURN a.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: a_named_edge_is_compared
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (a)-[r]->() WITH DISTINCT * RETURN a.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Alix]
+
+  - name: a_path_is_compared
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH p = (a)-->() WITH DISTINCT * RETURN a.name AS name, length(p) AS hops"
+    expect:
+      rows:
+        - [Alix, 1]
+        - [Alix, 1]
+
+  - name: a_variable_with_an_underscore
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (a)-->(_b) WITH DISTINCT * RETURN _b.name AS name"
+    expect:
+      rows:
+        - [Gus]
+        - [Vincent]
+
+  - name: no_variable_at_all
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH ()-->() WITH DISTINCT * RETURN count(*) AS c"
+    expect:
+      rows:
+        - [1]
+
+  - name: a_write_runs_once_per_row
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+      - "MATCH (a)-->() WITH DISTINCT * MATCH (a)-[r]->({name: 'Gus'}) SET a.seen = coalesce(a.seen, 0) + 1"
+    query: "MATCH (a:Person {name: 'Alix'}) RETURN a.seen AS seen"
+    expect:
+      rows:
+        - [1]
+
+  - name: a_skip_before_a_delete_counts_the_rows
+    setup:
+      - "CREATE (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+      - "MATCH (a)-->() WITH DISTINCT * WITH a ORDER BY a.name SKIP 1 DETACH DELETE a"
+    query: "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Vincent]
+
+  - name: a_procedure_column_with_an_underscore_is_compared
+    setup_gql:
+      - "CREATE PROCEDURE twice() RETURNS (_x INTEGER) AS { UNWIND [1, 2, 2] AS y RETURN y AS _x }"
+    query: "CALL twice() WITH DISTINCT * RETURN count(*) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_create_runs_once_per_procedure_row
+    setup_gql:
+      - "CREATE PROCEDURE twice() RETURNS (_x INTEGER) AS { UNWIND [1, 2, 2] AS y RETURN y AS _x }"
+    setup:
+      - "CALL twice() WITH DISTINCT * CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_column_of_a_body_without_an_alias
+    setup:
+      - "CREATE (a:Person {name: 'Alix'}), (g:Person {name: 'Gus'}), (v:Person {name: 'Vincent'}), (m:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (a)-[:KNOWS]->(g), (a)-[:KNOWS]->(v), (g)-[:KNOWS]->(m), (v)-[:KNOWS]->(m), (m)-[:KNOWS]->(j)"
+    query: "CALL { MATCH (n:Person) RETURN [(n)-[:KNOWS]->(m) | m.name] } WITH DISTINCT * RETURN count(*) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: a_create_runs_once_per_row_of_a_body
+    setup:
+      - "CREATE (a:Person {name: 'Alix'}), (g:Person {name: 'Gus'}), (v:Person {name: 'Vincent'}), (m:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (a)-[:KNOWS]->(g), (a)-[:KNOWS]->(v), (g)-[:KNOWS]->(m), (v)-[:KNOWS]->(m), (m)-[:KNOWS]->(j)"
+      - "CALL { MATCH (n:Person) RETURN [(n)-[:KNOWS]->(m) | m.name] } WITH DISTINCT * CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: a_named_longer_hop_is_compared
+    setup:
+      - "CREATE (a:Person {name: 'Alix'}), (g:Person {name: 'Gus'}), (v:Person {name: 'Vincent'}), (m:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (a)-[:KNOWS]->(g), (a)-[:KNOWS]->(v), (g)-[:KNOWS]->(m), (v)-[:KNOWS]->(m), (m)-[:KNOWS]->(j)"
+    query: "MATCH (a {name: 'Alix'})-[r:KNOWS*3]->(b) WITH DISTINCT * RETURN b.name AS name"
+    expect:
+      rows:
+        - [Jules]
+        - [Jules]
+
+  - name: an_unnamed_longer_hop_is_not
+    setup:
+      - "CREATE (a:Person {name: 'Alix'}), (g:Person {name: 'Gus'}), (v:Person {name: 'Vincent'}), (m:Person {name: 'Mia'}), (j:Person {name: 'Jules'}), (a)-[:KNOWS]->(g), (a)-[:KNOWS]->(v), (g)-[:KNOWS]->(m), (v)-[:KNOWS]->(m), (m)-[:KNOWS]->(j)"
+    query: "MATCH (a {name: 'Alix'})-[:KNOWS*3]->(b) WITH DISTINCT * RETURN b.name AS name"
+    expect:
+      rows:
+        - [Jules]

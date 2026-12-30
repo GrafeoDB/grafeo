@@ -1,0 +1,405 @@
+# A FILTER reads the variables of its own group (SPARQL 1.1 sec 18.2.2.2), as a query and as an update,
+# whose blank node gives one triple per solution.
+
+meta:
+  language: sparql
+  model: rdf
+  section: "18.2.2.2"
+  title: A FILTER reads its own group
+  dataset: empty
+  requires: [sparql, rdf]
+
+tests:
+
+  - name: a_value_joined_later
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x WHERE { { VALUES ?y { 1 } FILTER(?x > 1) } VALUES ?x { 2 } }"
+    expect:
+      empty: true
+
+  - name: a_value_joined_later_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { VALUES ?y { 1 } FILTER(?x > 1) } VALUES ?x { 2 } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      empty: true
+
+  - name: unbound_before_the_values
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } VALUES ?x { 2 } }"
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: unbound_before_the_values_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } VALUES ?x { 2 } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: bound_before_the_values
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x WHERE { { VALUES ?y { 1 } FILTER(BOUND(?x)) } VALUES ?x { 2 } }"
+    expect:
+      empty: true
+
+  - name: bound_before_the_values_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { VALUES ?y { 1 } FILTER(BOUND(?x)) } VALUES ?x { 2 } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      empty: true
+
+  - name: unbound_after_the_values
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { VALUES ?x { 2 } { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } }"
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: unbound_after_the_values_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { VALUES ?x { 2 } { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: a_bind_in_the_other_group
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x WHERE { { BIND(1 AS ?y) FILTER(?x > 1) } { BIND(2 AS ?x) } }"
+    expect:
+      empty: true
+
+  - name: a_bind_in_the_other_group_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { BIND(1 AS ?y) FILTER(?x > 1) } { BIND(2 AS ?x) } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      empty: true
+
+  - name: unbound_beside_a_bind
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { BIND(1 AS ?y) FILTER(!(BOUND(?x))) } { BIND(2 AS ?x) } }"
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: unbound_beside_a_bind_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { BIND(1 AS ?y) FILTER(!(BOUND(?x))) } { BIND(2 AS ?x) } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: coalesce_beside_values
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { BIND(1 AS ?y) FILTER(COALESCE(?x, 0) = 0) } { VALUES ?x { 2 3 } } }"
+    expect:
+      rows:
+        - [2, 1]
+        - [3, 1]
+
+  - name: coalesce_beside_values_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { BIND(1 AS ?y) FILTER(COALESCE(?x, 0) = 0) } { VALUES ?x { 2 3 } } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 2
+
+  - name: two_groups_and_a_triple
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } { VALUES ?x { 2 } } ?s x:p ?x . }"
+    expect:
+      rows:
+        - [2, 1]
+        - [2, 1]
+
+  - name: two_groups_and_a_triple_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } { VALUES ?x { 2 } } ?s x:p ?x . }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 2
+
+  - name: a_triple_after_the_group
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } ?s x:p ?x . }"
+    expect:
+      rows:
+        - [1, 1]
+        - [2, 1]
+        - [2, 1]
+        - [3, 1]
+
+  - name: a_triple_after_the_group_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } ?s x:p ?x . }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 4
+
+  - name: a_triple_in_the_group
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { ?s x:p ?y . FILTER(!(BOUND(?x))) } ?t x:p ?x . }"
+    expect:
+      rows:
+        - [1, 1]
+        - [1, 2]
+        - [1, 2]
+        - [1, 3]
+        - [2, 1]
+        - [2, 1]
+        - [2, 2]
+        - [2, 2]
+        - [2, 2]
+        - [2, 2]
+        - [2, 3]
+        - [2, 3]
+        - [3, 1]
+        - [3, 2]
+        - [3, 2]
+        - [3, 3]
+
+  - name: a_triple_in_the_group_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { ?s x:p ?y . FILTER(!(BOUND(?x))) } ?t x:p ?x . }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 16
+
+  - name: an_optional_after_the_group
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } OPTIONAL { VALUES ?x { 2 } } }"
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: an_optional_after_the_group_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } OPTIONAL { VALUES ?x { 2 } } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: not_exists_in_the_group
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x WHERE { { VALUES ?y { 1 } FILTER(!(EXISTS { ?s x:p ?z . })) } VALUES ?z { 9 } }"
+    expect:
+      empty: true
+
+  - name: not_exists_in_the_group_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { VALUES ?y { 1 } FILTER(!(EXISTS { ?s x:p ?z . })) } VALUES ?z { 9 } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      empty: true
+
+  - name: values_joined
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x WHERE { VALUES ?x { 1 2 } VALUES ?x { 2 3 } }"
+    expect:
+      rows:
+        - [2]
+
+  - name: values_joined_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { VALUES ?x { 1 2 } VALUES ?x { 2 3 } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: a_filter_beside_its_values
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x WHERE { VALUES ?x { 1 2 } FILTER(?x > 1) }"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_filter_beside_its_values_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { VALUES ?x { 1 2 } FILTER(?x > 1) }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: two_groups_deep
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y ?z WHERE { { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } VALUES ?z { 3 } } VALUES ?x { 2 } }"
+    expect:
+      rows:
+        - [2, 1, 3]
+
+  - name: two_groups_deep_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } VALUES ?z { 3 } } VALUES ?x { 2 } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: a_union_branch
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } UNION { VALUES ?y { 3 } FILTER(?x > 1) } VALUES ?x { 2 } }"
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: a_union_branch_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } UNION { VALUES ?y { 3 } FILTER(?x > 1) } VALUES ?x { 2 } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: inside_a_minus
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x WHERE { VALUES ?x { 2 } VALUES ?y { 1 } MINUS { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } }"
+    expect:
+      empty: true
+
+  - name: inside_a_minus_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { VALUES ?x { 2 } VALUES ?y { 1 } MINUS { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      empty: true
+
+  - name: a_group_inside_an_optional
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { VALUES ?x { 2 } OPTIONAL { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } } }"
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: a_group_inside_an_optional_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { VALUES ?x { 2 } OPTIONAL { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: a_filter_of_an_optional_reads_the_row
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x WHERE { VALUES ?x { 2 } OPTIONAL { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } }"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_filter_of_an_optional_reads_the_row_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { VALUES ?x { 2 } OPTIONAL { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: a_sub_select
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { SELECT ?y WHERE { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } } VALUES ?x { 2 } }"
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: a_sub_select_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { SELECT ?y WHERE { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } } VALUES ?x { 2 } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: a_column_a_sub_select_hides
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { { SELECT ?y WHERE { VALUES ?y { 1 } VALUES ?x { 3 } FILTER(?x > 2) } } VALUES ?x { 2 } }"
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: a_column_a_sub_select_hides_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { { SELECT ?y WHERE { VALUES ?y { 1 } VALUES ?x { 3 } FILTER(?x > 2) } } VALUES ?x { 2 } }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 1
+
+  - name: a_group_inside_exists
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+    query: "PREFIX x: <http://x/> SELECT ?z WHERE { VALUES ?z { 1 2 } FILTER(EXISTS { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } VALUES ?x { 2 } }) }"
+    expect:
+      rows:
+        - [1]
+        - [2]
+
+  - name: a_group_inside_exists_update
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> INSERT { _:row x:hit 1 } WHERE { VALUES ?z { 1 2 } FILTER(EXISTS { { VALUES ?y { 1 } FILTER(!(BOUND(?x))) } VALUES ?x { 2 } }) }"
+    query: "PREFIX x: <http://x/> SELECT ?s WHERE { ?s x:hit 1 }"
+    expect:
+      count: 2
+
+  - name: a_group_in_a_named_graph
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { GRAPH x:g { x:a x:p 1 } }"
+    query: "PREFIX x: <http://x/> SELECT ?x ?y WHERE { GRAPH x:g { { VALUES ?y { 1 } FILTER(!BOUND(?x)) } } VALUES ?x { 2 } }"
+    expect:
+      rows:
+        - [2, 1]
+
+  - name: delete_and_insert_leave_the_rest
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> DELETE { x:a ?p ?o } INSERT { x:a x:gone 1 } WHERE { { VALUES ?y { 1 } FILTER(?x > 1) } VALUES ?x { 2 } x:a ?p ?o }"
+    query: "PREFIX x: <http://x/> SELECT ?p ?o WHERE { x:a ?p ?o }"
+    expect:
+      count: 3
+
+  - name: delete_and_insert_replace_the_matches
+    setup:
+      - "PREFIX x: <http://x/> INSERT DATA { x:a x:p 1 . x:b x:p 2 . x:a x:q 2 . x:c x:p 3 . x:a x:p 2 }"
+      - "PREFIX x: <http://x/> DELETE { x:a ?p ?o } INSERT { x:a x:gone 1 } WHERE { { VALUES ?y { 1 } FILTER(!BOUND(?x)) } VALUES ?x { 2 } x:a ?p ?o }"
+    query: "PREFIX x: <http://x/> SELECT ?p ?o WHERE { x:a ?p ?o }"
+    expect:
+      rows:
+        - ["http://x/gone", 1]

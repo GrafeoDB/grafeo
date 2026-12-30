@@ -1,0 +1,156 @@
+# A variable, a column, a property or a map key called `*` in backquotes (0.6.5): it is that
+# name. It was read as all variables, all properties or the whole map, so a DELETE took nodes
+# the statement did not name and a SET wrote over other properties.
+#
+# Three nodes in a chain, 1 to 3.
+
+meta:
+  language: gql
+  model: lpg
+  title: Names called star
+  dataset: empty
+
+tests:
+
+  - name: a_delete_beside_a_pattern_of_the_name
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+    statements:
+      - "MATCH (x:P), (`*`:P {k: 2}) WHERE EXISTS { MATCH (x)-[:F]->(`*`) } DETACH DELETE x"
+      - "MATCH (x:P) RETURN x.k AS k ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [3]
+
+  - name: a_delete_after_a_call_that_reads_the_whole_row
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+    statements:
+      - "MATCH (x:P), (`*`:P {k: 2}) CALL { MATCH (x)-[:F]->(`*`) RETURN 1 AS i } DETACH DELETE x"
+      - "MATCH (x:P) RETURN x.k AS k ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+        - [3]
+
+  - name: a_returned_name_is_one_column
+    query: "RETURN 1 AS a, 2 AS `*` NEXT RETURN `*`"
+    expect:
+      ordered: true
+      rows:
+        - [2]
+
+  - name: a_distinct_column
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+    statements:
+      - "MATCH (a:P) WITH a, 1 AS `*` WITH DISTINCT `*` CREATE (:Z)"
+      - "MATCH (z:Z) RETURN count(z) AS c"
+    expect:
+      ordered: true
+      rows:
+        - [1]
+
+  - name: a_distinct_result
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+    query: "MATCH (a:P) WITH a.k > 5 AS `*` WITH `*` AS s RETURN DISTINCT s"
+    expect:
+      ordered: true
+      rows:
+        - [false]
+
+  - name: a_property_set_to_a_map
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+    statements:
+      - "MATCH (x:P) SET x.`*` = {k: 99}"
+      - "MATCH (x:P) RETURN x.k AS k, x.`*`.k AS v ORDER BY k"
+    expect:
+      ordered: true
+      rows:
+        - [1, 99]
+        - [2, 99]
+        - [3, 99]
+
+  - name: a_property_set_to_a_number
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+    statements:
+      - "MATCH (x:P {k: 1}) SET x.`*` = 6"
+      - "MATCH (x:P {k: 1}) RETURN x.k AS k, x.`*` AS v"
+    expect:
+      ordered: true
+      rows:
+        - [1, 6]
+
+  - name: a_property_removed
+    setup:
+      - "INSERT (:P {k: 1, `*`: 5})"
+    statements:
+      - "MATCH (x:P) REMOVE x.`*`"
+      - "MATCH (x:P) RETURN x.k AS k, x.`*` AS v"
+    expect:
+      ordered: true
+      rows:
+        - [1, null]
+
+  - name: a_map_key
+    query: "LET m = {`*`: {b: 1}, c: 2} RETURN m.`*`.b AS b, m.b AS none, m.c AS c"
+    expect:
+      ordered: true
+      rows:
+        - [1, null, 2]
+
+  - name: a_star_still_returns_every_variable
+    query: "LET a = 1, b = 2 RETURN *"
+    expect:
+      ordered: true
+      rows:
+        - [1, 2]
+
+  - name: a_map_still_replaces_every_property
+    setup:
+      - "INSERT (:P {k: 1, a: 7})"
+    statements:
+      - "MATCH (x:P) SET x = {k: 2}"
+      - "MATCH (x:P) RETURN x.k AS k, x.a AS a"
+    expect:
+      ordered: true
+      rows:
+        - [2, null]
+
+  - name: a_delete_by_a_name_that_nothing_gives
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+    query: "MATCH (x:P) WHERE `*` IS NULL DETACH DELETE x"
+    expect:
+      error: "Undefined variable '*'"
+
+  - name: a_set_to_a_name_that_nothing_gives
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+      - "CREATE PROCEDURE one() RETURNS (n INTEGER) AS { RETURN 1 AS n }"
+    query: "CALL one() MATCH (x:P) SET x.k = `*`"
+    expect:
+      error: "Undefined variable '*'"
+
+  - name: a_column_of_a_call_without_yield
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+      - "CREATE PROCEDURE two() RETURNS (`*` NODE) AS { MATCH (m:P {k: 2}) RETURN m AS `*` }"
+    query: "CALL two() MATCH (x:P) RETURN x.k AS k, `*` AS s"
+    expect:
+      error: "Undefined variable '*'"
+
+  - name: a_column_that_yield_gives
+    setup:
+      - "INSERT (:P {k: 1})-[:F]->(:P {k: 2})-[:F]->(:P {k: 3})"
+      - "CREATE PROCEDURE two() RETURNS (`*` NODE) AS { MATCH (m:P {k: 2}) RETURN m AS `*` }"
+    query: "CALL two() YIELD `*` AS s RETURN s.k AS k"
+    expect:
+      rows:
+        - [2]

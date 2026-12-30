@@ -29,7 +29,7 @@ InNamedGraph
 Union
 LeftJoin
 AntiJoin
-MarkJoin
+SubqueryJoin
 Construct
 Bind
 Unwind

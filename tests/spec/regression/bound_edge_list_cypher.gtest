@@ -1,0 +1,56 @@
+# A list of relationships bound before is the walk of a later pattern
+#
+# `WITH a, [r] AS rs MATCH (a)-[rs*]->(b)` walks the relationships of the list
+# (openCypher TCK, Match4 [8]). With a range of at most one relationship, as in
+# `[rs*1]`, it was refused.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: A bound list of relationships in a pattern
+  tags: [match, with, varlength, list]
+  dataset: empty
+
+tests:
+  - name: a_walk_of_one_relationship
+    setup:
+      - "CREATE (r:Person {name: 'Richard'})-[:KNOWS]->(j:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+    query: "MATCH (a)-[r:KNOWS]->() WITH a, [r] AS rs MATCH (a)-[rs*1]->(b) RETURN a.name, b.name"
+    expect:
+      rows:
+        - [Richard, Jared]
+        - [Jared, Dinesh]
+
+  - name: a_range_from_one_to_one
+    setup:
+      - "CREATE (r:Person {name: 'Richard'})-[:KNOWS]->(j:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+    query: "MATCH (a)-[r:KNOWS]->() WITH a, [r] AS rs MATCH (a)-[rs*1..1]->(b) RETURN a.name, b.name"
+    expect:
+      rows:
+        - [Richard, Jared]
+        - [Jared, Dinesh]
+
+  - name: a_range_from_zero_to_one
+    setup:
+      - "CREATE (r:Person {name: 'Richard'})-[:KNOWS]->(j:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+    query: "MATCH (a)-[r:KNOWS]->() WITH a, [r] AS rs MATCH (a)-[rs*0..1]->(b) RETURN a.name, b.name"
+    expect:
+      rows:
+        - [Richard, Jared]
+        - [Jared, Dinesh]
+
+  - name: a_longer_list_is_not_a_walk_of_one
+    setup:
+      - "CREATE (r:Person {name: 'Richard'})-[:KNOWS]->(j:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+    query: "MATCH (a)-[r:KNOWS]->()-[s:KNOWS]->() WITH a, [r, s] AS rs OPTIONAL MATCH (a)-[rs*1]->(b) RETURN a.name, b.name"
+    expect:
+      rows:
+        - [Richard, null]
+
+  - name: a_list_is_not_one_relationship
+    setup:
+      - "CREATE (r:Person {name: 'Richard'})-[:KNOWS]->(j:Person {name: 'Jared'})-[:KNOWS]->(:Person {name: 'Dinesh'})"
+    query: "MATCH (a)-[r:KNOWS]->() WITH a, [r] AS rs MATCH (a)-[rs]->(b) RETURN b.name"
+    expect:
+      error: "holds a list, so it cannot be an edge"

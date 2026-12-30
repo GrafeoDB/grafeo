@@ -350,14 +350,21 @@ pub struct HavingClause {
 /// A SET clause.
 #[derive(Debug, Clone)]
 pub struct SetClause {
-    /// Property assignments.
-    pub assignments: Vec<PropertyAssignment>,
-    /// Map assignments (SET n = {map} or SET n += {map}).
-    pub map_assignments: Vec<MapAssignment>,
-    /// Label operations (add labels to nodes).
-    pub label_operations: Vec<LabelOperation>,
+    /// The items, in the order written.
+    pub items: Vec<SetItem>,
     /// Source span.
     pub span: Option<SourceSpan>,
+}
+
+/// One item of a SET clause.
+#[derive(Debug, Clone)]
+pub enum SetItem {
+    /// Sets a property: `n.name = value`.
+    Property(PropertyAssignment),
+    /// Sets the properties of a map: `n = {map}` or `n += {map}`.
+    Map(MapAssignment),
+    /// Adds labels: `n:Label1:Label2`.
+    Labels(LabelOperation),
 }
 
 /// A map assignment for SET n = {map} or SET n += {map}.
@@ -489,8 +496,6 @@ pub struct WithClause {
     pub is_wildcard: bool,
     /// Optional WHERE clause after WITH.
     pub where_clause: Option<WhereClause>,
-    /// LET bindings attached to this WITH clause (e.g. `WITH n LET x = n.age * 2`).
-    pub let_bindings: Vec<(String, Expression)>,
     /// Source span.
     pub span: Option<SourceSpan>,
 }
@@ -530,14 +535,15 @@ pub enum Pattern {
     Node(NodePattern),
     /// An edge pattern connecting nodes.
     Path(PathPattern),
-    /// A quantified (parenthesized) path pattern: `((a)-[e]->(b)){2,5}`.
+    /// A parenthesized path pattern, repeated by its quantifier if it has one:
+    /// `((a)-[e]->(b)){2,5}`, `((a)-[e]->(b) WHERE e.w > a.w)`.
     Quantified {
         /// The inner subpattern to repeat.
         pattern: Box<Pattern>,
-        /// Minimum repetitions.
-        min: u32,
-        /// Maximum repetitions (None = unbounded).
-        max: Option<u32>,
+        /// The minimum and maximum repetitions (`None` = unbounded). `None`
+        /// where no quantifier is written, which is not `{1,1}`: a quantifier
+        /// makes lists of the inner variables (ISO/IEC 39075:2024 16.7).
+        quantifier: Option<(u32, Option<u32>)>,
         /// G048: Subpath variable declaration, e.g. `(p = (a)-[e]->(b)){2,5}`.
         subpath_var: Option<String>,
         /// G049: Path mode prefix inside parenthesized pattern, e.g. `(TRAIL (a)-[]->(b)){2,5}`.
@@ -579,7 +585,7 @@ impl QuantifiedAnchors {
 }
 
 /// A label expression for GQL IS syntax (e.g., `IS Person | Employee`, `IS Person & !Employee`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelExpression {
     /// A single label name.
     Label(String),
@@ -597,7 +603,7 @@ pub enum LabelExpression {
 }
 
 /// A node pattern like (n:Person) or (n IS Person | Employee).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodePattern {
     /// Variable name (optional).
     pub variable: Option<String>,
@@ -985,7 +991,8 @@ pub enum Literal {
     Time(String),
     /// Typed duration literal: `DURATION 'P1Y2M'`
     Duration(String),
-    /// Typed datetime literal: `DATETIME '2024-01-15T14:30:00Z'`
+    /// Typed datetime literal: `DATETIME '2024-01-15T14:30:00Z'`, or the same
+    /// with `TIMESTAMP`
     Datetime(String),
     /// Typed zoned datetime literal: `ZONED DATETIME '2024-01-15T14:30:00+05:30'`
     ZonedDatetime(String),

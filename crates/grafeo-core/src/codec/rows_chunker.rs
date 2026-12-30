@@ -10,7 +10,7 @@ use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, Result};
 use grafeo_common::utils::hash::FxHashSet;
 
-use crate::codec::column_chunk::{chunk_overhead, encode_column_chunk, value_bound};
+use crate::codec::column_chunk::{chunk_overhead, encode_column_chunk_into, value_bound};
 
 /// One column a [`RowsChunker`] writes: its chunk kind
 /// ([`ChunkKind::Column`] or [`ChunkKind::History`]), namespace and column id.
@@ -57,12 +57,46 @@ struct OpenCells {
 }
 
 impl OpenCells {
+    /// The heap bytes it takes, empty: `values` and `epochs` grow together.
+    fn room(&self) -> usize {
+        self.values.capacity() * size_of::<(u32, Value, u64)>()
+    }
+
     fn clear(&mut self) {
         self.values.clear();
         self.epochs.clear();
         self.versioned = false;
         self.bound = 0;
     }
+}
+
+/// The most memory of cells a [`ChunkRoom`] keeps: those of five full columns
+/// and more of small ones.
+const KEPT_CELLS: usize = 16 << 20;
+
+/// The memory a [`RowsChunker`] gathered and encoded its chunks in, which the
+/// next one takes over, so a write does not free and ask for it per row group.
+#[derive(Debug, Default)]
+pub struct ChunkRoom {
+    /// The cells no column has, empty.
+    cells: Vec<OpenCells>,
+    /// What the last chunk was encoded in.
+    encoded: Vec<u8>,
+}
+
+/// The first column of `columns` listed a second time.
+fn repeated_in(columns: &[ChunkColumn]) -> Option<ChunkColumn> {
+    let mut seen = FxHashSet::default();
+    columns
+        .iter()
+        .find(|column| {
+            !seen.insert((
+                column.kind.to_byte(),
+                column.namespace.to_byte(),
+                column.column_id,
+            ))
+        })
+        .copied()
 }
 
 /// Writes the column chunks of one row group,
@@ -98,6 +132,7 @@ pub struct RowsChunker {
     last_row: Option<u64>,
     /// The open chunk, one entry per column.
     cells: Vec<OpenCells>,
+    room: ChunkRoom,
 }
 
 impl RowsChunker {
@@ -113,17 +148,7 @@ impl RowsChunker {
         caps: ChunkCaps,
     ) -> Self {
         let cells = columns.iter().map(|_| OpenCells::default()).collect();
-        let mut seen = FxHashSet::default();
-        let repeated = columns
-            .iter()
-            .find(|column| {
-                !seen.insert((
-                    column.kind.to_byte(),
-                    column.namespace.to_byte(),
-                    column.column_id,
-                ))
-            })
-            .copied();
+        let repeated = repeated_in(&columns);
         Self {
             graph_id,
             columns,
@@ -133,7 +158,52 @@ impl RowsChunker {
             chunk_start: group_start,
             last_row: None,
             cells,
+            room: ChunkRoom::default(),
         }
+    }
+
+    /// Writes in the memory of `room`, what [`finish`](Self::finish) of another
+    /// chunker returned.
+    pub fn with_room(mut self, mut room: ChunkRoom) -> Self {
+        self.cells
+            .fill_with(|| room.cells.pop().unwrap_or_default());
+        self.room = room;
+        self
+    }
+
+    /// Writes `columns` from now on: those it has, in their order, with others
+    /// before, between or after them. The rows pushed before have no value in
+    /// the new ones, so the chunks are those of a chunker that had them all
+    /// from the start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Internal`] when `columns` leaves out a column it has:
+    /// the open chunk's values of it would be lost.
+    pub fn widen(&mut self, columns: Vec<ChunkColumn>) -> Result<()> {
+        let mut own = std::mem::take(&mut self.columns)
+            .into_iter()
+            .zip(std::mem::take(&mut self.cells))
+            .peekable();
+        self.cells = columns
+            .iter()
+            .map(|column| {
+                own.next_if(|(own, _)| own == column).map_or_else(
+                    || self.room.cells.pop().unwrap_or_default(),
+                    |(_, cells)| cells,
+                )
+            })
+            .collect();
+        if let Some((column, _)) = own.next() {
+            return Err(Error::Internal(format!(
+                "graph {}: {:?} column {} of namespace {:?} is not among the columns the chunks \
+                 are to have from now on",
+                self.graph_id, column.kind, column.column_id, column.namespace
+            )));
+        }
+        self.repeated = repeated_in(&columns);
+        self.columns = columns;
+        Ok(())
     }
 
     /// Adds row `row` with one cell per column (`None`: no value there). Rows
@@ -183,13 +253,22 @@ impl RowsChunker {
         Ok(())
     }
 
-    /// Writes the open chunk.
+    /// Writes the open chunk, and returns the memory for the next chunker.
     ///
     /// # Errors
     ///
     /// Returns the encoder's or the sink's error.
-    pub fn finish<S: RowsSink + ?Sized>(mut self, sink: &mut S) -> Result<()> {
-        self.write_open_chunk(sink)
+    pub fn finish<S: RowsSink + ?Sized>(mut self, sink: &mut S) -> Result<ChunkRoom> {
+        self.write_open_chunk(sink)?;
+        self.room.cells.append(&mut self.cells);
+        // A next row group with other columns gives the room of a full one to a
+        // sparse one, so without a limit all of them would come to be large.
+        let mut held = 0;
+        self.room.cells.retain(|open| {
+            held += open.room();
+            held <= KEPT_CELLS
+        });
+        Ok(self.room)
     }
 
     /// Refuses a row [`push`](Self::push) must not take, before anything
@@ -299,7 +378,8 @@ impl RowsChunker {
             }
             let epochs = (column.kind == ChunkKind::Column && open.versioned)
                 .then_some(open.epochs.as_slice());
-            let (codec, bytes) = encode_column_chunk(row_count, &open.values, epochs)?;
+            let codec =
+                encode_column_chunk_into(row_count, &open.values, epochs, &mut self.room.encoded)?;
             let (column_id, codec) = (column.column_id, codec.to_byte());
             let meta = if column.kind == ChunkKind::History {
                 ChunkMeta::history(graph_id, column_id, row_start, row_count, codec)
@@ -307,8 +387,12 @@ impl RowsChunker {
                 ChunkMeta::column(graph_id, column_id, row_start, row_count, codec)
             }
             .in_namespace(column.namespace);
-            sink.write_rows(meta, &open.values, &bytes)?;
+            sink.write_rows(meta, &open.values, &self.room.encoded)?;
             open.clear();
+            // The room a value past the cap took is not kept.
+            if self.room.encoded.capacity() / 2 > self.caps.max_bytes as usize {
+                self.room.encoded = Vec::new();
+            }
         }
         Ok(())
     }
@@ -344,7 +428,7 @@ mod tests {
     use grafeo_common::types::Value;
     use grafeo_common::utils::error::{Error, Result};
 
-    use super::{ChunkColumn, RowsChunker};
+    use super::{ChunkColumn, ChunkRoom, KEPT_CELLS, OpenCells, RowsChunker};
     use crate::codec::column_chunk::{
         ColumnChunk, chunk_overhead, decode_column_chunk, value_bound,
     };
@@ -601,6 +685,132 @@ mod tests {
         );
     }
 
+    /// The next chunk is encoded in the room of the one before it, but not in
+    /// what a value far past the cap took.
+    #[test]
+    fn the_room_of_a_value_past_the_cap_is_not_kept() {
+        let caps = ChunkCaps {
+            max_rows: 8,
+            max_bytes: 256,
+        };
+        let mut sink = Recorder::default();
+        let mut chunker = RowsChunker::new(0, vec![column(16)], 0, caps);
+        let mut kept = Vec::new();
+        for (row, times) in [20, 100, 20, 20].into_iter().enumerate() {
+            let value = Value::from("Prague".repeat(times));
+            chunker
+                .push(&mut sink, row as u64, vec![Some((value, 0))])
+                .unwrap();
+            kept.push(chunker.room.encoded.capacity());
+        }
+        assert_eq!(ranges(&sink), [(0, 1), (1, 1), (2, 1)]);
+        assert_eq!(kept[0], 0, "nothing is written yet");
+        assert!((120..=512).contains(&kept[1]), "{kept:?}");
+        assert_eq!(kept[2], 0, "600 bytes under a cap of 256: {kept:?}");
+        assert!((120..=512).contains(&kept[3]), "{kept:?}");
+        chunker.finish(&mut sink).unwrap();
+        assert_eq!(
+            cells_of(&sink, ChunkKind::Column, 16)
+                .iter()
+                .map(|(row, value, _)| (*row, value.as_str().map(str::len)))
+                .collect::<Vec<_>>(),
+            [
+                (0, Some(120)),
+                (1, Some(600)),
+                (2, Some(120)),
+                (3, Some(120))
+            ]
+        );
+    }
+
+    /// The next row group is written in the room of the last one: the same
+    /// chunks as in room of its own, with nothing of the other's cells in them.
+    #[test]
+    fn another_chunkers_room_writes_the_same_chunks() {
+        let caps = ChunkCaps {
+            max_rows: 8,
+            max_bytes: 160,
+        };
+        let mut other = RowsChunker::new(0, vec![column(7), column(8), column(9)], 0, caps);
+        for row in 0..8 {
+            let cells = vec![Some((Value::from("Rotterdam"), row + 1)), int(88), None];
+            other.push(&mut Recorder::default(), row, cells).unwrap();
+        }
+        let room = other.finish(&mut Recorder::default()).unwrap();
+        assert_eq!(room.cells.len(), 3);
+
+        let write = |mut chunker: RowsChunker| {
+            let mut sink = Recorder::default();
+            chunker.push(&mut sink, 8, vec![int(3), None]).unwrap();
+            chunker
+                .widen(vec![column(1), history(2), column(3), column(4), column(5)])
+                .unwrap();
+            for row in 9..14 {
+                let cells = vec![
+                    int(19),
+                    int(5),
+                    None,
+                    Some((Value::from("Praag"), 0)),
+                    int(1),
+                ];
+                chunker.push(&mut sink, row, cells).unwrap();
+            }
+            chunker.finish(&mut sink).unwrap();
+            sink.0
+        };
+        let new = || RowsChunker::new(0, vec![column(1), history(2)], 8, caps);
+        let taken = new().with_room(room);
+        assert!(
+            taken.cells.iter().any(|open| open.values.capacity() > 0),
+            "it takes the room over"
+        );
+        assert_eq!(write(taken), write(new()));
+    }
+
+    /// Row groups with other columns each, one of them full among sparse ones:
+    /// the room handed on stays under its limit, and they write the chunks of
+    /// chunkers in room of their own. Without the limit the room of the full
+    /// column goes to a sparse one each time, and most come to be large.
+    #[test]
+    fn the_room_handed_on_stays_under_its_limit() {
+        let caps = ChunkCaps {
+            max_rows: 65_536,
+            max_bytes: 1 << 20,
+        };
+        let mut room = ChunkRoom::default();
+        for (group, sparse) in (0..).zip([12, 5, 9, 3, 11, 7, 12, 4, 10, 6, 12]) {
+            let start = group * 65_536;
+            // The full column at another place each time.
+            let full = usize::try_from(group).unwrap() % (sparse + 1);
+            let columns: Vec<_> = (0..).zip(0..=sparse).map(|(id, _)| column(id)).collect();
+            let write = |room| {
+                let mut sink = Recorder::default();
+                let mut chunker = RowsChunker::new(0, columns.clone(), start, caps).with_room(room);
+                for row in 0..65_536 {
+                    let cells = (0..=sparse)
+                        .map(|id| int(row % 97).filter(|_| id == full || row % 9_000 == 0))
+                        .collect();
+                    let row = u64::try_from(row).unwrap();
+                    chunker.push(&mut sink, start + row, cells).unwrap();
+                }
+                (chunker.finish(&mut sink).unwrap(), sink.0)
+            };
+            let (kept, found) = write(room);
+            let (_, own) = write(ChunkRoom::default());
+            assert!(found == own, "row group {group}");
+            let held: usize = kept.cells.iter().map(OpenCells::room).sum();
+            assert!(
+                held <= KEPT_CELLS,
+                "row group {group} hands on {held} bytes"
+            );
+            assert!(
+                held > 1 << 20,
+                "row group {group} hands on a full column's room"
+            );
+            room = kept;
+        }
+    }
+
     /// A column with no value in the open chunk still cuts it when its next
     /// value alone passes the cap.
     #[test]
@@ -753,6 +963,64 @@ mod tests {
             written(&sink),
             [(ChunkKind::Column, 1, 0, 2), (ChunkKind::Column, 2, 64, 1)]
         );
+    }
+
+    /// Columns given between two rows, before, between and after those the open
+    /// chunk has: the chunks are those of a chunker that had them all.
+    #[test]
+    fn columns_added_on_the_way_write_the_same_chunks() {
+        let caps = ChunkCaps {
+            max_rows: 8,
+            max_bytes: 160,
+        };
+        let all = vec![column(1), column(2), column(3), history(4)];
+        let rows: Vec<[Option<(Value, u64)>; 4]> = vec![
+            [None, int(3), None, None],
+            [None, int(19), None, None],
+            [int(88), None, int(1), None],
+            [None, int(5), int(2), int(7)],
+        ];
+        let mut whole = Recorder::default();
+        let mut chunker = RowsChunker::new(0, all.clone(), 0, caps);
+        for (row, cells) in (0..).zip(&rows) {
+            chunker.push(&mut whole, row, cells.to_vec()).unwrap();
+        }
+        chunker.finish(&mut whole).unwrap();
+
+        let mut found = Recorder::default();
+        let mut chunker = RowsChunker::new(0, vec![column(2)], 0, caps);
+        chunker.push(&mut found, 0, vec![int(3)]).unwrap();
+        chunker.push(&mut found, 1, vec![int(19)]).unwrap();
+        chunker.widen(all[..3].to_vec()).unwrap();
+        chunker
+            .push(&mut found, 2, vec![int(88), None, int(1)])
+            .unwrap();
+        chunker.widen(all).unwrap();
+        chunker.push(&mut found, 3, rows[3].to_vec()).unwrap();
+        chunker.finish(&mut found).unwrap();
+        assert_eq!(found.0, whole.0);
+    }
+
+    /// A column left out would lose its open values, and one listed twice would
+    /// give two chunks one identity.
+    #[test]
+    fn columns_that_leave_one_out_or_list_one_twice_are_refused() {
+        let new = || RowsChunker::new(3, vec![column(1), column(2)], 0, ChunkCaps::DEFAULT);
+        for columns in [vec![column(1)], vec![column(2), column(1)], Vec::new()] {
+            let error = new().widen(columns).unwrap_err();
+            assert!(
+                error.to_string().contains("is not among the columns"),
+                "{error}"
+            );
+        }
+        let mut chunker = new();
+        chunker
+            .widen(vec![column(1), column(2), column(2)])
+            .unwrap();
+        let error = chunker
+            .push(&mut Recorder::default(), 0, vec![None, None, None])
+            .unwrap_err();
+        assert!(error.to_string().contains("listed twice"), "{error}");
     }
 
     #[test]

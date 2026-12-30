@@ -71,8 +71,10 @@ pub enum AggregateState {
     StdDev { count: i64, mean: f64, m2: f64 },
     /// Population standard deviation state using Welford's algorithm (count, mean, M2).
     StdDevPop { count: i64, mean: f64, m2: f64 },
-    /// Discrete percentile state (values, percentile).
-    PercentileDisc { values: Vec<f64>, percentile: f64 },
+    /// Discrete percentile state (numbers as they were read, percentile).
+    PercentileDisc { values: Vec<Value>, percentile: f64 },
+    /// GQL's discrete percentile state (values, percentile).
+    GqlPercentileDisc { values: Vec<f64>, percentile: f64 },
     /// Continuous percentile state (values, percentile).
     PercentileCont { values: Vec<f64>, percentile: f64 },
     /// GROUP_CONCAT / LISTAGG state (collected string values, separator).
@@ -240,6 +242,7 @@ impl AggregateState {
             | Self::CollectKeepingNulls(..)
             | Self::CollectDistinct(..)
             | Self::PercentileDisc { .. }
+            | Self::GqlPercentileDisc { .. }
             | Self::PercentileCont { .. }
             | Self::GroupConcat(..)
             | Self::GroupConcatDistinct(..)
@@ -260,13 +263,15 @@ impl AggregateState {
             | Self::SumIntDistinct(_, _, set)
             | Self::SumFloatDistinct(_, _, _, set)
             | Self::AvgDistinct(_, _, set) => seen(set),
-            Self::Collect(values) | Self::CollectKeepingNulls(values) => {
+            Self::Collect(values)
+            | Self::CollectKeepingNulls(values)
+            | Self::PercentileDisc { values, .. } => {
                 values.capacity() * std::mem::size_of::<Value>()
             }
             Self::CollectDistinct(values, set) => {
                 values.capacity() * std::mem::size_of::<Value>() + seen(set)
             }
-            Self::PercentileDisc { values, .. } | Self::PercentileCont { values, .. } => {
+            Self::GqlPercentileDisc { values, .. } | Self::PercentileCont { values, .. } => {
                 values.capacity() * std::mem::size_of::<f64>()
             }
             Self::GroupConcat(values, _) => values.capacity() * std::mem::size_of::<String>(),
@@ -338,6 +343,7 @@ impl AggregateState {
                     | AggregateState::Variance { .. }
                     | AggregateState::VariancePop { .. }
                     | AggregateState::PercentileDisc { .. }
+                    | AggregateState::GqlPercentileDisc { .. }
                     | AggregateState::PercentileCont { .. }
                     | AggregateState::Bivariate { .. }
             )
@@ -396,6 +402,10 @@ impl AggregateState {
                 m2: 0.0,
             },
             (AggregateFunction::PercentileDisc, _) => AggregateState::PercentileDisc {
+                values: Vec::new(),
+                percentile: percentile.unwrap_or(0.5),
+            },
+            (AggregateFunction::GqlPercentileDisc, _) => AggregateState::GqlPercentileDisc {
                 values: Vec::new(),
                 percentile: percentile.unwrap_or(0.5),
             },
@@ -724,7 +734,15 @@ impl AggregateState {
                     *m2 += delta * delta2;
                 }
             }
-            AggregateState::PercentileDisc { values, .. }
+            AggregateState::PercentileDisc { values, .. } => match value {
+                Some(number @ (Value::Int64(_) | Value::Float64(_) | Value::Decimal(_))) => {
+                    values.push(number);
+                }
+                // A string that reads as a number is that float
+                Some(other) => values.extend(value_to_f64(&other).map(Value::Float64)),
+                None => {}
+            },
+            AggregateState::GqlPercentileDisc { values, .. }
             | AggregateState::PercentileCont { values, .. } => {
                 if let Some(ref v) = value
                     && let Some(x) = value_to_f64(v)
@@ -1049,14 +1067,32 @@ impl AggregateState {
                     Value::Float64(*m2 / *count as f64)
                 }
             }
-            // Discrete percentile: return actual value at percentile position
+            // The first value whose share of the values up to it, itself included, reaches
+            // the percentile
             AggregateState::PercentileDisc { values, percentile } => {
+                if values.is_empty() {
+                    Value::Null
+                } else {
+                    let count = values.len();
+                    // Compared as the share: `p * n` rounds (0.07 * 100 is above 7)
+                    let rank = (1..count)
+                        .find(|rank| *rank as f64 / count as f64 >= *percentile)
+                        .unwrap_or(count);
+                    // Of equal numbers of two types (1 and 1.0) the first read comes first
+                    let mut read: Vec<(usize, &Value)> = values.iter().enumerate().collect();
+                    let (_, (_, value), _) = read
+                        .select_nth_unstable_by(rank - 1, |(i, a), (j, b)| {
+                            compare_values_total(a, b).then(i.cmp(j))
+                        });
+                    (*value).clone()
+                }
+            }
+            AggregateState::GqlPercentileDisc { values, percentile } => {
                 if values.is_empty() {
                     Value::Null
                 } else {
                     let mut sorted = values.clone();
                     sorted.sort_by(|a, b| compare_floats(*a, *b));
-                    // Index calculation per SQL standard: floor(p * (n - 1))
                     // reason: percentile index is bounded by sorted.len(), fits usize
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let index = (percentile * (sorted.len() - 1) as f64).floor() as usize;
@@ -2230,14 +2266,124 @@ mod tests {
         let mut agg = SimpleAggregateOperator::new(
             Box::new(mock),
             vec![AggregateExpr::percentile_disc(0, 0.5)],
-            vec![LogicalType::Float64],
+            vec![LogicalType::Any],
         );
 
         let result = agg.next().unwrap().unwrap();
         assert_eq!(result.row_count(), 1);
-        // Sorted: [2, 4, 4, 4, 5, 5, 7, 9], index = floor(0.5 * 7) = 3, value = 4
-        let percentile = result.column(0).unwrap().get_float64(0).unwrap();
-        assert!((percentile - 4.0).abs() < 0.01);
+        // Sorted: [2, 4, 4, 4, 5, 5, 7, 9]: the fourth of eight reaches a half, value = 4
+        assert_eq!(
+            result.column(0).unwrap().get_value(0),
+            Some(Value::Int64(4))
+        );
+    }
+
+    /// The oracle counts: of the values, the smallest that at least a share `p` of them is
+    /// not above. Every whole percent, where `p * n` as a float is off by a rounding. GQL's is
+    /// the value at `1 + p * (n - 1)`, cut off.
+    #[test]
+    fn a_discrete_percentile_is_the_first_value_that_reaches_the_share() {
+        for count in [1_i64, 2, 3, 4, 5, 7, 10, 100] {
+            for percent in 0..=100_i64 {
+                let percentile = percent as f64 / 100.0;
+                let reached = (1..=count)
+                    .find(|value| value * 100 >= percent * count)
+                    .unwrap();
+                let cut_off = 1 + percent * (count - 1) / 100;
+                for (function, expected) in [
+                    (AggregateFunction::PercentileDisc, Value::Int64(reached)),
+                    (
+                        AggregateFunction::GqlPercentileDisc,
+                        Value::Float64(cut_off as f64),
+                    ),
+                ] {
+                    let mut state = AggregateState::new(function, false, Some(percentile), None);
+                    for value in (1..=count).rev() {
+                        state.update(Some(Value::Int64(value)));
+                    }
+                    assert_eq!(
+                        state.finalize().unwrap(),
+                        expected,
+                        "{function:?} {percentile} of 1 to {count}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The value itself, whatever kinds of numbers stand beside it: 2^53 + 1 is no float.
+    /// GQL's is a float.
+    #[test]
+    fn a_discrete_percentile_is_one_of_the_values() {
+        let decimal = |text: &str| Value::Decimal(Decimal::parse(text).unwrap());
+        let big = (1_i64 << 53) + 1;
+        for (values, percentile, expected) in [
+            (
+                vec![big + 4, big, big + 2]
+                    .into_iter()
+                    .map(Value::Int64)
+                    .collect(),
+                0.5,
+                Value::Int64(big + 2),
+            ),
+            (
+                vec![Value::Int64(3), Value::Float64(1.5), decimal("2.25")],
+                0.1,
+                Value::Float64(1.5),
+            ),
+            (
+                vec![Value::Int64(3), Value::Float64(1.5), decimal("2.25")],
+                0.5,
+                decimal("2.25"),
+            ),
+            (
+                vec![Value::Int64(3), Value::Float64(1.5), decimal("2.25")],
+                1.0,
+                Value::Int64(3),
+            ),
+            // Equal numbers: the first one read
+            (
+                vec![Value::Int64(2), Value::Float64(2.0)],
+                1.0,
+                Value::Float64(2.0),
+            ),
+            (
+                vec![Value::Float64(2.0), Value::Int64(2)],
+                1.0,
+                Value::Int64(2),
+            ),
+            // A string that reads as a number is a float, another value is skipped
+            (
+                vec![
+                    Value::from("7"),
+                    Value::Int64(1),
+                    Value::from("x"),
+                    Value::Bool(true),
+                ],
+                1.0,
+                Value::Float64(7.0),
+            ),
+            (vec![Value::from("x"), Value::Null], 0.5, Value::Null),
+        ] {
+            let values: Vec<Value> = values;
+            let state = |function| {
+                let mut state = AggregateState::new(function, false, Some(percentile), None);
+                for value in &values {
+                    state.update(Some(value.clone()));
+                }
+                state.finalize().unwrap()
+            };
+            assert_eq!(
+                state(AggregateFunction::PercentileDisc),
+                expected,
+                "{values:?}"
+            );
+            let gql = state(AggregateFunction::GqlPercentileDisc);
+            assert!(
+                matches!(gql, Value::Float64(_) | Value::Null),
+                "{values:?}: {gql:?}"
+            );
+        }
     }
 
     #[test]
@@ -2270,17 +2416,20 @@ mod tests {
                 AggregateExpr::percentile_disc(0, 0.0),
                 AggregateExpr::percentile_disc(0, 1.0),
             ],
-            vec![LogicalType::Float64, LogicalType::Float64],
+            vec![LogicalType::Any, LogicalType::Any],
         );
 
         let result = agg.next().unwrap().unwrap();
         assert_eq!(result.row_count(), 1);
-        // 0th percentile = minimum = 2
-        let p0 = result.column(0).unwrap().get_float64(0).unwrap();
-        assert!((p0 - 2.0).abs() < 0.01);
-        // 100th percentile = maximum = 9
-        let p100 = result.column(1).unwrap().get_float64(0).unwrap();
-        assert!((p100 - 9.0).abs() < 0.01);
+        // 0th percentile = minimum, 100th = maximum
+        assert_eq!(
+            result.column(0).unwrap().get_value(0),
+            Some(Value::Int64(2))
+        );
+        assert_eq!(
+            result.column(1).unwrap().get_value(0),
+            Some(Value::Int64(9))
+        );
     }
 
     /// NaN sorts after every other number in percentiles too. Sorting it as
@@ -2470,6 +2619,7 @@ mod tests {
             AggregateFunction::Variance,
             AggregateFunction::VariancePop,
             AggregateFunction::PercentileDisc,
+            AggregateFunction::GqlPercentileDisc,
             AggregateFunction::PercentileCont,
             AggregateFunction::GroupConcat,
             AggregateFunction::Sample,
@@ -2525,6 +2675,7 @@ mod tests {
             AggregateFunction::Variance,
             AggregateFunction::VariancePop,
             AggregateFunction::PercentileDisc,
+            AggregateFunction::GqlPercentileDisc,
             AggregateFunction::PercentileCont,
             AggregateFunction::CovarSamp,
             AggregateFunction::CovarPop,

@@ -16,9 +16,12 @@
 
 use std::collections::HashSet;
 
+use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
+
+use super::filter::edge_conditions;
 use crate::query::plan::{
-    AggregateExpr, AggregateFunction, AggregateOp, ExpandDirection, ExpandOp, LogicalExpression,
-    LogicalOperator, MapProjectionEntry, PathMode, SortKey,
+    AggregateExpr, AggregateFunction, AggregateOp, DistinctColumns, ExpandDirection, ExpandOp,
+    LogicalExpression, LogicalOperator, MapProjectionEntry, PathMode, SortKey,
 };
 use crate::query::planner::common::{
     aggregate_column_name, expression_to_string, output_column_name,
@@ -71,8 +74,22 @@ impl ReachabilityMode {
     }
 }
 
+/// An expand that runs as a reachability search.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReachabilityExpand<'a> {
+    /// The expand.
+    pub(crate) expand: &'a ExpandOp,
+    /// How it searches.
+    pub(crate) mode: ReachabilityMode,
+    /// How many conditions of the filters above it it checks on each edge
+    /// itself. A filter that kept one would read the path, which the search
+    /// does not make.
+    pub(crate) conditions: usize,
+}
+
 /// The variable-length expands in `root` that run as a reachability search,
-/// and how.
+/// and how. `kinds` is the statement language's rule for comparing values of
+/// two kinds, as the planner of the filters above them asks it.
 ///
 /// Such an expand reaches what its walks reach (in WALK mode, and in TRAIL
 /// mode as [`reaches_as_walks`] says), and its rows reach a consumer that
@@ -80,7 +97,8 @@ impl ReachabilityMode {
 /// is a `RETURN DISTINCT`, a `DISTINCT` over all columns (`WITH DISTINCT`), or
 /// an aggregation whose every aggregate ignores duplicates. Nothing on the way
 /// reads the expand's edge variable or its path (nor the path's length, nodes
-/// or edges), and every expression on the way gives the same value for each
+/// or edges; a condition on every edge that the expand checks itself is no
+/// read, see [`edge_conditions`]), and every expression on the way gives the same value for each
 /// copy of a row (no subquery, no `rand()`), so leaving out the copies changes
 /// no result. When nothing on the way reads a column bound below the expand
 /// either, only the target and values computed from it, the rows of a target
@@ -89,9 +107,12 @@ impl ReachabilityMode {
 ///
 /// The subplan of an Apply (a CALL subquery) is not searched: the planner may
 /// plan a copy of it, whose expands a mark on the original would not reach.
-pub(crate) fn reachability_expands(root: &LogicalOperator) -> Vec<(&ExpandOp, ReachabilityMode)> {
+pub(crate) fn reachability_expands(
+    root: &LogicalOperator,
+    kinds: EqualAcrossKinds,
+) -> Vec<ReachabilityExpand<'_>> {
     let mut found = Vec::new();
-    collect(root, &[], &mut found);
+    collect(root, &[], kinds, &mut found);
     found
 }
 
@@ -101,17 +122,18 @@ pub(crate) fn reachability_expands(root: &LogicalOperator) -> Vec<(&ExpandOp, Re
 fn collect<'a>(
     op: &'a LogicalOperator,
     sort_keys: &[SortKey],
-    found: &mut Vec<(&'a ExpandOp, ReachabilityMode)>,
+    kinds: EqualAcrossKinds,
+    found: &mut Vec<ReachabilityExpand<'a>>,
 ) {
-    if let Some(expand) = consumed_expand(op, sort_keys) {
+    if let Some(expand) = consumed_expand(op, sort_keys, kinds) {
         found.push(expand);
     }
     match op {
-        LogicalOperator::Sort(sort) => collect(&sort.input, &sort.keys, found),
-        LogicalOperator::Apply(apply) => collect(&apply.input, &[], found),
+        LogicalOperator::Sort(sort) => collect(&sort.input, &sort.keys, kinds, found),
+        LogicalOperator::Apply(apply) => collect(&apply.input, &[], kinds, found),
         _ => {
             for child in op.children() {
-                collect(child, &[], found);
+                collect(child, &[], kinds, found);
             }
         }
     }
@@ -122,8 +144,10 @@ fn collect<'a>(
 fn consumed_expand<'a>(
     op: &'a LogicalOperator,
     sort_keys: &[SortKey],
-) -> Option<(&'a ExpandOp, ReachabilityMode)> {
+    kinds: EqualAcrossKinds,
+) -> Option<ReachabilityExpand<'a>> {
     let mut reads = HashSet::new();
+    let mut conditions = 0;
     // Whether the consumer's key is every column below it, the edge column of
     // the expand among them
     let mut all_columns = false;
@@ -136,7 +160,10 @@ fn consumed_expand<'a>(
             }
             ret.input.as_ref()
         }
-        LogicalOperator::Distinct(distinct) if distinct.columns.is_none() => {
+        // A `*` is read as every column too: it may name the edges
+        LogicalOperator::Distinct(distinct)
+            if !matches!(distinct.columns, DistinctColumns::Only(_)) =>
+        {
             all_columns = true;
             distinct.input.as_ref()
         }
@@ -160,7 +187,18 @@ fn consumed_expand<'a>(
     let expand = loop {
         let next = match below {
             LogicalOperator::Filter(filter) => {
-                if !row_reads(&filter.predicate, &mut reads) {
+                let pure = match edge_conditions(filter, kinds) {
+                    // The search checks what is taken, which reads one edge
+                    // and the input row: each row has a search of its own
+                    Some(split) => {
+                        conditions += split.taken.len();
+                        let taken = split.taken.iter().map(|(_, condition)| condition);
+                        row_reads_all(taken, &mut HashSet::new())
+                            && row_reads_all(&split.kept, &mut reads)
+                    }
+                    None => row_reads(&filter.predicate, &mut reads),
+                };
+                if !pure {
                     return None;
                 }
                 filter.input.as_ref()
@@ -201,12 +239,16 @@ fn consumed_expand<'a>(
     if !searchable {
         return None;
     }
-    let mode = if reads_only_the_target(op, sort_keys, &between, expand) {
+    let mode = if reads_only_the_target(op, sort_keys, &between, expand, kinds) {
         ReachabilityMode::AcrossInputRows
     } else {
         ReachabilityMode::PerInputRow
     };
-    Some((expand, mode))
+    Some(ReachabilityExpand {
+        expand,
+        mode,
+        conditions,
+    })
 }
 
 /// Whether the `consumer` of `expand`, and the operators `between` them
@@ -222,6 +264,7 @@ fn reads_only_the_target(
     sort_keys: &[SortKey],
     between: &[&LogicalOperator],
     expand: &ExpandOp,
+    kinds: EqualAcrossKinds,
 ) -> bool {
     let Some(mut columns) = expand.input.bound_variables(None) else {
         return false;
@@ -239,7 +282,11 @@ fn reads_only_the_target(
     for op in between.iter().rev() {
         let (outputs, keeps_input): (Vec<(String, bool)>, bool) = match op {
             LogicalOperator::Filter(filter) => {
-                if !reads_only(&filter.predicate, &derived) {
+                let from_the_target = match edge_conditions(filter, kinds) {
+                    Some(split) => split.kept.iter().all(|kept| reads_only(kept, &derived)),
+                    None => reads_only(&filter.predicate, &derived),
+                };
+                if !from_the_target {
                     return false;
                 }
                 continue;
@@ -333,7 +380,7 @@ fn output(
 }
 
 /// Whether `expr` is a function of the row that reads only `names`.
-fn reads_only(expr: &LogicalExpression, names: &HashSet<String>) -> bool {
+pub(crate) fn reads_only(expr: &LogicalExpression, names: &HashSet<String>) -> bool {
     let mut reads = HashSet::new();
     row_reads(expr, &mut reads) && reads.is_subset(names)
 }
@@ -405,7 +452,7 @@ fn row_reads_all<'a>(
 fn row_reads(expr: &LogicalExpression, reads: &mut HashSet<String>) -> bool {
     match expr {
         LogicalExpression::Literal(_) | LogicalExpression::Parameter(_) => true,
-        LogicalExpression::Variable(name) if name == "*" => false,
+        _ if expr.is_star() => false,
         LogicalExpression::Variable(name)
         | LogicalExpression::Property { variable: name, .. }
         | LogicalExpression::Labels(name)
@@ -634,11 +681,11 @@ mod tests {
         assert_eq!(searched, walked, "{language}: {query}");
     }
 
-    /// The PROFILE line of the variable-length expand.
+    /// The PROFILE line of the variable-length expand, below those of its edge conditions.
     fn expand_line(profile: &str) -> &str {
         profile
             .lines()
-            .find(|line| line.contains("VariableLengthExpand"))
+            .rfind(|line| line.contains("VariableLengthExpand"))
             .unwrap_or_else(|| panic!("no expand in\n{profile}"))
     }
 
@@ -953,7 +1000,6 @@ mod tests {
             "MATCH (n)-[*1..2]-(m) RETURN DISTINCT m.id ORDER BY rand()",
             "MATCH (n)-[*1..2]-(m) WHERE EXISTS { MATCH (m)-[:LIVES_IN]->() } RETURN DISTINCT m.id",
             "MATCH (n)-[*1..2]-(m) RETURN DISTINCT *",
-            "MATCH (n)-[*1..2 {since: 1}]-(m) RETURN DISTINCT m.id",
         ]
         .into_iter()
         .map(|tail| ("cypher", format!("{source} {tail}")))
@@ -969,6 +1015,142 @@ mod tests {
             let plan = plan_text(&db, language, &format!("EXPLAIN {query}"), true);
             assert!(plan.contains("Expand (n)"), "{language}: {query}\n{plan}");
             assert!(markers(&plan).is_empty(), "{language}: {query}\n{plan}");
+        }
+    }
+
+    /// [`people`], with `w` on every edge: the sum of its ends' ids modulo 3.
+    fn weighted_people() -> GrafeoDB {
+        let db = people();
+        db.execute("MATCH (a)-[e]->(b) SET e.w = (a.id + b.id) % 3")
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn a_condition_on_every_edge_keeps_the_search() {
+        let db = weighted_people();
+        let mut queries: Vec<(&str, String)> = Vec::new();
+        for hops in ["{0,3}", "{1,3}", "{2,3}", "{1,}"] {
+            for (left, right) in [("-", "->"), ("<-", "-"), ("-", "-")] {
+                for condition in [
+                    "WHERE e.w = 1",
+                    "WHERE e.w < 2",
+                    "WHERE e.w <> n.id % 3",
+                    "{w: 1}",
+                    ":KNOWS|LIVES_IN WHERE e.w < 2",
+                ] {
+                    // Without an upper bound GQL asks for a path mode
+                    let mode = if hops == "{1,}" { "TRAIL " } else { "" };
+                    queries.push((
+                        "gql",
+                        format!("MATCH {mode}(n){left}[e {condition}]{right}{hops}(m)"),
+                    ));
+                }
+            }
+        }
+        for hops in ["*0..3", "*1..3", "*1.."] {
+            for (left, right) in [("-", "->"), ("<-", "-"), ("-", "-")] {
+                queries.push((
+                    "cypher",
+                    format!("MATCH (n){left}[{hops} {{w: 1}}]{right}(m)"),
+                ));
+                queries.push((
+                    "cypher",
+                    format!(
+                        "MATCH p = (n){left}[{hops}]{right}(m) WHERE all(r IN relationships(p) \
+                         WHERE r.w <> n.id % 3)"
+                    ),
+                ));
+            }
+        }
+        let mut found = 0;
+        for (language, pattern) in &queries {
+            // A Cypher statement has its one WHERE after the last pattern
+            let query = |tail: &str| match pattern.split_once(" WHERE all(") {
+                Some((pattern, all)) if *language == "cypher" => {
+                    format!("{pattern} WHERE n.id IN $ids AND all({all} {tail}")
+                }
+                _ => format!("{} {pattern} {tail}", sources(language)),
+            };
+            for (columns, mode) in [("m.id", AcrossInputRows), ("n.id, m.id", PerInputRow)] {
+                let distinct = query(&format!("RETURN DISTINCT {columns}"));
+                assert_same_rows(&db, language, &distinct, mode, false);
+                // The paths themselves, made distinct here
+                let mut kept = HashSet::new();
+                let paths = run(&db, language, &query(&format!("RETURN {columns}")), true);
+                let by_hand: Vec<_> = paths
+                    .into_iter()
+                    .filter(|row| kept.insert(format!("{row:?}")))
+                    .collect();
+                let mut searched = run(&db, language, &distinct, true);
+                let mut by_hand = by_hand;
+                searched.sort_by_key(|row| format!("{row:?}"));
+                by_hand.sort_by_key(|row| format!("{row:?}"));
+                assert_eq!(searched, by_hand, "{language}: {distinct}");
+                found += searched.len();
+            }
+        }
+        assert!(found > 500, "the conditions let paths through: {found}");
+    }
+
+    #[test]
+    fn what_a_filter_keeps_beside_an_edge_condition_decides_on_the_search() {
+        let db = weighted_people();
+        let source = sources("gql");
+        let pattern = "MATCH p = (n)-[e WHERE e.w < 2]->{1,3}(m)";
+        // A condition on the target stays a filter above the search
+        assert_same_rows(
+            &db,
+            "gql",
+            &format!("{source} {pattern} WHERE m.id > 2 RETURN DISTINCT m.id"),
+            AcrossInputRows,
+            false,
+        );
+        // One on the source too: the search is then one per input row
+        assert_same_rows(
+            &db,
+            "gql",
+            &format!("{source} {pattern} WHERE m.id > n.id RETURN DISTINCT m.id"),
+            PerInputRow,
+            false,
+        );
+        for tail in [
+            "WHERE length(p) < 3 RETURN DISTINCT m.id",
+            "WHERE size(e) < 3 RETURN DISTINCT m.id",
+            "RETURN DISTINCT m.id, length(p) AS hops",
+            "RETURN DISTINCT m.id, size(e) AS hops",
+        ] {
+            let query = format!("{source} {pattern} {tail}");
+            assert_enumerated(&db, "gql", &query);
+            assert!(!run(&db, "gql", &query, true).is_empty(), "{query}");
+        }
+        for pattern in [
+            "MATCH (n)-[e WHERE rand() < 2.0]->{1,3}(m)",
+            "MATCH (n)-[e WHERE EXISTS { MATCH (n)-[:KNOWS]->() }]->{1,3}(m)",
+        ] {
+            let query = format!("{source} {pattern} RETURN DISTINCT m.id");
+            assert_enumerated(&db, "gql", &query);
+        }
+    }
+
+    #[test]
+    fn a_node_condition_of_a_repeated_pattern_keeps_the_search() {
+        let db = weighted_people();
+        let source = sources("gql");
+        for pattern in [
+            "MATCH (n)((a:Person)-[e:KNOWS]->(b:Person)){1,3}(m)",
+            "MATCH (n)((a:Person)-[e]->(b)){1,3}(m)",
+            "MATCH (n)((a)-[e]->(b {active: true})){1,3}(m)",
+        ] {
+            for (columns, mode) in [("m.id", AcrossInputRows), ("n.id, m.id", PerInputRow)] {
+                assert_same_rows(
+                    &db,
+                    "gql",
+                    &format!("{source} {pattern} RETURN DISTINCT {columns}"),
+                    mode,
+                    false,
+                );
+            }
         }
     }
 

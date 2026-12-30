@@ -26,7 +26,7 @@ Vector search finds nodes based on the semantic similarity of their embeddings r
 | ------- | ----------- |
 | **HNSW Index** | O(log n) approximate nearest neighbor search |
 | **Distance Metrics** | Cosine, Euclidean, Dot Product, Manhattan |
-| **Quantization** | Scalar (4x), Binary (32x), Product (8-192x) compression |
+| **Quantization** | Codes of a vector: Scalar (4x smaller), Binary (32x), Product (8-192x) |
 | **Filtered Search** | Property filters: equality, `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, `$in`, `$nin`, `$contains` |
 | **MMR Search** | Maximal Marginal Relevance for diverse RAG retrieval |
 | **Incremental Indexing** | Indexes auto-sync on `set_node_property()` and batch operations; explicit rebuild is rarely needed |
@@ -169,22 +169,43 @@ results = db.hybrid_search(
 
 ## Built-in Embeddings
 
-Generate embeddings in-process with ONNX Runtime (requires the `embed` feature):
+Generate embeddings in-process with ONNX Runtime. This needs a build with the `embed` feature, which no published
+package has, and the ONNX Runtime library (1.24 or later): set `ORT_DYLIB_PATH` to it, or put it where the system finds
+its libraries.
 
-```python
-from grafeo import load_embedding_model, EmbeddingModelConfig
+In Rust, a preset is downloaded from the Hugging Face Hub on first use:
 
-model = load_embedding_model(EmbeddingModelConfig.MiniLM_L6_v2)
-vectors = model.embed(["graph databases are fast", "hello world"])
+```rust
+use grafeo_engine::{GrafeoDB, embedding::EmbeddingModelConfig};
+
+let db = GrafeoDB::new_in_memory();
+db.load_embedding_model(EmbeddingModelConfig::MiniLmL6v2)?;
+let vectors = db.embed_text("all-MiniLM-L6-v2", &["graph databases are fast", "hello world"])?;
 ```
 
-Three presets are available: MiniLM-L6-v2 (22M params), MiniLM-L12-v2 (33M) and BGE-small-en-v1.5 (33M). Models are auto-downloaded from HuggingFace Hub on first use.
+| Preset | Dimensions | Download | A text is cut after |
+| --- | --- | --- | --- |
+| `MiniLmL6v2` | 384 | 90 MB | 256 tokens |
+| `MiniLmL12v2` | 384 | 133 MB | 128 tokens |
+| `BgeSmallEnV15` | 384 | 133 MB | 512 tokens |
+
+In Python and Node.js, register the files of a model:
+
+```python
+db.register_embedding_model(
+    "minilm", "model.onnx", "tokenizer.json", pooling="mean", normalize=True
+)
+vectors = db.embed_text("minilm", ["graph databases are fast", "hello world"])
+```
+
+A model that gives one vector per token needs `pooling`, `"mean"` or `"cls"`: its model card says which. A text is cut
+where the model's `tokenizer.json` says.
 
 ## Documentation
 
 - [**Getting Started**](basics.md) - Store and query vector embeddings
 - [**HNSW Index**](hnsw-index.md) - Configure the approximate nearest neighbor index
-- [**Quantization**](quantization.md) - Compress vectors for memory efficiency
+- [**Quantization**](quantization.md) - Compress vectors into codes
 - [**Python API**](../../languages/python/vector-search.md) - Python bindings for vector operations
 
 ## Performance

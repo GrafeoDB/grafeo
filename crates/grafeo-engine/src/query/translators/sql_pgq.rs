@@ -6,23 +6,34 @@
 //! (see `GraphPatternTranslator` in the GQL translator): SQL/PGQ takes its
 //! graph patterns from GQL.
 
+use hashbrown::HashMap;
 use std::collections::HashSet;
 
 use super::common::{
     HavingScope, check_branch_columns, collect_expression_variables, is_aggregate_function,
-    is_binary_set_function, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    is_binary_set_function, name_aggregates_apart, wrap_filter, wrap_limit, wrap_return, wrap_skip,
+    wrap_sort,
 };
 use crate::query::functions::resolve_call;
 use crate::query::plan::{
     AggregateExpr, AggregateFunction, AggregateOp, BinaryOp, CallProcedureOp, CountExpr,
-    CreatePropertyGraphOp, DistinctOp, DropPropertyGraphOp, ExceptOp, IntersectOp,
+    CreatePropertyGraphOp, DistinctColumns, DistinctOp, DropPropertyGraphOp, ExceptOp, IntersectOp,
     LogicalExpression, LogicalOperator, LogicalPlan, ProcedureYield, PropertyGraphColumn,
-    PropertyGraphEdgeTable, PropertyGraphNodeTable, ReturnItem, SortKey, SortOrder, UnaryOp,
-    UnionOp,
+    PropertyGraphEdgeTable, PropertyGraphNodeTable, ReturnItem, SortKey, SortOp, SortOrder,
+    UnaryOp, UnionOp,
 };
+use crate::query::sort_by_column::reads_a_hiding_column;
 use grafeo_adapters::query::sql_pgq::{self, ast};
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
+
+/// The expression of each of `columns` by its name.
+fn expressions_by_name(columns: &ast::ColumnsClause) -> HashMap<&str, &ast::Expression> {
+    let columns = columns.items.iter();
+    columns
+        .map(|column| (column.alias.as_str(), &column.expression))
+        .collect()
+}
 
 /// Translates a SQL/PGQ query string to a logical plan.
 ///
@@ -62,9 +73,18 @@ pub fn translate(
     };
 
     let statement = sql_pgq::parse_with(actual_query, limits)?;
-    let translator = SqlPgqTranslator::new(actual_query);
-    let plan = translator.translate_statement(&statement)?;
-    let mut plan = crate::query::limits::check_plan_depth(plan)?;
+    let mut translator = SqlPgqTranslator::new(actual_query);
+    let mut translated = translator.translate_statement(&statement);
+    // As for GQL: the name a condition was refused for may be one of the rows around it
+    if translated.is_err() && translator.graph.refused_a_name() {
+        translator = SqlPgqTranslator::new(actual_query);
+        translator.graph.keep_row_names();
+        translated = translator.translate_statement(&statement);
+    }
+    let mut plan = crate::query::limits::check_plan_depth(translated?)?;
+    if translator.graph.makes_lists() {
+        crate::query::group_variables::check(&plan.root, true)?;
+    }
     plan.explain = explain;
     plan.profile = profile;
     plan.graph = statement_graph(&statement)?;
@@ -150,7 +170,7 @@ impl SqlPgqTranslator {
                 } else {
                     LogicalOperator::Distinct(DistinctOp {
                         input: Box::new(union_op),
-                        columns: None,
+                        columns: DistinctColumns::All,
                     })
                 }
             }
@@ -170,16 +190,13 @@ impl SqlPgqTranslator {
     }
 
     fn translate_select(&self, select: &ast::SelectStatement) -> Result<LogicalPlan> {
+        // The columns above a sort of them
+        let mut named;
         // Build the column alias → original expression map for resolving SQL references.
         // SQL WHERE/ORDER BY reference output column aliases (e.g., `g.age`), which must
         // be resolved back to graph expressions (e.g., `a.age`) for the binder/planner.
-        let column_map: hashbrown::HashMap<&str, &ast::Expression> = select
-            .graph_table
-            .columns
-            .items
-            .iter()
-            .map(|col| (col.alias.as_str(), &col.expression))
-            .collect();
+        let mut columns = &select.graph_table.columns;
+        let mut column_map = expressions_by_name(columns);
         let table_alias = select.table_alias.as_deref();
 
         // Plan structure, from the top:
@@ -242,14 +259,13 @@ impl SqlPgqTranslator {
                     .map(|item| &item.expression),
                 _ => None,
             };
-            let keys: Vec<SortKey> = order_by
-                .iter()
-                .map(|item| {
+            let keys = |columns: &HashMap<&str, &ast::Expression>| -> Result<Vec<SortKey>> {
+                let keys = order_by.iter().map(|item| {
                     Ok(SortKey {
                         expression: self.translate_sql_expression(
                             output_column(&item.expression).unwrap_or(&item.expression),
                             table_alias,
-                            &column_map,
+                            columns,
                         )?,
                         order: match item.direction {
                             ast::SortDirection::Asc => SortOrder::Ascending,
@@ -257,10 +273,30 @@ impl SqlPgqTranslator {
                         },
                         nulls: None,
                     })
+                });
+                keys.collect()
+            };
+            // A key that reads something of a column named like a variable (`COLUMNS (p.u AS p))
+            // ORDER BY p.k`) sorts the columns, which hide the variables
+            named = columns.clone();
+            for column in &mut named.items {
+                column.expression = ast::Expression::Variable(column.alias.clone());
+            }
+            let by_name = expressions_by_name(&named);
+            let of_the_columns = keys(&by_name)?;
+            let LogicalOperator::Return(ret) = self.translate_columns(columns, plan)? else {
+                unreachable!("the COLUMNS are a RETURN")
+            };
+            plan = if (of_the_columns.iter()).any(|key| reads_a_hiding_column(&ret, key)) {
+                (columns, column_map) = (&named, by_name);
+                LogicalOperator::Sort(SortOp {
+                    keys: of_the_columns,
+                    input: Box::new(LogicalOperator::Return(ret)),
+                    passes_on: true,
                 })
-                .collect::<Result<_>>()?;
-
-            plan = wrap_sort(plan, keys);
+            } else {
+                wrap_sort(*ret.input, keys(&column_map)?)
+            };
         }
 
         // 4-5. OFFSET and LIMIT cut the rows of the query (ISO/IEC 9075-2
@@ -426,6 +462,19 @@ impl SqlPgqTranslator {
                     });
                 }
 
+                // `SELECT age AS y, COUNT(*) AS age`: the key has the column `age`.
+                let is_key = |column: &str| key_columns.contains(column);
+                name_aggregates_apart(
+                    &mut return_items,
+                    &mut aggregates,
+                    &|place| {
+                        matches!(&items[place].expression,
+                            ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
+                    },
+                    &is_key,
+                    &is_key,
+                );
+
                 // Translate HAVING clause, extracting any inline aggregate
                 // calls (e.g. COUNT(*) > 0) into the aggregates list so the
                 // Aggregate operator can evaluate them.
@@ -485,12 +534,73 @@ impl SqlPgqTranslator {
             }
         } else {
             // SELECT * or no explicit outer SELECT: just use COLUMNS directly
-            plan = self.translate_columns(&select.graph_table.columns, plan)?;
+            plan = self.translate_columns(columns, plan)?;
         }
 
         // 7b. Deferred ORDER BY for aggregate queries.
         // Applied after Aggregate so that output aliases (e.g., `cnt`) are resolvable.
         if is_aggregate_query && let Some(order_by) = &select.order_by {
+            let (returned, group_by, pattern) = match &plan {
+                LogicalOperator::Return(ret) => match ret.input.as_ref() {
+                    LogicalOperator::Aggregate(aggregate) => (
+                        ret.items.as_slice(),
+                        aggregate.group_by.as_slice(),
+                        match aggregate.input.as_ref() {
+                            LogicalOperator::Return(columns) if aggregate.group_by.is_empty() => {
+                                columns.input.bound_variables(None)
+                            }
+                            _ => None,
+                        },
+                    ),
+                    _ => (&[][..], &[][..], None),
+                },
+                _ => (&[][..], &[][..], None),
+            };
+            let is_returned = |name: &str| {
+                returned
+                    .iter()
+                    .any(|item| item.alias.as_deref() == Some(name))
+            };
+            // The SELECT's name for the group column `name`: the sort reads what is returned
+            let returned_as = |name: String| {
+                returned
+                    .iter()
+                    .find(|item| {
+                        matches!(&item.expression, LogicalExpression::Variable(v) if *v == name)
+                    })
+                    .and_then(|item| item.alias.clone())
+                    .or_else(|| (!is_returned(&name)).then_some(name))
+            };
+            // The grouping key that is `variable.property`, or the COLUMNS column of it,
+            // unless another column has the variable's name, which the key means then.
+            let grouped_column = |variable: &str, property: &str| {
+                let another = column_map.get(variable).is_some_and(
+                    |column| !matches!(column, ast::Expression::Variable(name) if name == variable),
+                );
+                group_by.iter().find_map(|key| match key {
+                    LogicalExpression::Property {
+                        variable: v,
+                        property: p,
+                    } if v == variable && p == property => {
+                        Some(crate::query::planner::common::expression_to_string(key))
+                    }
+                    LogicalExpression::Variable(column)
+                        if !another
+                            && matches!(column_map.get(column.as_str()),
+                                Some(ast::Expression::PropertyAccess { variable: v, property: p })
+                                    if v == variable && p == property) =>
+                    {
+                        Some(column.clone())
+                    }
+                    _ => None,
+                })
+            };
+            // Without groups there is one row, in order by any property of the pattern
+            let orders_one_row = |key: &LogicalExpression| {
+                group_by.is_empty()
+                    && matches!(key, LogicalExpression::Property { variable, .. }
+                        if pattern.as_ref().is_some_and(|names| names.contains(variable)))
+            };
             let keys: Vec<SortKey> = order_by
                 .iter()
                 .map(|item| {
@@ -498,8 +608,23 @@ impl SqlPgqTranslator {
                     // (e.g., `cnt`, `source`, `g.source`). We must NOT resolve
                     // through column_map because that maps back to graph-level
                     // expressions (e.g., `a.name`) which no longer exist after
-                    // the Aggregate operator.
-                    let expression = self.translate_expression(&item.expression, table_alias)?;
+                    // the Aggregate operator. A key that repeats a grouped
+                    // column's property (`a.name` of `COLUMNS (a.name AS who)`)
+                    // reads that column.
+                    let mut expression =
+                        self.translate_expression(&item.expression, table_alias)?;
+                    let column = match &expression {
+                        LogicalExpression::Property { variable, property } => {
+                            grouped_column(variable, property)
+                        }
+                        LogicalExpression::Variable(name) if !is_returned(name) => {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(name) = column.and_then(returned_as) {
+                        expression = LogicalExpression::Variable(name);
+                    }
                     Ok(SortKey {
                         expression,
                         order: match item.direction {
@@ -509,9 +634,15 @@ impl SqlPgqTranslator {
                         nulls: None,
                     })
                 })
+                .filter(|key: &Result<SortKey>| {
+                    !key.as_ref()
+                        .is_ok_and(|key| orders_one_row(&key.expression))
+                })
                 .collect::<Result<_>>()?;
 
-            plan = wrap_sort(plan, keys);
+            if !keys.is_empty() {
+                plan = wrap_sort(plan, keys);
+            }
         }
 
         // 8. SELECT DISTINCT → wrap with Distinct operator (it keeps the
@@ -519,7 +650,7 @@ impl SqlPgqTranslator {
         if select.distinct {
             plan = LogicalOperator::Distinct(DistinctOp {
                 input: Box::new(plan),
-                columns: None,
+                columns: DistinctColumns::All,
             });
         }
 
@@ -555,11 +686,11 @@ impl SqlPgqTranslator {
             ProcedureYield::check_names(items, &Default::default())?;
         }
 
-        let mut plan = LogicalOperator::CallProcedure(CallProcedureOp {
-            name: call.procedure_name.clone(),
+        let mut plan = LogicalOperator::CallProcedure(CallProcedureOp::new(
+            call.procedure_name.clone(),
             arguments,
             yield_items,
-        });
+        ));
 
         // Apply WHERE filter on yielded rows
         if let Some(where_clause) = &call.where_clause {
@@ -667,7 +798,6 @@ impl SqlPgqTranslator {
         crate::query::functions::check_aggregate_call(name, function, args.len())?;
         let expression = match args.first() {
             None => None,
-            Some(ast::Expression::Variable(v)) if v == "*" => None, // COUNT(*)
             Some(argument) => Some(self.translate_expression(argument, table_alias)?),
         };
         // COUNT(expr) should skip NULLs, unlike COUNT(*)
@@ -1138,36 +1268,17 @@ impl SqlPgqTranslator {
             ast::Literal::Float(f) => Value::Float64(*f),
             ast::Literal::Decimal(d) => Value::Decimal(*d),
             ast::Literal::String(s) => Value::from(s.as_str()),
-            ast::Literal::Date(s) => grafeo_common::types::Date::parse(s)
-                .map_or_else(|| Value::from(s.as_str()), Value::Date),
-            ast::Literal::Time(s) => grafeo_common::types::Time::parse(s)
-                .map_or_else(|| Value::from(s.as_str()), Value::Time),
-            ast::Literal::Duration(s) => grafeo_common::types::Duration::parse(s)
-                .map_or_else(|| Value::from(s.as_str()), Value::Duration),
-            ast::Literal::Datetime(s) => {
-                if let Some(pos) = s.find('T') {
-                    if let (Some(d), Some(t)) = (
-                        grafeo_common::types::Date::parse(&s[..pos]),
-                        grafeo_common::types::Time::parse(&s[pos + 1..]),
-                    ) {
-                        Value::Timestamp(grafeo_common::types::Timestamp::from_date_time(d, t))
-                    } else {
-                        Value::from(s.as_str())
-                    }
-                } else {
-                    Value::from(s.as_str())
-                }
-            }
-            ast::Literal::ZonedDatetime(s) => grafeo_common::types::ZonedDatetime::parse(s)
-                .map_or_else(|| Value::from(s.as_str()), Value::ZonedDatetime),
-            ast::Literal::ZonedTime(s) => {
-                if let Some(t) = grafeo_common::types::Time::parse(s)
-                    && t.offset_seconds().is_some()
-                {
-                    Value::Time(t)
-                } else {
-                    Value::from(s.as_str())
-                }
+            // SQL/PGQ's own expressions have none of these; those in the
+            // pattern of a GRAPH_TABLE go through GQL's translator.
+            ast::Literal::Date(_)
+            | ast::Literal::Time(_)
+            | ast::Literal::Duration(_)
+            | ast::Literal::Datetime(_)
+            | ast::Literal::ZonedDatetime(_)
+            | ast::Literal::ZonedTime(_) => {
+                return Err(Error::Internal(format!(
+                    "a temporal literal in a parsed SQL/PGQ statement: {lit:?}"
+                )));
             }
         };
         Ok(LogicalExpression::Literal(value))

@@ -945,6 +945,55 @@ mod counted {
             "MATCH (a:V)-[:E]->(b:V)-[:E]->(c:V) RETURN count(*) AS paths",
             &[],
         ),
+        query(
+            "rep_one_unread",
+            "snb",
+            Gql,
+            "MATCH (s:Person {id: $personId}) ((x)-[:KNOWS]-(y)){1} (t:Person) RETURN count(*) AS paths",
+            HUB,
+        ),
+        query(
+            "rep_one_read",
+            "snb",
+            Gql,
+            "MATCH (s:Person {id: $personId}) ((x)-[:KNOWS]-(y)){1} (t:Person) RETURN sum(size(y)) AS steps",
+            HUB,
+        ),
+        query(
+            "rep_range_unread",
+            "snb",
+            Gql,
+            "MATCH (s:Person {id: $personId}) ((x)-[:KNOWS]-(y)){1,3} (t:Person) RETURN count(*) AS paths",
+            PERSON,
+        ),
+        query(
+            "rep_range_read",
+            "snb",
+            Gql,
+            "MATCH (s:Person {id: $personId}) ((x)-[:KNOWS]-(y)){1,3} (t:Person) RETURN sum(size(y)) AS steps",
+            PERSON,
+        ),
+        query(
+            "rep_no_quant",
+            "snb",
+            Gql,
+            "MATCH (s:Person {id: $personId}) ((x)-[:KNOWS]-(y)) (t:Person) RETURN count(*) AS paths",
+            HUB,
+        ),
+        query(
+            "rep_in_exists",
+            "snb",
+            Gql,
+            "MATCH (s:Person {id: $personId}) WHERE EXISTS { MATCH (s) ((x)-[:KNOWS]-(y)){1,3} (t:Person) } RETURN count(*) AS hubs",
+            PERSON,
+        ),
+        query(
+            "sort_hiding",
+            "snb",
+            Gql,
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b AS a ORDER BY a.id LIMIT 10",
+            &[],
+        ),
     ];
 
     /// The statements of the third state, which return texts from a reopened file.
@@ -975,6 +1024,20 @@ mod counted {
             "people",
             Gql,
             "MATCH (p:Person) RETURN p.name ORDER BY p.name LIMIT 10",
+            &[],
+        ),
+        query(
+            "newest_names",
+            "people",
+            Gql,
+            "MATCH (p:Person) RETURN p.name AS name ORDER BY p.id DESC LIMIT 10",
+            &[],
+        ),
+        query(
+            "newest_names_page",
+            "people",
+            Gql,
+            "MATCH (p:Person) RETURN p.name AS name ORDER BY p.id DESC SKIP 10 LIMIT 10",
             &[],
         ),
         query(

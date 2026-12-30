@@ -81,6 +81,78 @@ tests:
         - [0, 2]
         - [1, 1]
 
+  # Reported by Meehai in #860.
+  - name: two_count_subqueries_as_grouping_keys
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { (p)-[]->() } AS outgoing, COUNT { (p)<-[]-() } AS incoming, min(p.name) AS name ORDER BY name"
+      cypher: "MATCH (p:Person) RETURN COUNT { (p)-->() } AS outgoing, COUNT { (p)<--() } AS incoming, min(p.name) AS name ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [1, 0, Alix]
+        - [0, 1, Gus]
+
+  # Reported by Meehai in #860.
+  - name: two_exists_subqueries_as_grouping_keys
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN EXISTS { (p)-[]->() } AS knows, EXISTS { (p)<-[]-() } AS known, min(p.name) AS name ORDER BY name"
+      cypher: "MATCH (p:Person) RETURN EXISTS { (p)-->() } AS knows, EXISTS { (p)<--() } AS known, min(p.name) AS name ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [true, false, Alix]
+        - [false, true, Gus]
+
+  # Reported by Meehai in #860.
+  - name: two_count_keys_beside_a_collect
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { (p)-[]->() } AS outgoing, COUNT { (p)<-[]-() } AS incoming, collect(p.name) AS people"
+      cypher: "MATCH (p:Person) RETURN COUNT { (p)-->() } AS outgoing, COUNT { (p)<--() } AS incoming, collect(p.name) AS people"
+    expect:
+      rows:
+        - [1, 0, [Alix]]
+        - [0, 1, [Gus]]
+
+  # Reported by Meehai in #860.
+  - name: two_count_keys_beside_a_count
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { (p)-[]->() } AS outgoing, COUNT { (p)<-[]-() } AS incoming, count(*) AS people"
+    expect:
+      rows:
+        - [1, 0, 1]
+        - [0, 1, 1]
+
+  # Reported by Meehai in #860.
+  - name: two_exists_keys_beside_a_collect
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN EXISTS { (p)-[]->() } AS knows, EXISTS { (p)<-[]-() } AS known, collect(p.name) AS people"
+      cypher: "MATCH (p:Person) RETURN EXISTS { (p)-->() } AS knows, EXISTS { (p)<--() } AS known, collect(p.name) AS people"
+    expect:
+      rows:
+        - [true, false, [Alix]]
+        - [false, true, [Gus]]
+
+  # Reported by Meehai in #860.
+  - name: a_with_where_compares_two_count_keys
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) WITH COUNT { (p)-[]->() } AS outgoing, COUNT { (p)<-[]-() } AS incoming, count(*) AS people WHERE outgoing > incoming RETURN people"
+      cypher: "MATCH (p:Person) WITH COUNT { (p)-->() } AS outgoing, COUNT { (p)<--() } AS incoming, count(*) AS people WHERE outgoing > incoming RETURN people"
+    expect:
+      rows:
+        - [1]
+
   - name: a_count_subquery_with_no_input_rows_sums_to_null_in_gql
     # ISO GQL, as SQL: the sum of no values is null.
     query: "UNWIND [] AS i RETURN sum(COUNT { MATCH (t:T) WHERE t.k = i }) AS s"
@@ -95,6 +167,174 @@ tests:
     expect:
       rows:
         - [0]
+
+  # ---------------------------------------------------------------------------
+  # A subquery key is repeated with the same names, or by its alias
+  # ---------------------------------------------------------------------------
+
+  - name: order_by_after_a_grouping_return_repeats_a_count_with_another_name
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC"
+      cypher: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC"
+    expect:
+      error: "repeat a subquery of the RETURN with the same names, or sort by its alias"
+
+  - name: order_by_after_a_grouping_with_repeats_a_count_with_another_name
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) WITH COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC RETURN d, c"
+      cypher: "MATCH (p:Person) WITH COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC RETURN d, c"
+    expect:
+      error: "repeat a subquery of the WITH with the same names, or sort by its alias"
+
+  - name: order_by_after_with_distinct_repeats_a_count_with_another_name
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) WITH DISTINCT COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC RETURN d"
+      cypher: "MATCH (p:Person) WITH DISTINCT COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC RETURN d"
+    expect:
+      error: "repeat a subquery of the WITH with the same names, or sort by its alias"
+
+  - name: group_by_repeats_a_count_with_another_name
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c GROUP BY COUNT { MATCH (p)-[:KNOWS]->(y) }"
+    expect:
+      error: "GROUP BY repeats it with the same names, or has its alias"
+
+  - name: order_by_after_a_grouping_return_repeats_a_count
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY COUNT { MATCH (p)-[:KNOWS]->(x) } DESC"
+      cypher: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY COUNT { MATCH (p)-[:KNOWS]->(x) } DESC"
+    expect:
+      ordered: true
+      rows:
+        - [1, 1]
+        - [0, 1]
+
+  - name: order_by_after_a_grouping_with_repeats_a_count
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) WITH COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY COUNT { MATCH (p)-[:KNOWS]->(x) } DESC RETURN d, c"
+      cypher: "MATCH (p:Person) WITH COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY COUNT { MATCH (p)-[:KNOWS]->(x) } DESC RETURN d, c"
+    expect:
+      ordered: true
+      rows:
+        - [1, 1]
+        - [0, 1]
+
+  - name: order_by_after_with_distinct_repeats_a_count
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) WITH DISTINCT COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY COUNT { MATCH (p)-[:KNOWS]->(x) } DESC RETURN d"
+      cypher: "MATCH (p:Person) WITH DISTINCT COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY COUNT { MATCH (p)-[:KNOWS]->(x) } DESC RETURN d"
+    expect:
+      ordered: true
+      rows:
+        - [1]
+        - [0]
+
+  - name: group_by_repeats_a_count
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c GROUP BY COUNT { MATCH (p)-[:KNOWS]->(x) } ORDER BY d DESC"
+    expect:
+      ordered: true
+      rows:
+        - [1, 1]
+        - [0, 1]
+
+  - name: order_by_after_a_grouping_return_takes_the_alias_of_a_count
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY d DESC"
+      cypher: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY d DESC"
+    expect:
+      ordered: true
+      rows:
+        - [1, 1]
+        - [0, 1]
+
+  - name: order_by_after_a_grouping_with_takes_the_alias_of_a_count
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) WITH COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY d DESC RETURN d, c"
+      cypher: "MATCH (p:Person) WITH COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c ORDER BY d DESC RETURN d, c"
+    expect:
+      ordered: true
+      rows:
+        - [1, 1]
+        - [0, 1]
+
+  - name: order_by_after_with_distinct_takes_the_alias_of_a_count
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) WITH DISTINCT COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY d DESC RETURN d"
+      cypher: "MATCH (p:Person) WITH DISTINCT COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY d DESC RETURN d"
+    expect:
+      ordered: true
+      rows:
+        - [1]
+        - [0]
+
+  - name: group_by_takes_the_alias_of_a_count
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d, count(*) AS c GROUP BY d ORDER BY d DESC"
+    expect:
+      ordered: true
+      rows:
+        - [1, 1]
+        - [0, 1]
+
+  # A sort that still has the variable takes any subquery over it
+  - name: order_by_after_a_plain_return_has_a_count_with_another_name
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC"
+      cypher: "MATCH (p:Person) RETURN COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC"
+    expect:
+      ordered: true
+      rows:
+        - [1]
+        - [0]
+
+  - name: order_by_after_return_distinct_has_a_count_with_another_name
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN DISTINCT COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC"
+      cypher: "MATCH (p:Person) RETURN DISTINCT COUNT { MATCH (p)-[:KNOWS]->(x) } AS d ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC"
+    expect:
+      ordered: true
+      rows:
+        - [1]
+        - [0]
+
+  - name: order_by_after_a_grouping_return_has_a_count_over_a_key
+    setup:
+      - "INSERT (:Person {name: 'Alix'})<-[:KNOWS]-(:Person {name: 'Gus'})"
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, count(*) AS c GROUP BY p ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC LIMIT 1"
+      cypher: "CALL { MATCH (p:Person) RETURN p AS person, p.name AS name, count(*) AS c ORDER BY COUNT { MATCH (p)-[:KNOWS]->(y) } DESC LIMIT 1 } RETURN name, c"
+    expect:
+      rows:
+        - [Gus, 1]
 
   # ---------------------------------------------------------------------------
   # Implicit grouping

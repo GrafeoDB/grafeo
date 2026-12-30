@@ -457,15 +457,15 @@ impl super::Open {
         let Some(root) = self.root_store().filter(|_| !graph_types.is_empty()) else {
             return Ok(warnings);
         };
-        graph_types.sort_by(|a, b| a.name.cmp(&b.name));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut graph_types, |a, b| a.name.cmp(&b.name));
         let bindings = self.catalog.all_graph_type_bindings();
         let mut graph_names = root.graph_names();
-        graph_names.sort();
+        graph_names.sort_unstable();
         let mut names: Vec<&String> = graph_types
             .iter()
             .flat_map(|def| &def.allowed_node_types)
             .collect();
-        names.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut names, Ord::cmp);
         names.dedup();
         for name in names {
             let Some(def) = self
@@ -765,7 +765,9 @@ impl super::Open {
         #[cfg(feature = "grafeo-file")]
         if let Some(ref fm) = self.file_manager {
             let mut sources = self.checkpoint_sources()?;
-            sources.compacts = compacts;
+            if compacts {
+                sources.reused = grafeo_storage::file::ReusedChunks::LeavingTails;
+            }
             super::flush::flush(fm, &sources)?;
             return Ok(true);
         }
@@ -1065,10 +1067,19 @@ impl super::GrafeoDB {
     /// store, its indexes and its versions are the backend's, which the
     /// engine does not measure: they count as zero, and the rest (caches,
     /// buffers, the catalog) is the engine's own.
+    ///
+    /// For a text or vector index not searched since the open, `item_count` is the number at the
+    /// first call and may be older than the last writes. That first call reads the property of a
+    /// text index from the file.
     #[must_use]
     pub fn memory_usage(&self) -> crate::memory_usage::MemoryUsage {
-        self.live_if()
-            .map_or_else(Default::default, |open| open.memory_usage())
+        self.live_if().map_or_else(Default::default, |open| {
+            #[cfg(any(feature = "text-index", feature = "vector-index"))]
+            if let Some(store) = open.root_store() {
+                store.count_waiting_indexes();
+            }
+            open.memory_usage()
+        })
     }
 
     /// Returns detailed database statistics.

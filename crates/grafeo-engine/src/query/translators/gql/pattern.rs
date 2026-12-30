@@ -185,7 +185,7 @@ impl GqlTranslator {
         }
 
         // What the MERGE binds: the pattern's elements the row does not hold.
-        let outer_names = input
+        let mut outer_names = input
             .bound_variables(self.call_scope.borrow().as_ref())
             .ok_or_else(|| {
                 Error::from(QueryError::unsupported(
@@ -193,14 +193,46 @@ impl GqlTranslator {
                      in a RETURN ... NEXT or a WITH before the MERGE",
                 ))
             })?;
+        // A bound name stays what it is: no new node or edge takes it.
+        let bound =
+            |variable: &Option<String>| variable.clone().filter(|name| outer_names.contains(name));
+        for node in std::iter::once(&path.source).chain(path.edges.iter().map(|edge| &edge.target))
+        {
+            if (!node.labels.is_empty() || !node.properties.is_empty())
+                && let Some(name) = bound(&node.variable)
+            {
+                return Err(semantic(&format!(
+                    "Variable '{name}' is already bound, so MERGE cannot give it labels or \
+                     properties: set them with SET {name}:Label or SET {name}.key = value"
+                )));
+            }
+        }
+        if let Some(name) = path.edges.iter().find_map(|edge| bound(&edge.variable)) {
+            return Err(semantic(&format!(
+                "Variable '{name}' is already bound, so MERGE cannot make a relationship of \
+                 that name"
+            )));
+        }
         let mut new: Vec<String> = Vec::new();
         for element in elements {
             if !outer_names.contains(&element) && !new.contains(&element) {
                 new.push(element);
             }
         }
+        let input = super::super::common::hold_volatile_values(
+            input,
+            &mut outer_names,
+            merge_clause.on_create.is_some() || merge_clause.on_match.is_some(),
+            std::iter::once(&mut path.source.properties).chain(
+                (path.edges.iter_mut())
+                    .flat_map(|edge| [&mut edge.properties, &mut edge.target.properties]),
+            ),
+            &self.names,
+            ast::Expression::Parameter,
+            |value| self.translate_expression(value),
+        )?;
 
-        // What the insert branch claims before it inserts (see
+        // What the insert branch claims (see
         // `claim_merge_pattern`): the nodes in path order, and each edge with
         // whether it matches either way.
         let claim_nodes: Vec<String> = std::iter::once(&path.source)
@@ -225,9 +257,11 @@ impl GqlTranslator {
         }
         let branch = |first: ast::QueryClause, set: Option<&Vec<ast::PropertyAssignment>>| {
             let set = set.map(|assignments| ast::SetClause {
-                assignments: assignments.clone(),
-                map_assignments: Vec::new(),
-                label_operations: Vec::new(),
+                items: assignments
+                    .iter()
+                    .cloned()
+                    .map(ast::SetItem::Property)
+                    .collect(),
                 span: None,
             });
             let mut statement = ast::QueryStatement {
@@ -273,10 +307,8 @@ impl GqlTranslator {
                 .extend(set.map(ast::QueryClause::Set));
             statement
         };
-        // An insert stores no null, so a null entry matches an element without the key (see
-        // `merge_match_entries`).
-        let (matching, entries) = merge_match_entries(path);
-        let mut matched = branch(
+        // A null in a property map equals nothing, so its row reaches the insert, which refuses it.
+        let matched = branch(
             ast::QueryClause::Match(ast::MatchClause {
                 optional: false,
                 path_mode: None,
@@ -288,22 +320,12 @@ impl GqlTranslator {
                     search_prefix: None,
                     path_mode: None,
                     keep: None,
-                    pattern: ast::Pattern::Path(matching),
+                    pattern: ast::Pattern::Path(path),
                 }],
                 span: None,
             }),
             merge_clause.on_match.as_ref(),
         );
-        if let Some(expression) = entries {
-            matched.ordered_clauses.insert(
-                1,
-                ast::QueryClause::Filter(ast::WhereClause {
-                    expression,
-                    filter: false,
-                    span: None,
-                }),
-            );
-        }
         // A bare node in an INSERT path refers to a node of the row, so each
         // new node is inserted on its own first, with its labels and
         // properties, and the path then joins them.
@@ -366,17 +388,14 @@ impl GqlTranslator {
         patterns: &[ast::Pattern],
         plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let mut bound = insert_input_variables(&plan);
         // When the input's variables are known exactly, a bare variable of a
         // path that none of them binds is a new node, as in an INSERT that
         // starts the statement (`INSERT (a) INSERT (a)-[:R]->(b)` creates
-        // `b`); when they are not, it refers to a node of the input rows.
-        let bare_is_new = match plan.bound_variables(None) {
-            Some(known) => {
-                bound.extend(known);
-                true
-            }
-            None => false,
+        // `b`), also one that a WITH left out; when they are not, it refers to
+        // a node of the input rows.
+        let (mut bound, bare_is_new) = match plan.bound_variables(None) {
+            Some(known) => (known, true),
+            None => (insert_input_variables(&plan), false),
         };
         let mut elements = Vec::new();
         for pattern in patterns {
@@ -479,16 +498,27 @@ impl GqlTranslator {
         // Add filter for node pattern properties (e.g., {name: 'Alix'})
         if !node.properties.is_empty() {
             let predicate = self.build_property_predicate(&variable, &node.properties)?;
-            plan = wrap_filter(plan, predicate);
+            plan = self.with_condition(plan, predicate)?;
         }
 
         // Add element pattern WHERE clause (e.g., (n WHERE n.age > 30))
         if let Some(ref where_expr) = node.where_clause {
             let predicate = self.translate_expression(where_expr)?;
-            plan = wrap_filter(plan, predicate);
+            plan = self.with_condition(plan, predicate)?;
         }
 
         Ok(plan)
+    }
+
+    /// `plan` with a condition of the element it binds (see
+    /// [`PatternConditions::place`]).
+    pub(super) fn with_condition(
+        &self,
+        plan: LogicalOperator,
+        condition: LogicalExpression,
+    ) -> Result<LogicalOperator> {
+        self.pattern_conditions
+            .place(plan, condition, self.call_scope.borrow().as_ref())
     }
 
     /// Translates a label expression into a filter predicate using hasLabel() calls
@@ -514,8 +544,7 @@ impl GqlTranslator {
     }
 
     /// Builds a predicate expression for property filters like {name: 'Alix', age: 30}: an
-    /// equality per entry, so a null entry finds nothing (a MERGE's match reads its entries
-    /// through `merge_match_entries` instead).
+    /// equality per entry, so a null entry finds nothing.
     pub(super) fn build_property_predicate(
         &self,
         variable: &str,
@@ -549,6 +578,7 @@ impl GqlTranslator {
         path_alias: Option<&str>,
         path_mode: PathMode,
     ) -> Result<LogicalOperator> {
+        crate::query::limits::check_path_length(path.edges.len())?;
         // Start with the source node
         let source_var = path
             .source
@@ -640,12 +670,14 @@ impl GqlTranslator {
                 || (edge.questioned && tracks_hops))
                 && expand_path_alias.is_none()
             {
-                Some(self.names.next("_auto_path_"))
+                Some(self.names.next_unnamed("_auto_path_"))
             } else {
                 expand_path_alias
             };
 
             // Track group-list variables for horizontal aggregation detection
+            self.makes_lists
+                .set(self.makes_lists.get() || (is_variable_length && edge.variable.is_some()));
             if is_variable_length
                 && let (Some(ev), Some(pa)) = (&edge_var_for_filter, &expand_path_alias)
             {
@@ -658,7 +690,7 @@ impl GqlTranslator {
             // The expand must use a temporary target, then filter for equality.
             let is_cycle = target_var == current_source;
             let expand_target = if is_cycle {
-                self.names.next("_cycle_")
+                self.names.next_unnamed("_cycle_")
             } else {
                 target_var.clone()
             };
@@ -682,11 +714,7 @@ impl GqlTranslator {
             if is_cycle {
                 plan = wrap_filter(
                     plan,
-                    LogicalExpression::Binary {
-                        left: Box::new(LogicalExpression::Variable(expand_target.clone())),
-                        op: BinaryOp::SameElement,
-                        right: Box::new(LogicalExpression::Variable(target_var.clone())),
-                    },
+                    crate::query::optimizer::same(&expand_target, target_var.clone()),
                 );
             }
 
@@ -721,7 +749,7 @@ impl GqlTranslator {
                     }
                     None => or_no_edge(self.build_property_predicate(ev, &edge.properties)?),
                 };
-                plan = wrap_filter(plan, predicate);
+                plan = self.with_condition(plan, predicate)?;
             }
 
             // Add element WHERE clause for edge. Inside a quantified edge
@@ -744,14 +772,14 @@ impl GqlTranslator {
                     }
                     _ => or_no_edge(predicate),
                 };
-                plan = wrap_filter(plan, predicate);
+                plan = self.with_condition(plan, predicate)?;
             }
 
             // Add filter for target node properties
             if !edge.target.properties.is_empty() {
                 let predicate =
                     self.build_property_predicate(&target_var, &edge.target.properties)?;
-                plan = wrap_filter(plan, predicate);
+                plan = self.with_condition(plan, predicate)?;
             }
 
             // Add filter for target node labels (colon syntax or IS expression)
@@ -777,7 +805,7 @@ impl GqlTranslator {
             // Add element WHERE clause for target node
             if let Some(ref where_expr) = edge.target.where_clause {
                 let predicate = self.translate_expression(where_expr)?;
-                plan = wrap_filter(plan, predicate);
+                plan = self.with_condition(plan, predicate)?;
             }
 
             if let Some(edge_name) = &edge_var_for_filter {
@@ -904,7 +932,7 @@ pub(super) fn insert_endpoint(
     names: &GeneratedNames,
 ) -> Result<(String, bool)> {
     let Some(variable) = &node.variable else {
-        return Ok((names.next("_anon_"), true));
+        return Ok((names.next_unnamed("_anon_"), true));
     };
     let declares =
         !node.labels.is_empty() || node.label_expression.is_some() || !node.properties.is_empty();
@@ -927,8 +955,9 @@ pub(super) fn insert_endpoint(
     Ok((variable.clone(), is_new))
 }
 
-/// The variables the rows of `plan` bind: pattern variables, and the nodes
-/// and edges created by an earlier INSERT clause of the same query.
+/// The variables `plan` binds anywhere, for one whose rows' variables are not
+/// known: pattern variables, and the nodes and edges created by an earlier
+/// INSERT clause of the same query.
 fn insert_input_variables(plan: &LogicalOperator) -> HashSet<String> {
     fn collect(op: &LogicalOperator, vars: &mut HashSet<String>) {
         match op {
@@ -954,6 +983,45 @@ fn insert_input_variables(plan: &LogicalOperator) -> HashSet<String> {
     vars
 }
 
+/// Whether a condition of `match_clause` may wait for a name bound later: an
+/// element has a `WHERE` or a property that is no literal or parameter, or the
+/// pattern is a path search, a union or in parentheses.
+pub(super) fn hold_conditions(match_clause: &ast::MatchClause) -> bool {
+    let computed = |properties: &[(String, ast::Expression)]| {
+        properties.iter().any(|(_, value)| {
+            !matches!(
+                value,
+                ast::Expression::Literal(_) | ast::Expression::Parameter(_)
+            )
+        })
+    };
+    let on_node =
+        |node: &ast::NodePattern| computed(&node.properties) || node.where_clause.is_some();
+    match_clause.search_prefix.is_some()
+        || match_clause.patterns.iter().any(|part| {
+            part.path_function.is_some()
+                || part.search_prefix.is_some()
+                || match &part.pattern {
+                    ast::Pattern::Node(node) => on_node(node),
+                    ast::Pattern::Path(path) => {
+                        on_node(&path.source)
+                            || path.edges.iter().any(|edge| {
+                                let repeats = edge.min_hops.is_some()
+                                    || edge.max_hops.is_some()
+                                    || edge.questioned;
+                                computed(&edge.properties)
+                                    || (repeats && !edge.properties.is_empty())
+                                    || edge.where_clause.is_some()
+                                    || on_node(&edge.target)
+                            })
+                    }
+                    ast::Pattern::Quantified { .. }
+                    | ast::Pattern::Union(_)
+                    | ast::Pattern::MultisetUnion(_) => true,
+                }
+        })
+}
+
 /// A copy of `match_clause` in which every anonymous edge pattern has a
 /// variable from `names`, so that a check over the edges of the clause can
 /// name them.
@@ -967,7 +1035,7 @@ pub(super) fn with_named_edges(
             ast::Pattern::Path(path) => {
                 for edge in &mut path.edges {
                     if edge.variable.is_none() {
-                        edge.variable = Some(names.next("_anon_"));
+                        edge.variable = Some(names.next_unnamed("_anon_"));
                     }
                 }
             }
@@ -1026,15 +1094,12 @@ pub(super) fn different_edges(patterns: &[&ast::Pattern]) -> Result<Option<Logic
                     }
                 }
             }
-            // A quantified pattern of one edge is translated as that edge
-            // with the quantifier, so its variable is a group variable
-            ast::Pattern::Quantified { pattern, .. } => {
-                let single_edge = matches!(
-                    pattern.as_ref(),
-                    ast::Pattern::Path(path) if path.edges.len() == 1
-                );
-                collect(pattern, single_edge, seen, edges)?;
-            }
+            // The edges of a repeated pattern are lists, one entry per repetition
+            ast::Pattern::Quantified {
+                pattern,
+                quantifier,
+                ..
+            } => collect(pattern, group || quantifier.is_some(), seen, edges)?,
             ast::Pattern::Union(_) | ast::Pattern::MultisetUnion(_) => {
                 return Err(Error::from(QueryError::new(
                     QueryErrorKind::Unsupported,
@@ -1056,6 +1121,89 @@ pub(super) fn different_edges(patterns: &[&ast::Pattern]) -> Result<Option<Logic
     Ok(crate::query::translators::common::different_edges(
         &edges, &groups,
     ))
+}
+
+/// Refuses a name that two parts of `match_clause` give a path, each to its
+/// own (`p = (a)-->(b)`) or to a parenthesized one in it (`(p = (a)-->(b))`): a
+/// graph pattern declares a path variable once (ISO/IEC 39075:2024 16.4 SR 4).
+/// The sides of a union are one part, and may share it. No element of the clause may have the
+/// name either (16.3 SR 4): the list of a repeated part would take its place.
+pub(super) fn check_path_names(match_clause: &ast::MatchClause) -> Result<()> {
+    let mut given: HashSet<String> = HashSet::new();
+    for part in &match_clause.patterns {
+        let names = path_names(part);
+        if let Some(name) = names.iter().find(|name| given.contains(*name)) {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!(
+                    "Variable '{name}' names two paths of one MATCH: give each path a name of \
+                     its own"
+                ),
+            )));
+        }
+        given.extend(names);
+    }
+    if given.is_empty() {
+        return Ok(());
+    }
+    for part in &match_clause.patterns {
+        for (name, kind) in GqlTranslator::element_variables(&part.pattern) {
+            if given.contains(&name) {
+                let element = match kind {
+                    EntityKind::Node => "a node",
+                    EntityKind::Edge => "an edge",
+                };
+                return Err(Error::from(QueryError::semantic(format!(
+                    "Variable '{name}' is a path, so it cannot also be {element}"
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a parenthesized path of `match_clause` with the name of a variable
+/// that the rows before it have (`bound`, called only when there is such a
+/// path; `None` when they are not known here): the standard joins a later
+/// MATCH on the path of a whole part alone (ISO/IEC 39075:2024 16.3 SR 7).
+pub(super) fn check_subpath_names(
+    match_clause: &ast::MatchClause,
+    bound: impl FnOnce() -> Option<HashSet<String>>,
+) -> Result<()> {
+    let mut names = Vec::new();
+    for part in &match_clause.patterns {
+        add_subpath_names(&part.pattern, &mut names);
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    let bound = bound().unwrap_or_default();
+    match names.iter().find(|name| bound.contains(*name)) {
+        None => Ok(()),
+        Some(name) => Err(Error::from(QueryError::new(
+            QueryErrorKind::Semantic,
+            format!(
+                "Variable '{name}' is already bound, so a parenthesized path cannot have its \
+                 name: give the path another name"
+            ),
+        ))),
+    }
+}
+
+/// The names `part` gives a path: its own, and those of the parenthesized ones.
+pub(super) fn path_names(part: &ast::AliasedPattern) -> Vec<String> {
+    let mut names: Vec<String> = part.alias.iter().cloned().collect();
+    add_subpath_names(&part.pattern, &mut names);
+    names
+}
+
+/// Adds the names of the parenthesized paths in `pattern` to `names`.
+fn add_subpath_names(pattern: &ast::Pattern, names: &mut Vec<String>) {
+    GqlTranslator::each_pattern_variable(pattern, &mut |name, kind| {
+        if kind.is_none() {
+            names.push(name.clone());
+        }
+    });
 }
 
 /// Refuses a path pattern of `match_clause` that can match without end: a
@@ -1107,12 +1255,13 @@ pub(super) fn check_bounded_patterns(match_clause: &ast::MatchClause) -> Result<
             }
             ast::Pattern::Quantified {
                 pattern,
-                min,
-                max,
+                quantifier,
                 path_mode,
                 ..
             } => {
-                if max.is_none() && !bounded {
+                if let Some((min, None)) = quantifier
+                    && !bounded
+                {
                     return Err(unbounded(*min));
                 }
                 check(pattern, bounded || restricts(*path_mode))
@@ -1151,66 +1300,4 @@ pub(super) fn edge_hop_bounds(edge: &ast::EdgePattern) -> (u32, Option<u32>) {
     } else {
         (edge.min_hops.unwrap_or(1), edge.max_hops)
     }
-}
-
-/// The match branch of a path MERGE: `path` keeping the entries of its property maps whose
-/// value is a literal other than null, and the condition for each other entry, all of them
-/// joined by `AND` (`None` when there are none). An insert stores no null, so the match takes
-/// an element whose key is absent or null for a null value: `x.k IS NULL` for a literal null,
-/// and `x.k = v OR (v IS NULL AND x.k IS NULL)` for a value known only as the statement runs
-/// (a parameter, a computed value). A literal value stays an entry of the pattern, which an
-/// index on the key serves. Every element of `path` has a name.
-fn merge_match_entries(mut path: ast::PathPattern) -> (ast::PathPattern, Option<ast::Expression>) {
-    let mut conditions = Vec::new();
-    let mut take = |variable: Option<&String>, properties: &mut Vec<(String, ast::Expression)>| {
-        let Some(variable) = variable else {
-            return;
-        };
-        properties.retain(|(key, value)| {
-            let property = || ast::Expression::PropertyAccess {
-                variable: variable.clone(),
-                property: key.clone(),
-            };
-            let is_null = |operand: ast::Expression| ast::Expression::Unary {
-                op: ast::UnaryOp::IsNull,
-                operand: Box::new(operand),
-            };
-            let binary = |left: ast::Expression, op: ast::BinaryOp, right: ast::Expression| {
-                ast::Expression::Binary {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                }
-            };
-            match value {
-                ast::Expression::Literal(ast::Literal::Null) => {
-                    conditions.push(is_null(property()));
-                }
-                ast::Expression::Literal(_) => return true,
-                value => conditions.push(binary(
-                    binary(property(), ast::BinaryOp::Eq, value.clone()),
-                    ast::BinaryOp::Or,
-                    binary(
-                        is_null(value.clone()),
-                        ast::BinaryOp::And,
-                        is_null(property()),
-                    ),
-                )),
-            }
-            false
-        });
-    };
-    take(path.source.variable.as_ref(), &mut path.source.properties);
-    for edge in &mut path.edges {
-        take(edge.variable.as_ref(), &mut edge.properties);
-        take(edge.target.variable.as_ref(), &mut edge.target.properties);
-    }
-    let condition = conditions
-        .into_iter()
-        .reduce(|left, right| ast::Expression::Binary {
-            left: Box::new(left),
-            op: ast::BinaryOp::And,
-            right: Box::new(right),
-        });
-    (path, condition)
 }

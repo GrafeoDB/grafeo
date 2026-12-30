@@ -399,7 +399,7 @@ impl RdfStore {
             return;
         };
         let mut graphs: Vec<(String, Arc<RdfStore>)> = graphs.into_iter().collect();
-        graphs.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut graphs, |(a, _), (b, _)| a.cmp(b));
         for (name, before) in graphs {
             collected.graph(
                 Some(Arc::from(name.as_str())),

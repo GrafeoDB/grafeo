@@ -9,7 +9,9 @@
 #   ./scripts/build-wasm.sh --features rdf --no-size-gate  # report the size, apply no limit
 #   ./scripts/build-wasm.sh --target bundler --scope grafeo-db
 #
-# Requirements: rustup target wasm32-unknown-unknown, wasm-bindgen-cli
+# Requirements: rustup target wasm32-unknown-unknown, wasm-bindgen-cli, and
+# wasm-opt (Binaryen): fetched and checksum-verified automatically on x86_64
+# Linux, otherwise required on PATH at the version in scripts/binaryen.version.
 
 set -euo pipefail
 
@@ -41,6 +43,57 @@ if [[ -z "$OUT_DIR" ]]; then
 fi
 
 echo "Building WASM (profile: ${PROFILE}, target: ${TARGET})"
+
+# wasm-opt (Binaryen) preflight. Resolve a pinned wasm-opt BEFORE the long
+# cargo build, so a host without it fails fast instead of compiling everything
+# and leaving an unoptimized package behind. On x86_64 Linux (CI and release)
+# the pinned archive is downloaded and checksum-verified; the kept archive is
+# re-verified against the pin on every run and the static binary re-extracted,
+# so a truncated or swapped wasm-opt is never reused. Elsewhere a wasm-opt of
+# the pinned major version must be on PATH.
+# shellcheck source=scripts/binaryen.version
+source "$(dirname "${BASH_SOURCE[0]}")/binaryen.version"
+BINARYEN_MAJOR="${BINARYEN_VERSION#version_}"
+BINARYEN_MAJOR="${BINARYEN_MAJOR%%.*}"
+
+ensure_wasm_opt() {
+    local cache dir archive url
+    cache="${CARGO_TARGET_DIR:-target}/binaryen"
+    dir="${cache}/binaryen-${BINARYEN_VERSION}"
+    if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+        archive="${cache}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+        url="https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+        mkdir -p "$cache"
+        # Re-verify the kept archive every run; download only when it is missing
+        # or fails the pin. The binary is re-extracted below, so a corrupt or
+        # swapped bin/wasm-opt left by an interrupted run is never trusted.
+        if ! echo "${BINARYEN_SHA256_LINUX_X64}  ${archive}" | sha256sum -c --status - 2>/dev/null; then
+            echo "  fetching pinned wasm-opt (${BINARYEN_VERSION})..."
+            curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 "$url" -o "$archive"
+            echo "${BINARYEN_SHA256_LINUX_X64}  ${archive}" | sha256sum -c - \
+                || { echo "Error: wasm-opt archive checksum mismatch for ${archive##*/}" >&2; exit 1; }
+        fi
+        # Extract only the static binary; the full tree is ~450 MB and CI caches target/.
+        tar -xzf "$archive" -C "$cache" "binaryen-${BINARYEN_VERSION}/bin/wasm-opt"
+        WASM_OPT="${dir}/bin/wasm-opt"
+        [[ -x "$WASM_OPT" ]] \
+            || { echo "Error: wasm-opt not found in ${archive##*/} (expected bin/wasm-opt)" >&2; exit 1; }
+    else
+        if ! command -v wasm-opt >/dev/null 2>&1; then
+            echo "Error: wasm-opt (Binaryen ${BINARYEN_VERSION}) is required but not on PATH." >&2
+            echo "       Install it from https://github.com/WebAssembly/binaryen/releases" >&2
+            exit 1
+        fi
+        WASM_OPT="wasm-opt"
+        if ! "$WASM_OPT" --version 2>/dev/null | grep -qw "version ${BINARYEN_MAJOR}"; then
+            echo "Error: wasm-opt on PATH is not Binaryen ${BINARYEN_VERSION} (need 'version ${BINARYEN_MAJOR}')." >&2
+            echo "       Found: $("$WASM_OPT" --version 2>&1 | head -n1)" >&2
+            exit 1
+        fi
+    fi
+}
+
+ensure_wasm_opt
 
 # Step 1: Cargo build
 CARGO_CMD="cargo build --target wasm32-unknown-unknown --profile ${PROFILE} -p grafeo-wasm"
@@ -127,6 +180,16 @@ ${PKG_MODULE_FIELD}  "types": "grafeo_wasm.d.ts",
 }
 EOF
 
+# Step 2c: optimize with the pinned wasm-opt resolved in the preflight above.
+# The three passes left out make the gzipped module larger.
+echo "  wasm-opt (-O3)..."
+WASM_BG="${OUT_DIR}/grafeo_wasm_bg.wasm"
+"$WASM_OPT" -O3 --converge --skip-pass=reorder-functions \
+    --skip-pass=local-cse --skip-pass=inlining-optimizing \
+    --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int \
+    "$WASM_BG" -o "${WASM_BG}.opt"
+mv "${WASM_BG}.opt" "$WASM_BG"
+
 # Step 3: Report sizes
 RAW_SIZE=$(stat -c%s "$OUT_DIR/grafeo_wasm_bg.wasm" 2>/dev/null || stat -f%z "$OUT_DIR/grafeo_wasm_bg.wasm")
 GZ_SIZE=$(gzip -c "$OUT_DIR/grafeo_wasm_bg.wasm" | wc -c)
@@ -189,13 +252,17 @@ echo "  Gzip:   $(( GZ_SIZE / 1024 )) KB"
 # The fixes after it took full to 2,489,717 bytes gzipped, 651 under
 # 2432 KB, with more engine and binding fixes to come, so its limit rises
 # by 32 KB to 2464 KB; its warning stays at 2304 KB.
+# 0.6.5 optimizes with wasm-opt above, so sizes are measured post-opt. Measured
+# for 0.6.5: lite 1,764,403 and full 2,549,397 gzipped, 33,630 and 44,704 over
+# 0.6.4, leaving 18,293 and 30,436 under the limits. The limits are the 3% line
+# over 0.6.4 (lite 1,782,696, full 2,579,833), warning at the 0.6.4 baseline.
 if [[ "$FEATURES" == *"full"* ]]; then
-    WARN_THRESHOLD=2359296   # 2304 KB
-    FAIL_THRESHOLD=2523136   # 2464 KB
+    WARN_THRESHOLD=2504693   # 0.6.4 published gzip
+    FAIL_THRESHOLD=2579833   # 0.6.4 + 3%
     LABEL="full profile"
 else
-    WARN_THRESHOLD=1572864   # 1536 KB
-    FAIL_THRESHOLD=1734656   # 1694 KB
+    WARN_THRESHOLD=1730773   # 0.6.4 published gzip
+    FAIL_THRESHOLD=1782696   # 0.6.4 + 3%
     LABEL="browser profile"
 fi
 

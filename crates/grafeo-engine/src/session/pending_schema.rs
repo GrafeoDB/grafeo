@@ -8,10 +8,11 @@
 //! logged as one group with the data; they apply once the data is stamped, under the
 //! commit lock. A rollback drops the queue and the copy, and leaves nothing to undo.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use grafeo_common::change::StandaloneOp;
-use grafeo_common::storage::catalog_record::{CatalogRecord, IndexRecord};
+use grafeo_common::storage::catalog_record::{CatalogKey, CatalogRecord, IndexRecord};
 use grafeo_common::types::{EpochId, ReadView, TransactionId};
 use grafeo_common::utils::error::{Error, Result, TransactionError};
 
@@ -20,6 +21,8 @@ use grafeo_core::graph::rowgroup::RowGroupStore;
 
 use super::SessionInner;
 use crate::catalog::{Catalog, CatalogConstraintValidator, RuleScope, check_data_against_rules};
+use crate::database::catalog_records::record_name;
+use crate::database::catalog_section::catalog_records;
 use crate::database::index::{IndexTarget, drop_names_left_without_index, store_has};
 use crate::database::standalone::{
     Applying, apply, apply_to_catalog, claims_of, copy_of_catalog, index_key, load_index_parts,
@@ -217,8 +220,8 @@ impl SessionInner {
         self.leave_graph_if_gone(current);
     }
 
-    /// Checks the queue against what is committed, and builds its vector and text
-    /// indexes, under the commit lock: the indexes the ops put, by position.
+    /// Checks the queue, made on the view `pending`, against what is committed, and builds its
+    /// vector and text indexes, under the commit lock: the indexes the ops put, by position.
     ///
     /// # Errors
     ///
@@ -229,6 +232,7 @@ impl SessionInner {
         &self,
         transaction: TransactionId,
         queue: &[QueuedSchemaOp],
+        pending: Option<&PendingSchema>,
     ) -> Result<Vec<Option<BuiltIndex>>> {
         if queue.is_empty() {
             return Ok(Vec::new());
@@ -238,13 +242,37 @@ impl SessionInner {
                 "{what}: another commit changed it since this transaction's statement"
             )))
         };
+        // A put replaces the whole definition by one made from this transaction's view, so
+        // what another commit changed in it since would be lost.
+        let by_key = |catalog: &Catalog| -> Result<HashMap<_, _>> {
+            let records = catalog_records(catalog, Vec::new(), &[], false)?.into_iter();
+            Ok(records.map(|record| (record.key(), record)).collect())
+        };
+        let viewed = by_key(pending.map_or(&self.catalog, |pending| &pending.base))?;
+        let committed = by_key(&self.catalog)?;
         let check = copy_of_catalog(&self.catalog)?;
         let root = self.root_store();
         let open = self.transaction_manager.open_change_sets_while_frozen();
-        let mut made = std::collections::HashSet::new();
+        let mut made = HashSet::new();
         let view = ReadView::transaction(transaction, EpochId::LATEST);
         let mut built = Vec::with_capacity(queue.len());
         for queued in queue {
+            let key = match &queued.op {
+                StandaloneOp::PutCatalog(record) => Some(record.key()),
+                StandaloneOp::DropCatalog(key) => Some(key.clone()),
+                _ => None,
+            };
+            let pair = key.map(|key| (viewed.get(&key), committed.get(&key)));
+            if let Some((then, now)) = pair.filter(|(then, now)| then != now) {
+                return Err(conflict(now.or(then).map_or_default(record_name)));
+            }
+            // Its statement saw no graph of it, so another commit made one: the drop, or the
+            // same name anew, would leave that graph without its rules.
+            if let StandaloneOp::DropCatalog(CatalogKey::GraphType(name)) = &queued.op
+                && self.graph_typed_by(&check, name).is_some()
+            {
+                return Err(conflict(format!("graph type '{name}'")));
+            }
             apply_to_catalog(&queued.op, &check).map_err(|error| conflict(error.to_string()))?;
             let mut index = None;
             match &queued.op {
@@ -274,6 +302,20 @@ impl SessionInner {
             }
             built.push(index);
         }
+        // What one side dropped and the other uses: a name of what is gone that neither the
+        // transaction's view nor the committed schema has. One that either side left on its
+        // own is allowed, and may be old.
+        let overlay = pending.map_or(&self.catalog, |pending| &pending.overlay);
+        let mine = names_of_the_gone(overlay, &[]);
+        let theirs = names_of_the_gone(&self.catalog, &[]);
+        if let Some(gone) = names_of_the_gone(&check, &self.reachable_named_graphs())
+            .into_iter()
+            .filter(|name| !mine.contains(name) && !theirs.contains(name))
+            .filter_map(|(_, gone)| viewed.get(&gone).or(committed.get(&gone)))
+            .min_by_key(|gone| record_name(gone))
+        {
+            return Err(conflict(record_name(gone)));
+        }
         // Again under the commit lock: what others committed since the statement counts.
         let ops: Vec<&StandaloneOp> = queue.iter().map(|queued| &queued.op).collect();
         self.check_change_over_data(&ops, view, &self.catalog)?;
@@ -291,7 +333,7 @@ impl SessionInner {
         }
     }
 
-    /// The graphs a uniqueness rule on `label` and `key`, which `change` adds, reaches with no
+    /// The graphs a uniqueness rule on `node_type` and `key`, which `change` adds, reaches with no
     /// index on `key`: by storage key (`None` for the default graph). Where a write of the
     /// label would meet the rule, as the check over the data reads it. An index is there as
     /// the transaction's queue leaves it, in order: one it creates counts, one it drops does
@@ -304,7 +346,7 @@ impl SessionInner {
     pub(super) fn graphs_a_rule_needs_an_index_in(
         &self,
         change: &StandaloneChange,
-        label: &str,
+        node_type: &str,
         key: &str,
     ) -> Result<Vec<Option<String>>> {
         let what_if = Arc::new(what_if_catalog(change.ops(), &self.effective_catalog())?);
@@ -312,10 +354,8 @@ impl SessionInner {
             .reachable_graphs()
             .into_iter()
             .filter(|(graph, store)| {
-                !self.property_indexes_on(graph, &**store, label, key).any()
-                    && validator_of(&what_if, graph.as_deref())
-                        .node_type(label)
-                        .is_some()
+                !(self.property_indexes_on(graph, &**store, short_name(node_type), key)).any()
+                    && validator_of(&what_if, graph.as_deref()).checks_with(node_type)
             })
             .map(|(graph, _)| graph)
             .collect())
@@ -474,7 +514,7 @@ impl SessionInner {
 
     /// The named graphs a statement of this session can reach, by storage key: the committed
     /// ones its transaction did not drop, and the ones it created.
-    fn reachable_named_graphs(&self) -> Vec<(String, Arc<RowGroupStore>)> {
+    pub(super) fn reachable_named_graphs(&self) -> Vec<(String, Arc<RowGroupStore>)> {
         let mut graphs: Vec<(String, Arc<RowGroupStore>)> = self
             .root_store()
             .map_or_default(|root| root.graph_names())
@@ -578,21 +618,46 @@ impl SessionInner {
         {
             return Ok(());
         }
-        let what_if = Arc::new(what_if_catalog(ops.iter().copied(), base)?);
-        for def in &constraints {
+        let what_if = Arc::new(copy_of_catalog(base)?);
+        let mut kept_rules: Vec<HashMap<String, Vec<Vec<String>>>> = graphs
+            .iter()
+            .map(|(key, _)| {
+                let validator = validator_of(&what_if, key.as_deref());
+                changed_labels
+                    .iter()
+                    .map(|label| (label.clone(), validator.uniqueness_rules(label)))
+                    .filter(|(_, rules)| !rules.is_empty())
+                    .collect()
+            })
+            .collect();
+        for op in ops {
+            apply_to_catalog(op, &what_if)?;
+            for ((key, _), kept) in graphs.iter().zip(&mut kept_rules) {
+                if kept.is_empty() {
+                    continue;
+                }
+                let validator = validator_of(&what_if, key.as_deref());
+                kept.retain(|label, rules| {
+                    let now = validator.uniqueness_rules(label);
+                    rules.retain(|keys| now.contains(keys));
+                    !rules.is_empty()
+                });
+            }
+        }
+        for mut def in constraints {
+            let node_type = def.label;
+            def.label = short_name(&node_type).to_string();
+            def.name = short_name(&def.name).to_string();
             for (key, store) in &graphs {
                 // Only where a write of the label would meet it.
-                if validator_of(&what_if, key.as_deref())
-                    .node_type(&def.label)
-                    .is_some()
-                {
-                    crate::catalog::check_rule_over_nodes(def, &**store, view)
+                if validator_of(&what_if, key.as_deref()).checks_with(&node_type) {
+                    crate::catalog::check_rule_over_nodes(&def, &**store, view)
                         .map_err(crate::query::executor::convert_operator_error)?;
                 }
             }
         }
         let bindings = what_if.all_graph_type_bindings();
-        for (key, store) in graphs {
+        for ((key, store), kept_rules) in graphs.into_iter().zip(kept_rules) {
             let whole_graph = key.as_ref().is_some_and(|key| {
                 bound_graphs.contains(key)
                     || bindings
@@ -602,6 +667,12 @@ impl SessionInner {
             let validator = validator_of(&what_if, key.as_deref());
             let mut scope = RuleScope {
                 whole_graph,
+                // A graph whose own type changes is checked whole.
+                kept_rules: if whole_graph {
+                    HashMap::new()
+                } else {
+                    kept_rules
+                },
                 ..scope.clone()
             };
             // On this graph, a changed type its closed type lists is checked as a write of its
@@ -759,10 +830,11 @@ impl SessionInner {
             SchemaStatement::CreateIndex(stmt) => {
                 self.refuse_name_claimed("index name", &stmt.name)
             }
-            SchemaStatement::CreateConstraint(stmt) => stmt
-                .name
-                .as_deref()
-                .map_or(Ok(()), |name| self.refuse_name_claimed("constraint", name)),
+            SchemaStatement::CreateConstraint(stmt) => {
+                stmt.name.as_deref().map_or(Ok(()), |name| {
+                    self.refuse_name_claimed("constraint", &self.effective_type_key(name))
+                })
+            }
             SchemaStatement::CreateSchema { name, .. } => self.refuse_name_claimed("schema", name),
             SchemaStatement::CreateProcedure(stmt) => {
                 self.refuse_name_claimed("procedure", &stmt.name)
@@ -933,12 +1005,42 @@ fn refuse_emptied_type(
     Ok(())
 }
 
+/// Each name `catalog` and the graphs `graphs` have of what `catalog` lacks, as who names it
+/// and what it names: the types a graph type lists, and the schema of a type or graph.
+fn names_of_the_gone(
+    catalog: &Catalog,
+    graphs: &[(String, Arc<RowGroupStore>)],
+) -> Vec<(CatalogKey, CatalogKey)> {
+    use CatalogKey::{EdgeType, GraphBinding, GraphType, NodeType, Schema};
+    let mut names = Vec::new();
+    let mut there: HashSet<_> = catalog.schema_names().into_iter().map(Schema).collect();
+    there.extend(catalog.all_node_type_names().into_iter().map(NodeType));
+    there.extend(catalog.all_edge_type_names().into_iter().map(EdgeType));
+    for def in catalog.all_graph_type_defs() {
+        let nodes = def.allowed_node_types.into_iter().map(NodeType);
+        let listed = nodes.chain(def.allowed_edge_types.into_iter().map(EdgeType));
+        names.extend(listed.map(|of| (GraphType(def.name.clone()), of)));
+        there.insert(GraphType(def.name));
+    }
+    let graphs = graphs.iter().map(|(name, _)| GraphBinding(name.clone()));
+    for key in there.iter().cloned().chain(graphs) {
+        if let NodeType(name) | EdgeType(name) | GraphType(name) | GraphBinding(name) = &key
+            && let Some((schema, _)) = name.split_once('/')
+        {
+            names.push((key.clone(), Schema(schema.to_string())));
+        }
+    }
+    names.retain(|(_, of)| !there.contains(of));
+    names
+}
+
 /// The name of a type without its schema.
 fn short_name(name: &str) -> &str {
     name.rsplit_once('/').map_or(name, |(_, short)| short)
 }
 
 /// A copy of `base` with `ops` applied, to check data against before they apply.
+#[cfg(feature = "gql")]
 fn what_if_catalog<'a>(
     ops: impl Iterator<Item = &'a StandaloneOp>,
     base: &Catalog,

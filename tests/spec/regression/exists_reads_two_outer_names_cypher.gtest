@@ -1,0 +1,178 @@
+# An EXISTS whose pattern ends at a node of the row while its WHERE reads
+# another name of the row asks for this row's node. In GQL it matched any
+# node, so a DELETE after it deleted every row's node.
+# The second pattern of a COUNT that ends at the row's node had the same bug in
+# GQL and Cypher. The GQL file has the same cases.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: EXISTS that ends at an outer node and reads another outer name
+  dataset: empty
+
+tests:
+
+  - name: exists_ends_at_an_outer_node_and_reads_another
+    setup:
+      - "CREATE (:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+      - "CREATE (:Person {k: 1})"
+    query: "MATCH (p:Person), (i:Item) WHERE EXISTS { MATCH (t:Tag)-[:ON]->(i) WHERE t.k = p.k } RETURN i.k"
+    expect:
+      rows:
+        - [1]
+
+  - name: not_exists_ends_at_an_outer_node_and_reads_another
+    setup:
+      - "CREATE (:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+      - "CREATE (:Person {k: 1})"
+    query: "MATCH (p:Person), (i:Item) WHERE NOT EXISTS { MATCH (t:Tag)-[:ON]->(i) WHERE t.k = p.k } RETURN i.k"
+    expect:
+      rows:
+        - [2]
+        - [3]
+
+  - name: exists_or_ends_at_an_outer_node_and_reads_another
+    setup:
+      - "CREATE (:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+      - "CREATE (:Person {k: 1})"
+    query: "MATCH (p:Person), (i:Item) WHERE i.k = 3 OR EXISTS { MATCH (t:Tag)-[:ON]->(i) WHERE t.k = p.k } RETURN i.k"
+    expect:
+      rows:
+        - [1]
+        - [3]
+
+  - name: exists_ends_at_an_outer_node_and_reads_a_value
+    setup:
+      - "CREATE (:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+      - "CREATE (:Person {k: 1})"
+    query: "UNWIND [1] AS x MATCH (i:Item) WHERE EXISTS { MATCH (t:Tag)-[:ON]->(i) WHERE t.k = x } RETURN i.k"
+    expect:
+      rows:
+        - [1]
+
+  - name: delete_after_exists_keeps_the_other_nodes
+    setup:
+      - "CREATE (:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+      - "CREATE (:Person {k: 1})"
+    statements:
+      - "MATCH (p:Person), (i:Item) WHERE EXISTS { MATCH (t:Tag)-[:ON]->(i) WHERE t.k = p.k } DETACH DELETE i"
+      - "MATCH (i:Item) RETURN i.k"
+    expect:
+      rows:
+        - [2]
+        - [3]
+
+  - name: delete_after_not_exists_deletes_the_other_nodes
+    setup:
+      - "CREATE (:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+      - "CREATE (:Person {k: 1})"
+    statements:
+      - "MATCH (p:Person), (i:Item) WHERE NOT EXISTS { MATCH (t:Tag)-[:ON]->(i) WHERE t.k = p.k } DETACH DELETE i"
+      - "MATCH (i:Item) RETURN i.k"
+    expect:
+      rows:
+        - [1]
+
+  - name: set_after_exists_changes_the_matched_nodes
+    setup:
+      - "CREATE (:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+      - "CREATE (:Person {k: 1})"
+    statements:
+      - "MATCH (p:Person), (i:Item) WHERE EXISTS { MATCH (t:Tag)-[:ON]->(i) WHERE t.k = p.k } SET i.k = 10"
+      - "MATCH (i:Item) RETURN i.k"
+    expect:
+      rows:
+        - [2]
+        - [3]
+        - [10]
+
+  - name: count_whose_second_pattern_ends_at_an_outer_node
+    setup:
+      - "CREATE (:User)-[:HAS]->(:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+    query: "MATCH (i:Item) RETURN i.k, COUNT { MATCH (u:User)-[:HAS]->(t:Tag), (t)-[:ON]->(i) WHERE t.k = 1 } AS c"
+    expect:
+      rows:
+        - [1, 1]
+        - [2, 0]
+        - [3, 0]
+
+  - name: delete_after_a_count_whose_second_pattern_ends_at_an_outer_node
+    setup:
+      - "CREATE (:User)-[:HAS]->(:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+    statements:
+      - "MATCH (i:Item) WHERE COUNT { MATCH (u:User)-[:HAS]->(t:Tag), (t)-[:ON]->(i) WHERE t.k = 1 } > 0 DETACH DELETE i"
+      - "MATCH (i:Item) RETURN i.k"
+    expect:
+      rows:
+        - [2]
+        - [3]
+
+  - name: set_after_a_count_whose_second_pattern_ends_at_an_outer_node
+    setup:
+      - "CREATE (:User)-[:HAS]->(:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Tag {k: 5})-[:ON]->(:Item {k: 2})"
+      - "CREATE (:Item {k: 3})"
+    statements:
+      - "MATCH (i:Item) WHERE COUNT { MATCH (u:User)-[:HAS]->(t:Tag), (t)-[:ON]->(i) WHERE t.k = 1 } = 0 SET i.k = 10"
+      - "MATCH (i:Item) RETURN i.k"
+    expect:
+      rows:
+        - [1]
+        - [10]
+        - [10]
+
+  - name: exists_ends_at_a_null_outer_node
+    setup:
+      - "CREATE (:User {k: 1})-[:HAS]->(:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Person {k: 1})"
+    query: "OPTIONAL MATCH (z:Nobody) MATCH (a:Person) WHERE EXISTS { MATCH (u)-[]->(z) WHERE u.k = a.k } RETURN a.k"
+    expect:
+      empty: true
+
+  - name: not_exists_ends_at_a_null_outer_node
+    setup:
+      - "CREATE (:User {k: 1})-[:HAS]->(:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Person {k: 1})"
+    query: "OPTIONAL MATCH (z:Nobody) MATCH (a:Person) WHERE NOT EXISTS { MATCH (u)-[]->(z) WHERE u.k = a.k } RETURN a.k"
+    expect:
+      rows:
+        - [1]
+
+  - name: count_whose_second_pattern_ends_at_a_null_outer_node
+    setup:
+      - "CREATE (:User {k: 1})-[:HAS]->(:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Person {k: 1})"
+    query: "OPTIONAL MATCH (z:Nobody) MATCH (a:Person) WHERE COUNT { MATCH (u)-[]->(t), (t)-[]->(z) } = 0 RETURN a.k"
+    expect:
+      rows:
+        - [1]
+
+  - name: delete_after_exists_ends_at_a_null_outer_node
+    setup:
+      - "CREATE (:User {k: 1})-[:HAS]->(:Tag {k: 1})-[:ON]->(:Item {k: 1})"
+      - "CREATE (:Person {k: 1})"
+    statements:
+      - "OPTIONAL MATCH (z:Nobody) MATCH (a:Person) WHERE EXISTS { MATCH (u)-[]->(z) WHERE u.k = a.k } DETACH DELETE a"
+      - "MATCH (a:Person) RETURN a.k"
+    expect:
+      rows:
+        - [1]

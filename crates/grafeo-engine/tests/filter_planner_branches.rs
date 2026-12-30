@@ -264,18 +264,15 @@ fn count_subquery_equality_zero_keeps_left_joined_nulls() {
 }
 
 // ---------------------------------------------------------------------------
-// Multiple chained NOT EXISTS (plan_exists_as_semi_join_with_input recursion,
-// including its remaining-predicate branch).
+// Several EXISTS and NOT EXISTS in one filter, each a join, with the rest of the
+// predicate over them.
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "cypher")]
 #[test]
 fn two_not_exists_in_and_chain_as_anti_joins() {
-    // Two NOT EXISTS patterns plus a property predicate. extract_complex_exists
-    // peels one off, plan_exists_as_semi_join builds the first anti-join,
-    // then the recursive handler sees another complex NOT EXISTS in the
-    // remaining predicate and chains a second anti-join, finally applying
-    // the scalar predicate as a FilterOperator.
+    // Two NOT EXISTS patterns plus a property predicate: an anti-join each,
+    // and the scalar predicate as a FilterOperator over them.
     let db = social_graph();
     let session = db.session();
 
@@ -304,8 +301,7 @@ fn two_not_exists_in_and_chain_as_anti_joins() {
 #[test]
 fn not_exists_and_exists_chained_with_scalar_tail() {
     // One NOT EXISTS + one EXISTS with a tail scalar predicate. Exercises
-    // the semi-join + anti-join chain plus the FilterOperator tail in
-    // plan_exists_as_semi_join_with_input.
+    // the semi-join + anti-join chain plus the FilterOperator tail.
     let db = social_graph();
     let session = db.session();
 
@@ -329,7 +325,7 @@ fn not_exists_and_exists_chained_with_scalar_tail() {
 }
 
 // ---------------------------------------------------------------------------
-// extract_complex_exists deeper recursion: EXISTS buried beneath an AND
+// EXISTS beneath an AND
 // sibling that is itself a compound scalar expression.
 // ---------------------------------------------------------------------------
 
@@ -337,9 +333,8 @@ fn not_exists_and_exists_chained_with_scalar_tail() {
 #[test]
 fn complex_exists_with_compound_scalar_sibling() {
     // `(scalar1 AND scalar2) AND EXISTS { multihop }` -- the Cypher translator
-    // builds a left-leaning tree. extract_complex_exists must descend through
-    // the non-EXISTS sibling to find the EXISTS and reconstruct the remaining
-    // predicate as `scalar1 AND scalar2`.
+    // builds a left-leaning tree. The EXISTS is a join, and the rest of the
+    // predicate is `scalar1 AND scalar2`.
     let db = social_graph();
     let session = db.session();
 

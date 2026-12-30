@@ -1,0 +1,48 @@
+# A pattern comprehension in a WHERE lists nodes and edges: it held maps, so IN was false and a DELETE of the others removed the listed ones too.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: A pattern comprehension of nodes or edges in a WHERE
+  dataset: empty
+
+tests:
+
+  - name: nodes_in_the_list
+    setup:
+      - "CREATE (a:P {k: 1})-[:R {s: 1}]->(b:P {k: 2})-[:R {s: 3}]->(c:P {k: 3}), (a)-[:R {s: 2}]->(c)"
+    query: "MATCH (w:P {k: 1}) MATCH (z:P) WHERE z IN [(w)-->(x) | x] RETURN z.k AS k"
+    expect:
+      rows:
+        - [2]
+        - [3]
+
+  - name: delete_the_nodes_not_in_the_list
+    setup:
+      - "CREATE (a:P {k: 1})-[:R {s: 1}]->(b:P {k: 2})-[:R {s: 3}]->(c:P {k: 3}), (a)-[:R {s: 2}]->(c)"
+      - "MATCH (w:P {k: 1}) MATCH (z:P) WHERE NOT z IN [(w)-->(x) | x] DETACH DELETE z"
+    query: "MATCH (z:P) RETURN z.k AS k"
+    expect:
+      rows:
+        - [2]
+        - [3]
+
+  - name: edges_in_the_list
+    setup:
+      - "CREATE (a:P {k: 1})-[:R {s: 1}]->(b:P {k: 2})-[:R {s: 3}]->(c:P {k: 3}), (a)-[:R {s: 2}]->(c)"
+    query: "MATCH (w:P {k: 1}) MATCH ()-[z:R]->() WHERE z IN [(w)-[r]->() | r] RETURN z.s AS s"
+    expect:
+      rows:
+        - [1]
+        - [2]
+
+  - name: delete_the_edges_not_in_the_list
+    setup:
+      - "CREATE (a:P {k: 1})-[:R {s: 1}]->(b:P {k: 2})-[:R {s: 3}]->(c:P {k: 3}), (a)-[:R {s: 2}]->(c)"
+      - "MATCH (w:P {k: 1}) MATCH ()-[z:R]->() WHERE NOT z IN [(w)-[r]->() | r] DELETE z"
+    query: "MATCH ()-[z:R]->() RETURN z.s AS s"
+    expect:
+      rows:
+        - [1]
+        - [2]

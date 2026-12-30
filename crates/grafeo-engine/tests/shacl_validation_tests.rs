@@ -1115,3 +1115,118 @@ fn w3c_severity_001_a_warning_does_not_conform() {
     );
     assert_eq!(result.value, Some(Term::literal("Hello")));
 }
+
+/// A FILTER in a constraint's query reads its own group: `?x` has no value there, so the query
+/// gives one row, a violation, for the target.
+#[test]
+fn a_sparql_constraint_reads_a_filter_in_its_own_group() {
+    let db = setup_validation(
+        "INSERT DATA { <http://ex.org/alix> a <http://ex.org/Person> }",
+        &format!(
+            r#"PREFIX sh: <http://www.w3.org/ns/shacl#> INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{
+            <http://ex.org/S> a sh:NodeShape ; sh:targetClass <http://ex.org/Person> ; sh:sparql [ sh:select
+                "SELECT ?x WHERE {{ {{ VALUES ?y {{ 1 }} FILTER(!BOUND(?x)) }} VALUES ?x {{ 2 }} }}" ] }} }}"#
+        ),
+    );
+    let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+    assert_eq!(report.results.len(), 1, "{report}");
+}
+
+/// `$this` and the data graph are the terms they name, whatever prefix the shape declares
+/// (`sh:declare`) or the language predefines: a focus node, the datatype of one, a data graph.
+#[test]
+fn a_sparql_constraint_reads_terms_whose_scheme_is_a_prefix() {
+    for (iri, node, data_graph, prefix) in [
+        ("http://ex.org/mia", "i:", "", "http"),
+        ("urn:x:1", "i:", "", "urn"),
+        ("urn:x:size", "'5'^^i:", "", "urn"),
+        ("urn:x:g", "<http://ex.org/mia>", "urn:x:g", "urn"),
+        ("xsd:a", "i:", "", "ex"),
+        ("xsd:a", "i:", "http://ex.org/data", "ex"),
+    ] {
+        let case = format!("{node} for {iri} in <{data_graph}> beside {prefix}:");
+        let triple = format!("<http://ex.org/butch> <http://ex.org/p> {node}");
+        let data = if data_graph.is_empty() {
+            triple
+        } else {
+            format!("GRAPH <{data_graph}> {{ {triple} }}")
+        };
+        let db = setup_validation(
+            &format!("PREFIX i: <{iri}> INSERT DATA {{ {data} }}"),
+            &format!(
+                r#"PREFIX i: <{iri}> PREFIX sh: <http://www.w3.org/ns/shacl#>
+                INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{
+                    <http://ex.org/S> a sh:NodeShape ; sh:targetNode {node} ; sh:sparql [
+                        sh:prefixes [ sh:declare [ sh:prefix "{prefix}" ; sh:namespace "urn:y:" ] ] ;
+                        sh:select "SELECT ?s WHERE {{ ?s <http://ex.org/p> $this. }}" ] }} }}"#
+            ),
+        );
+        let session = db.session();
+        let report = if data_graph.is_empty() {
+            session.validate_shacl(SHAPES_GRAPH)
+        } else {
+            session.validate_shacl_graph(data_graph, SHAPES_GRAPH)
+        };
+        let report = report.unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(report.results.len(), 1, "{case}: {report}");
+    }
+}
+
+/// Only the variable `$this` is the focus node: a string that holds the text and a longer name
+/// stay as the constraint wrote them.
+#[test]
+fn a_sparql_constraint_replaces_no_text_but_the_variable_this() {
+    let db = setup_validation(
+        "INSERT DATA { <http://ex.org/mia> <http://ex.org/age> 5 }",
+        &format!(
+            r#"PREFIX sh: <http://www.w3.org/ns/shacl#> INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{
+            <http://ex.org/S> a sh:NodeShape ; sh:targetNode <http://ex.org/mia> ; sh:sparql [ sh:select
+                """SELECT (CONCAT('$this is ', STR($thisAge), ': ', STR($this)) AS ?message)
+                 WHERE {{ $this <http://ex.org/age> $thisAge }}""" ] }} }}"#
+        ),
+    );
+    let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+    let [result] = report.results.as_slice() else {
+        panic!("one result: {report}");
+    };
+    let message = result.message.as_deref().unwrap_or_default();
+    assert!(
+        message.contains("$this is 5: http://ex.org/mia"),
+        "{message}"
+    );
+}
+
+/// The `sh:sparql` example of `docs/model-and-query/sparql/shacl-validation.md` reports the
+/// person with a negative age, and no other.
+#[test]
+fn the_sparql_constraint_of_the_docs_reports_a_negative_age() {
+    use grafeo_core::graph::rdf::Term;
+
+    let db = setup_validation(
+        r#"INSERT DATA {
+            <http://ex.org/alix> a <http://ex.org/Person> ; <http://ex.org/age> 30 .
+            <http://ex.org/gus> a <http://ex.org/Person> ; <http://ex.org/age> -1 .
+        }"#,
+        r#"INSERT DATA {
+    GRAPH <http://ex.org/shapes> {
+        <http://ex.org/AgeShape> a <http://www.w3.org/ns/shacl#NodeShape> ;
+            <http://www.w3.org/ns/shacl#targetClass> <http://ex.org/Person> ;
+            <http://www.w3.org/ns/shacl#sparql> [
+                <http://www.w3.org/ns/shacl#select> """
+                    SELECT ?age WHERE {
+                        $this <http://ex.org/age> ?age .
+                        FILTER(?age < 0)
+                    }
+                """ ;
+                <http://www.w3.org/ns/shacl#message> "Age must not be negative"
+            ] .
+    }
+}"#,
+    );
+    let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+    let [result] = report.results.as_slice() else {
+        panic!("one result: {report}");
+    };
+    assert_eq!(result.focus_node, Term::iri("http://ex.org/gus"));
+    assert_eq!(result.message.as_deref(), Some("Age must not be negative"));
+}

@@ -1,7 +1,7 @@
 {
   "name": "@grafeo-db/wasm",
   "type": "module",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "WebAssembly bindings for Grafeo - a high-performance embeddable graph database",
   "keywords": [
     "graph",
@@ -31,7 +31,10 @@
     "grafeo_wasm.d.ts",
     "grafeo_wasm_bg.js",
     "grafeo_wasm_bg.wasm",
-    "grafeo_wasm_bg.wasm.d.ts"
+    "grafeo_wasm_bg.wasm.d.ts",
+    "NOTICE",
+    "LICENSE-THIRD-PARTY",
+    "LICENSE-UNICODE"
   ],
   "sideEffects": [
     "./grafeo_wasm.js",

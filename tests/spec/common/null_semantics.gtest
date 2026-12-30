@@ -405,24 +405,21 @@ tests:
       empty: true
     note: "ISO/IEC 39075 16.3: a missing key reads as null, and an equality with null is unknown"
 
-  - name: merge_with_null_key_creates_then_matches
-    statements:
-      - "MERGE (n:Composite {a: null, b: 'x'}) SET n.c = 1"
-      - "MERGE (n:Composite {a: null, b: 'x'}) SET n.c = 2"
-      - "MATCH (n:Composite) RETURN n.b AS b, n.c AS c"
+  - name: a_merge_with_a_null_key_is_an_error
+    setup:
+      - "INSERT (:Composite {b: 'x'})"
+    query: "MERGE (n:Composite {a: null, b: 'x'}) SET n.c = 1"
     expect:
-      rows:
-        - [x, 2]
+      error: "MERGE cannot match on a null: property 'a' of its pattern is null"
 
-  - name: merge_null_key_does_not_match_non_null
+  - name: a_merge_sets_a_null_beside_its_key
     statements:
-      - "INSERT (:MergeNull {a: 'real', b: 'y'})"
-      - "MERGE (n:MergeNull {a: null, b: 'y'}) SET n.c = 99"
-      - "MATCH (n:MergeNull) RETURN n.a AS a, n.b AS b, n.c AS c ORDER BY a"
+      - "MERGE (n:Composite {b: 'x'}) SET n.a = null, n.c = 1"
+      - "MERGE (n:Composite {b: 'x'}) SET n.a = null, n.c = 2"
+      - "MATCH (n:Composite) RETURN n.a AS a, n.b AS b, n.c AS c"
     expect:
       rows:
-        - [null, y, 99]
-        - [real, y, null]
+        - [null, x, 2]
 
   # ---------------------------------------------------------------------------
   # SET += {key: null} removes property

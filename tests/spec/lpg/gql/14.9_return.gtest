@@ -112,3 +112,26 @@ tests:
     expect:
       rows:
         - [2]
+
+  # An item reads the variables of the clause's input, not an alias of the
+  # clause itself (#859)
+  # Reported by Meehai in #859.
+  - name: return_item_reading_an_alias_of_the_same_return_is_undefined
+    query: RETURN 1 AS a, a + 1 AS b
+    expect:
+      error: "Undefined variable"
+
+  - name: return_item_that_is_an_alias_of_the_same_return_is_undefined
+    query: RETURN 1 AS a, a AS b
+    expect:
+      error: "Undefined variable"
+
+  - name: return_item_reading_a_property_alias_of_the_same_return_is_undefined
+    query: "MATCH (p:Person) RETURN p.name AS name, toUpper(name) AS shout"
+    expect:
+      error: "Undefined variable"
+
+  - name: with_item_reading_an_alias_of_the_same_with_is_undefined
+    query: "MATCH (p:Person) WITH p.age AS age, age > 18 AS adult WHERE adult RETURN count(*) AS adults"
+    expect:
+      error: "Undefined variable"

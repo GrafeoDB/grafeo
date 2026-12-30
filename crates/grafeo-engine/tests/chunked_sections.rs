@@ -1224,19 +1224,19 @@ mod crash_during_close {
             .unwrap();
     }
 
-    /// A crash at each point of a `close()` whose checkpoint writes hundreds of
-    /// chunks leaves a file that opens the image before it until the new header
-    /// is written, and the new one from then on, never anything else. A
-    /// checkpoint after the reopen succeeds, and after a crash between the chunks
-    /// and the header it writes into the pages the cut-off image used: the file
-    /// does not grow.
+    /// A crash at each point of a `close()` whose checkpoint writes dozens of
+    /// chunks (so few that it packs no file afterwards) leaves a file that
+    /// opens the image before it until the new header is written, and the new
+    /// one from then on, never anything else. A checkpoint after the reopen
+    /// succeeds, and after a crash between the chunks and the header it writes
+    /// into the pages the cut-off image used: the file does not grow.
     #[test]
     fn a_crash_after_the_chunks_reopens_the_previous_image() {
         let dir = tempfile::tempdir().unwrap();
         let fixture = dir.path().join("fixture.grafeo");
         with_chunk_caps(TINY, || {
             let db = GrafeoDB::with_config(wal_disabled_config(&fixture)).unwrap();
-            add_people(&db, 0, 300);
+            add_people(&db, 0, 40);
             db.close().unwrap();
         });
 
@@ -1256,7 +1256,7 @@ mod crash_during_close {
             );
             let crashed_size = std::fs::metadata(&path).unwrap().len();
 
-            let expected = if point < HEADER_WRITTEN { 300 } else { 600 };
+            let expected = if point < HEADER_WRITTEN { 40 } else { 80 };
             let db = GrafeoDB::with_config(wal_disabled_config(&path)).unwrap();
             assert_eq!(
                 db.node_count().unwrap(),
@@ -1287,7 +1287,7 @@ mod crash_during_close {
         }
     }
 
-    /// Reopens the WAL-less database at `path` in a child process, adds 300
+    /// Reopens the WAL-less database at `path` in a child process, adds 40
     /// Persons and crashes at `crash_point` inside a `close()` with the tiny
     /// caps. Returns whether the close completed.
     fn close_in_child(crash_point: u64, path: &Path) -> bool {
@@ -1314,7 +1314,7 @@ mod crash_during_close {
             return;
         };
         let db = GrafeoDB::with_config(wal_disabled_config(Path::new(&path))).unwrap();
-        add_people(&db, 300, 300);
+        add_people(&db, 40, 40);
         let target = std::panic::AssertUnwindSafe(&db);
         let result = with_chunk_caps(TINY, || {
             with_crash_at(point.parse().unwrap(), move || target.close())

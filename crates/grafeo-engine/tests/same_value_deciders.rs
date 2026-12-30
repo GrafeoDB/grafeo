@@ -201,7 +201,7 @@ fn catalogue_names() -> Vec<&'static str> {
 }
 
 /// Every representative, with its variant's name.
-fn values() -> Vec<(&'static str, Value)> {
+pub(crate) fn values() -> Vec<(&'static str, Value)> {
     catalogue_names()
         .into_iter()
         .filter(|name| !NOT_PARAMETERS.contains(name))

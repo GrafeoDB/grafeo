@@ -385,7 +385,7 @@ impl<'a> Lexer<'a> {
             ':' => {
                 self.advance();
                 // Check if this is a prefixed name starting with just ':'
-                if self.is_pname_char(self.current_char()) {
+                if Self::is_pname_char(self.current_char()) {
                     self.scan_prefixed_name_local()
                 } else {
                     TokenKind::Colon
@@ -654,21 +654,11 @@ impl<'a> Lexer<'a> {
         // Consume ':'
         self.advance();
 
-        // BLANK_NODE_LABEL: a name start or a digit, then name characters. Dots belong to the
-        // label only before more of it: the last one ends the statement.
+        // BLANK_NODE_LABEL: a name start or a digit, then name characters.
         if !self.input[self.position..].starts_with(Self::is_variable_start) {
             return TokenKind::Error;
         }
-        loop {
-            let rest = &self.input[self.position..];
-            let dots = rest.len() - rest.trim_start_matches('.').len();
-            if !rest[dots..].starts_with(is_name_char) {
-                break;
-            }
-            for _ in 0..=dots {
-                self.advance();
-            }
-        }
+        self.scan_name_rest(is_name_char);
 
         TokenKind::BlankNodeLabel
     }
@@ -778,7 +768,7 @@ impl<'a> Lexer<'a> {
 
         while self.position < self.input.len() {
             let ch = self.current_char();
-            if self.is_pname_char(ch) {
+            if Self::is_pname_char(ch) {
                 self.advance();
             } else {
                 break;
@@ -796,32 +786,37 @@ impl<'a> Lexer<'a> {
         self.keyword_or_identifier(text)
     }
 
+    /// The part of a prefixed name behind its first ':', which is read already. It may hold colons.
     fn scan_prefixed_name_local(&mut self) -> TokenKind {
-        // Already consumed the ':'
-        while self.position < self.input.len() {
-            let ch = self.current_char();
-            if self.is_pname_char(ch) || ch == '.' || ch == '-' {
-                // Check that '.' isn't followed by whitespace (end of pattern)
-                if ch == '.' {
-                    let next = self.peek_char();
-                    if next.is_whitespace() || next == '\0' {
-                        break;
-                    }
-                }
-                self.advance();
-            } else {
+        self.scan_name_rest(|ch| Self::is_pname_char(ch) || ch == ':');
+        TokenKind::PrefixedName
+    }
+
+    /// The rest of a name. Dots belong to it only before more of it: the last one ends the
+    /// statement.
+    fn scan_name_rest(&mut self, in_name: fn(char) -> bool) {
+        loop {
+            let rest = &self.input[self.position..];
+            let dots = rest.len() - rest.trim_start_matches('.').len();
+            if !rest[dots..].starts_with(in_name) {
                 break;
             }
+            for _ in 0..=dots {
+                self.advance();
+            }
         }
-        TokenKind::PrefixedName
     }
 
     fn is_pname_start_char(&self, ch: char) -> bool {
         ch.is_ascii_alphabetic() || ch == '_' || ch > '\u{7F}'
     }
 
-    fn is_pname_char(&self, ch: char) -> bool {
-        ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch > '\u{7F}'
+    fn is_pname_char(ch: char) -> bool {
+        ch.is_ascii_alphanumeric()
+            || ch == '_'
+            || ch == '-'
+            // U+1680 is white space and a letter of the name grammar.
+            || (ch > '\u{7F}' && (!ch.is_whitespace() || is_name_char(ch)))
     }
 
     fn keyword_or_identifier(&self, text: &str) -> TokenKind {
@@ -996,6 +991,41 @@ mod tests {
     fn test_prefixed_name() {
         let tokens = lex_all("foaf:name");
         assert_eq!(tokens, vec![TokenKind::PrefixedName, TokenKind::Eof,]);
+    }
+
+    /// A dot ends a prefixed name unless more of the name follows it, whatever stands behind the
+    /// dot, and so does white space outside ASCII. A colon belongs to the name.
+    #[test]
+    fn a_prefixed_name_ends_before_the_dot_of_its_statement() {
+        for (query, name) in [
+            ("ex:o.}", "ex:o"),
+            ("ex:o.", "ex:o"),
+            ("ex:o. }", "ex:o"),
+            ("ex:o.# note", "ex:o"),
+            ("ex:o.<urn:t>", "ex:o"),
+            ("ex:o.?s", "ex:o"),
+            ("ex:o._:b", "ex:o._:b"),
+            ("ex:o..}", "ex:o"),
+            ("ex:o.5}", "ex:o.5"),
+            ("ex:o..a.}", "ex:o..a"),
+            ("ex:o-.}", "ex:o-"),
+            ("ex:\u{e9}.}", "ex:\u{e9}"),
+            ("ex:.}", "ex:"),
+            ("ex:.a.}", "ex:.a"),
+            ("ex:o.\u{a0}}", "ex:o"),
+            ("ex:o\u{a0}}", "ex:o"),
+            ("ex:o\u{3000}}", "ex:o"),
+            ("ex:o\u{1680}}", "ex:o\u{1680}"),
+            (":o.}", ":o"),
+            ("ex:urn:x:1.}", "ex:urn:x:1"),
+            ("ex:a:}", "ex:a:"),
+            (":a:b ", ":a:b"),
+            ("ex:a|:b", "ex:a"),
+        ] {
+            let token = Lexer::new(query).next_token();
+            assert_eq!(token.kind, TokenKind::PrefixedName, "{query}");
+            assert_eq!(token.text, name, "{query}");
+        }
     }
 
     #[test]

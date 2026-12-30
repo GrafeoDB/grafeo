@@ -13,9 +13,11 @@ use std::sync::Arc;
 
 use arcstr::ArcStr;
 use grafeo_common::types::rdf::Term;
-use grafeo_common::types::{Decimal, HashableValue, LogicalType, TemporalComparison, Value};
+use grafeo_common::types::{
+    Decimal, HashableValue, LogicalType, TemporalComparison, Value, counts_by_replica,
+};
 
-use super::value_utils::{EqualAcrossKinds, ValueKinds};
+use super::value_utils::{EqualAcrossKinds, ValueKinds, holds_vector};
 use super::{IdKind, Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::{
     ColumnTypes, DEFAULT_CHUNK_SIZE, DataChunkBuilder, copied_column_types,
@@ -41,8 +43,8 @@ pub enum JoinType {
     /// Anti join: rows from left that have no match in right.
     Anti,
     /// Mark join: every row from left once, with a boolean column after its
-    /// own that says whether it has a match in right (a row with a null key
-    /// has none). An `EXISTS` inside an `OR` reads the column.
+    /// own that says whether it has a match in right. An `EXISTS` inside an
+    /// `OR` reads the column.
     Mark,
 }
 
@@ -71,6 +73,43 @@ pub enum HashKey {
     Node(u64),
     /// An edge, by id, as [`Node`](Self::Node) is a node.
     Edge(u64),
+    /// A number with the kind of its value, for a key that keeps kinds apart
+    /// ([`HashKey::for_row`]).
+    OfKind(KeyKind, i64),
+}
+
+/// The kinds of value [`HashKey::for_row`] writes into a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum KeyKind {
+    /// A float, by its bits.
+    Float64,
+    /// A local datetime.
+    Timestamp,
+    /// A date.
+    Date,
+    /// A time, with its offset if it has one.
+    Time,
+    /// A duration, by its parts.
+    Duration,
+    /// A datetime with its offset.
+    ZonedDatetime,
+    /// A list.
+    List,
+    /// A map.
+    Map,
+    /// A vector.
+    Vector,
+    /// A path.
+    Path,
+    /// A counter that only grows.
+    GCounter,
+    /// A counter that grows and shrinks.
+    OnCounter,
+    /// A decimal, with its scale.
+    Decimal,
+    /// A point.
+    Point,
 }
 
 impl Ord for HashKey {
@@ -102,6 +141,9 @@ impl Ord for HashKey {
             (_, HashKey::Node(_)) => Ordering::Greater,
             (HashKey::Edge(_), _) => Ordering::Less,
             (_, HashKey::Edge(_)) => Ordering::Greater,
+            (HashKey::OfKind(kind, a), HashKey::OfKind(other, b)) => (kind, a).cmp(&(other, b)),
+            (HashKey::OfKind(..), _) => Ordering::Less,
+            (_, HashKey::OfKind(..)) => Ordering::Greater,
             // Equal only for the same term, as `Eq`
             (HashKey::Term(a), HashKey::Term(b)) => grafeo_common::types::sparql_order(a, b),
         }
@@ -206,8 +248,126 @@ impl HashKey {
         }
     }
 
+    /// The key of a value that stands for the row it is in, for a subquery that
+    /// runs once per key: two values share one only when no expression can
+    /// tell them apart. So a null has a key, the kind is part of it (`1`,
+    /// `1.0` and a date), and so are the offset of a time or a datetime, the
+    /// scale of a decimal and the sign of a zero, at any depth.
+    #[must_use]
+    pub fn for_row(value: &Value) -> Self {
+        let bits = |number: f64| HashKey::Int64(number.to_bits().cast_signed());
+        let of = |kind: KeyKind, parts: &mut dyn Iterator<Item = HashKey>| {
+            HashKey::Composite(
+                std::iter::once(HashKey::OfKind(kind, 0))
+                    .chain(parts)
+                    .collect(),
+            )
+        };
+        let counts = |counts: &std::collections::HashMap<String, u64>| {
+            HashKey::Composite(
+                counts_by_replica(counts)
+                    .into_iter()
+                    .flat_map(|(replica, &count)| {
+                        [
+                            HashKey::String(ArcStr::from(replica.as_str())),
+                            HashKey::Int64(count.cast_signed()),
+                        ]
+                    })
+                    .collect(),
+            )
+        };
+        let list = |items: &[Value]| HashKey::Composite(items.iter().map(Self::for_row).collect());
+        match value {
+            // Each has a kind of key of its own.
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int64(_)
+            | Value::String(_)
+            | Value::Bytes(_)
+            | Value::RdfTerm(_)
+            | Value::NodeRef(_)
+            | Value::EdgeRef(_) => Self::from_value(value),
+            Value::Float64(number) => {
+                HashKey::OfKind(KeyKind::Float64, number.to_bits().cast_signed())
+            }
+            Value::Timestamp(at) => HashKey::OfKind(KeyKind::Timestamp, at.as_micros()),
+            Value::Date(date) => HashKey::OfKind(KeyKind::Date, i64::from(date.as_days())),
+            Value::Time(time) => of(
+                KeyKind::Time,
+                &mut [
+                    HashKey::Int64(time.as_nanos().cast_signed()),
+                    time.offset_seconds()
+                        .map_or(HashKey::Null, |offset| HashKey::Int64(i64::from(offset))),
+                ]
+                .into_iter(),
+            ),
+            Value::ZonedDatetime(at) => of(
+                KeyKind::ZonedDatetime,
+                &mut [
+                    HashKey::Int64(at.as_timestamp().as_micros()),
+                    HashKey::Int64(i64::from(at.offset_seconds())),
+                ]
+                .into_iter(),
+            ),
+            Value::Duration(duration) => of(
+                KeyKind::Duration,
+                &mut [duration.months(), duration.days(), duration.nanos()]
+                    .into_iter()
+                    .map(HashKey::Int64),
+            ),
+            Value::Decimal(decimal) => HashKey::Composite(vec![
+                HashKey::OfKind(KeyKind::Decimal, i64::from(decimal.scale())),
+                HashKey::Decimal(*decimal),
+            ]),
+            Value::List(items) => of(KeyKind::List, &mut items.iter().map(Self::for_row)),
+            Value::Map(map) => of(
+                KeyKind::Map,
+                &mut map.iter().flat_map(|(name, value)| {
+                    [
+                        HashKey::String(ArcStr::from(name.as_str())),
+                        Self::for_row(value),
+                    ]
+                }),
+            ),
+            Value::Vector(items) => of(
+                KeyKind::Vector,
+                &mut items
+                    .iter()
+                    .map(|item| HashKey::Int64(i64::from(item.to_bits()))),
+            ),
+            Value::Path { nodes, edges } => {
+                of(KeyKind::Path, &mut [list(nodes), list(edges)].into_iter())
+            }
+            Value::GCounter(total) => of(KeyKind::GCounter, &mut std::iter::once(counts(total))),
+            Value::OnCounter { pos, neg } => of(
+                KeyKind::OnCounter,
+                &mut [counts(pos), counts(neg)].into_iter(),
+            ),
+            Value::Point(point) => of(
+                KeyKind::Point,
+                &mut [
+                    HashKey::Int64(i64::from(point.srid())),
+                    bits(point.x()),
+                    bits(point.y()),
+                    point.z().map_or(HashKey::Null, bits),
+                ]
+                .into_iter(),
+            ),
+            // Its text tells values apart too, and never makes one a null.
+            other => {
+                debug_assert!(false, "a value of a new kind needs a key: {other:?}");
+                HashKey::String(ArcStr::from(format!("{other:?}").as_str()))
+            }
+        }
+    }
+
     /// Creates a hash key from a column value at a given row.
     pub fn from_column(column: &ValueVector, row: usize) -> Option<Self> {
+        Self::of_column(column, row, Self::from_value)
+    }
+
+    /// The key of `row` in `column`, a value by `key`.
+    fn of_column(column: &ValueVector, row: usize, key: impl Fn(&Value) -> Self) -> Option<Self> {
         // A node or edge column keys by kind, as a reference does.
         match column.data_type() {
             LogicalType::Node if !column.is_null(row) => {
@@ -216,15 +376,54 @@ impl HashKey {
             LogicalType::Edge if !column.is_null(row) => {
                 column.get_edge_id(row).map(|id| HashKey::Edge(id.as_u64()))
             }
-            _ => column.get_value(row).map(|v| Self::from_value(&v)),
+            _ => column.get_value(row).map(|v| key(&v)),
         }
+    }
+
+    /// The key of `row` of `chunk` by its `columns`, each value by `key`.
+    fn of_columns(
+        chunk: &DataChunk,
+        row: usize,
+        columns: &[usize],
+        key: impl Fn(&Value) -> Self,
+    ) -> Result<Self, OperatorError> {
+        let of = |column: usize| {
+            chunk
+                .column(column)
+                .map(|values| Self::of_column(values, row, &key).unwrap_or(HashKey::Null))
+                .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))
+        };
+        match columns {
+            [column] => of(*column),
+            columns => {
+                // A `collect` into a `Result` leaves room for four keys.
+                let mut keys = Vec::with_capacity(columns.len());
+                for &column in columns {
+                    keys.push(of(column)?);
+                }
+                Ok(HashKey::Composite(keys))
+            }
+        }
+    }
+
+    /// The key of `row` of `chunk` by the `columns` that stand for it (see
+    /// [`for_row`](Self::for_row)).
+    pub(super) fn of_row(
+        chunk: &DataChunk,
+        row: usize,
+        columns: &[usize],
+    ) -> Result<Self, OperatorError> {
+        Self::of_columns(chunk, row, columns, Self::for_row)
     }
 
     /// The key of `value` for a join on `=` (see
     /// [`HashJoinOperator::with_value_equality_keys`]), or `None` for a value
     /// that is or holds a null at any depth, which `=` finds equal to nothing
-    /// (it is Unknown at best). Values that `=` finds equal have equal keys;
-    /// values it tells apart may share one.
+    /// (it is Unknown at best). Values that `=` finds equal have equal keys,
+    /// except a list of numbers and the vector it equals: a caller that meets
+    /// a vector takes both keys
+    /// [`beside_vectors_in`](Self::for_equality_beside_vectors_in). Values it
+    /// tells apart may share a key.
     #[must_use]
     pub fn for_equality(value: &Value) -> Option<Self> {
         Self::for_equality_in(value, TemporalComparison::default())
@@ -236,6 +435,21 @@ impl HashKey {
     #[must_use]
     pub fn for_equality_in(value: &Value, comparison: TemporalComparison) -> Option<Self> {
         Self::equality_key(value, comparison)
+    }
+
+    /// [`for_equality_in`](Self::for_equality_in) where either value is or
+    /// holds a vector: a list of numbers has the key of the vector it equals.
+    /// Lists whose numbers are the same in 32 bits share it (timestamps a
+    /// minute apart do), so lists keep their own key where no vector is met.
+    #[must_use]
+    pub fn for_equality_beside_vectors_in(
+        value: &Value,
+        comparison: TemporalComparison,
+    ) -> Option<Self> {
+        Self::for_equality_in(
+            value.lists_as_vectors().as_ref().unwrap_or(value),
+            comparison,
+        )
     }
 
     /// The key of a value, by the rules of `=` (`value_utils::equals`); `None`
@@ -349,9 +563,25 @@ impl HashKey {
 enum KeyMatch {
     /// The same value of the same kind ([`HashKey::from_value`]).
     Exact,
-    /// As `=` compares values ([`HashKey::for_equality_in`]), a zoned and a
-    /// local datetime or time as the query's language reads them.
-    ValueEquality(TemporalComparison),
+    /// The same row, as far as an expression can tell ([`HashKey::for_row`]).
+    Row,
+    /// As `=` compares values ([`HashKey::for_equality_in`]).
+    ValueEquality {
+        /// How a zoned and a local datetime or time compare, as the query's language reads them.
+        comparison: TemporalComparison,
+        /// Whether a key met a vector, on either side: lists of numbers then have the key of the
+        /// vector they equal (see [`HashKey::for_equality_beside_vectors_in`]).
+        beside_vectors: bool,
+    },
+}
+
+impl KeyMatch {
+    /// Sets whether keys by value equality are beside vectors; nothing for other keys.
+    fn set_beside_vectors(&mut self, beside: bool) {
+        if let Self::ValueEquality { beside_vectors, .. } = self {
+            *beside_vectors = beside;
+        }
+    }
 }
 
 /// The kind of the value a key column holds in `row`; no kind for a null.
@@ -503,9 +733,8 @@ impl HashJoinOperator {
     /// For a probe side that does not write: an inner join without a build
     /// row to meet ends without reading it.
     #[must_use]
-    pub fn with_value_equality_keys(mut self) -> Self {
-        self.keys = KeyMatch::ValueEquality(TemporalComparison::default());
-        self
+    pub fn with_value_equality_keys(self) -> Self {
+        self.with_value_equality_keys_in(TemporalComparison::default())
     }
 
     /// [`with_value_equality_keys`](Self::with_value_equality_keys), with a
@@ -513,7 +742,18 @@ impl HashJoinOperator {
     /// (the query's language and session time zone).
     #[must_use]
     pub fn with_value_equality_keys_in(mut self, comparison: TemporalComparison) -> Self {
-        self.keys = KeyMatch::ValueEquality(comparison);
+        self.keys = KeyMatch::ValueEquality {
+            comparison,
+            beside_vectors: false,
+        };
+        self
+    }
+
+    /// Matches keys that stand for their row, as the two sides of a subquery that runs once per
+    /// distinct key do (see [`HashKey::for_row`]): a null meets a null.
+    #[must_use]
+    pub fn with_row_keys(mut self) -> Self {
+        self.keys = KeyMatch::Row;
         self
     }
 
@@ -558,24 +798,9 @@ impl HashJoinOperator {
             }
 
             // Add each row to the hash table
-            for row in chunk.selected_indices() {
-                let key = self.extract_key(&chunk, row, &self.build_keys)?;
-
-                // Skip null keys for inner/semi/anti joins
-                if matches!(key, HashKey::Null)
-                    && !matches!(
-                        self.join_type,
-                        JoinType::Left | JoinType::Right | JoinType::Full
-                    )
-                {
-                    continue;
-                }
-
-                self.hash_table
-                    .entry(key)
-                    .or_default()
-                    .push((chunk_idx, row));
-            }
+            let mut table = std::mem::take(&mut self.hash_table);
+            let met_vector = !self.file_rows(&mut table, &chunk, chunk_idx)?;
+            self.hash_table = table;
 
             // The build chunk, its table entries and what their keys hold on
             // the heap, against the statement's memory: a chunk at a time, a
@@ -590,10 +815,58 @@ impl HashJoinOperator {
             })?;
             self.build_types.add(&chunk);
             self.build_chunks.push(chunk);
+            if met_vector {
+                self.keys.set_beside_vectors(true);
+                let table = std::mem::take(&mut self.hash_table);
+                self.hash_table = self.filed_again(table)?;
+            }
         }
 
         self.build_complete = true;
         Ok(())
+    }
+
+    /// Files the rows of build chunk `chunk_idx` in `table` by their keys. `false` at the first
+    /// vector in a key, unless keys are [beside vectors](KeyMatch::ValueEquality) already: every row
+    /// then has to be [filed again](Self::filed_again).
+    fn file_rows(
+        &self,
+        table: &mut HashMap<HashKey, Vec<(usize, usize)>>,
+        chunk: &DataChunk,
+        chunk_idx: usize,
+    ) -> Result<bool, OperatorError> {
+        for row in chunk.selected_indices() {
+            let Some(key) = self.extract_key(chunk, row, &self.build_keys)? else {
+                return Ok(false);
+            };
+
+            // Skip null keys for inner/semi/anti joins
+            if matches!(key, HashKey::Null)
+                && self.keys != KeyMatch::Row
+                && !matches!(
+                    self.join_type,
+                    JoinType::Left | JoinType::Right | JoinType::Full
+                )
+            {
+                continue;
+            }
+
+            table.entry(key).or_default().push((chunk_idx, row));
+        }
+        Ok(true)
+    }
+
+    /// `table` with every build row read so far under its key beside vectors, once per join.
+    fn filed_again(
+        &self,
+        mut table: HashMap<HashKey, Vec<(usize, usize)>>,
+    ) -> Result<HashMap<HashKey, Vec<(usize, usize)>>, OperatorError> {
+        table.clear();
+        for (chunk_idx, chunk) in self.build_chunks.iter().enumerate() {
+            crate::execution::deadline::check()?;
+            self.file_rows(&mut table, chunk, chunk_idx)?;
+        }
+        Ok(table)
     }
 
     /// The column types of the rows joined from `probe_chunk`: its own, then
@@ -639,51 +912,59 @@ impl HashJoinOperator {
     }
 
     /// Extracts a hash key from a chunk row. With value-equality keys, a row
-    /// with NULL in a key column has the key `Null`, which meets no row.
+    /// with NULL in a key column has the key `Null`, which meets no row, and
+    /// the first one with a vector has no key: the build side has to be
+    /// [filed again](Self::filed_again) first.
     fn extract_key(
         &self,
         chunk: &DataChunk,
         row: usize,
         key_columns: &[usize],
-    ) -> Result<HashKey, OperatorError> {
-        if let KeyMatch::ValueEquality(comparison) = self.keys {
+    ) -> Result<Option<HashKey>, OperatorError> {
+        if let KeyMatch::ValueEquality {
+            comparison,
+            beside_vectors,
+        } = self.keys
+        {
             let mut keys = Vec::with_capacity(key_columns.len());
             for &column in key_columns {
                 let value = chunk
                     .column(column)
                     .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))?
                     .kept_value(row);
-                match value
-                    .as_ref()
-                    .and_then(|value| HashKey::for_equality_in(value, comparison))
-                {
+                let Some(value) = value else {
+                    return Ok(Some(HashKey::Null));
+                };
+                let key = if beside_vectors {
+                    HashKey::for_equality_beside_vectors_in(&value, comparison)
+                } else if holds_vector(&value) {
+                    return Ok(None);
+                } else {
+                    HashKey::for_equality_in(&value, comparison)
+                };
+                match key {
                     Some(key) => keys.push(key),
-                    None => return Ok(HashKey::Null),
+                    None => return Ok(Some(HashKey::Null)),
                 }
             }
-            return Ok(if keys.len() == 1 {
+            return Ok(Some(if keys.len() == 1 {
                 keys.swap_remove(0)
             } else {
                 HashKey::Composite(keys)
-            });
+            }));
         }
-        if key_columns.len() == 1 {
-            let col = chunk.column(key_columns[0]).ok_or_else(|| {
-                OperatorError::ColumnNotFound(format!("column {}", key_columns[0]))
-            })?;
-            Ok(HashKey::from_column(col, row).unwrap_or(HashKey::Null))
+        let key = if self.keys == KeyMatch::Row {
+            HashKey::of_row(chunk, row, key_columns)?
+        } else if let &[column] = key_columns {
+            // Most joins have one key column: read without the steps of `of_columns`.
+            let values = chunk
+                .column(column)
+                .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))?;
+            HashKey::from_column(values, row).unwrap_or(HashKey::Null)
         } else {
-            let keys: Vec<HashKey> = key_columns
-                .iter()
-                .map(|&col_idx| {
-                    chunk
-                        .column(col_idx)
-                        .and_then(|col| HashKey::from_column(col, row))
-                        .unwrap_or(HashKey::Null)
-                })
-                .collect();
-            Ok(HashKey::Composite(keys))
-        }
+            HashKey::of_columns(chunk, row, key_columns, HashKey::from_value)?
+        };
+        Ok(Some(key))
     }
 
     /// Whether `=` raises for a key of this probe row and one of the build side (see
@@ -694,7 +975,7 @@ impl HashJoinOperator {
             .zip(&self.probe_keys)
             .any(|(held, &column)| {
                 let kind = key_kind(chunk, column, row);
-                kind != ValueKinds::default() && !held.within(kind)
+                kind != ValueKinds::default() && !held.within(kind.comparable())
             })
     }
 
@@ -704,7 +985,7 @@ impl HashJoinOperator {
     /// a pattern that starts from it refuses (see [`super::node_at`]). A null
     /// matches nothing, as any null key. Keys by value equality are no pattern's.
     fn check_probe_elements(&self, chunk: &DataChunk) -> Result<(), OperatorError> {
-        if self.keys != KeyMatch::Exact {
+        if matches!(self.keys, KeyMatch::ValueEquality { .. }) {
             return Ok(());
         }
         for (&probe, &build) in self.probe_keys.iter().zip(&self.build_keys) {
@@ -903,7 +1184,7 @@ impl Operator for HashJoinOperator {
         if !self.build_complete {
             self.build_hash_table()?;
         }
-        if matches!(self.keys, KeyMatch::ValueEquality(_))
+        if matches!(self.keys, KeyMatch::ValueEquality { .. })
             && self.join_type == JoinType::Inner
             && self.hash_table.is_empty()
             && self
@@ -955,7 +1236,16 @@ impl Operator for HashJoinOperator {
                     if self.residual.is_some() {
                         crate::execution::deadline::check()?;
                     }
-                    let key = self.extract_key(probe_chunk, probe_row, &self.probe_keys)?;
+                    let key = match self.extract_key(probe_chunk, probe_row, &self.probe_keys)? {
+                        Some(key) => key,
+                        None => {
+                            self.keys.set_beside_vectors(true);
+                            let table = std::mem::take(&mut self.hash_table);
+                            self.hash_table = self.filed_again(table)?;
+                            self.extract_key(probe_chunk, probe_row, &self.probe_keys)?
+                                .unwrap_or(HashKey::Null)
+                        }
+                    };
                     let every_row: Vec<(usize, usize)>;
                     // A NULL value-equality key meets nothing, not even the
                     // NULL keys an outer join keeps on the build side.
@@ -969,7 +1259,7 @@ impl Operator for HashJoinOperator {
                             })
                             .collect();
                         Some(&every_row)
-                    } else if matches!(self.keys, KeyMatch::ValueEquality(_))
+                    } else if matches!(self.keys, KeyMatch::ValueEquality { .. })
                         && key == HashKey::Null
                     {
                         None
@@ -1143,6 +1433,7 @@ impl Operator for HashJoinOperator {
         self.probe_types = ColumnTypes::default();
         self.build_types = ColumnTypes::default();
         self.hash_table.clear();
+        self.keys.set_beside_vectors(false);
         self.build_chunks.clear();
         self.build_complete = false;
         if let ProbeInput::ReadFirst(read) = &mut self.probe_input {
@@ -1784,6 +2075,20 @@ mod tests {
         builder.finish()
     }
 
+    /// A join keeps the key of every build row, so a key has no room to spare.
+    #[test]
+    fn a_key_of_several_columns_takes_no_more_room_than_its_columns() {
+        let chunk = create_int_chunk(&[7]);
+        for columns in [&[0, 0][..], &[0, 0, 0], &[0; 5]] {
+            let HashKey::Composite(keys) = HashKey::of_row(&chunk, 0, columns).unwrap() else {
+                panic!("{columns:?}: a key of several columns");
+            };
+            assert_eq!(keys, vec![HashKey::Int64(7); columns.len()]);
+            assert_eq!(keys.capacity(), columns.len());
+        }
+        assert!(HashKey::of_row(&chunk, 0, &[0, 1]).is_err());
+    }
+
     #[test]
     fn test_hash_join_inner() {
         // Left: [1, 2, 3, 4]
@@ -2168,6 +2473,58 @@ mod tests {
         assert_eq!(join(JoinType::Anti, Value::Null).unwrap(), 1);
     }
 
+    /// A null in the one key column matches nothing on either side, and a key column that a
+    /// side does not have is an error.
+    #[test]
+    fn a_join_on_one_column_with_nulls_or_without_the_column() {
+        let join = |join_type, probe_key, build_key| {
+            let side = |values: [Value; 3]| {
+                let mut rows = DataChunkBuilder::new(&[LogicalType::Any]);
+                for value in values {
+                    rows.column_mut(0).unwrap().push_value(value);
+                    rows.advance_row();
+                }
+                Box::new(MockOperator::new(vec![rows.finish()]))
+            };
+            let columns = if matches!(join_type, JoinType::Semi | JoinType::Anti) {
+                1
+            } else {
+                2
+            };
+            let mut join = HashJoinOperator::new(
+                side([Value::Int64(1), Value::Null, Value::Int64(2)]),
+                side([Value::Null, Value::Int64(1), Value::Null]),
+                vec![probe_key],
+                vec![build_key],
+                join_type,
+                vec![LogicalType::Any; columns],
+            );
+            let mut rows = Vec::new();
+            while let Some(chunk) = join.next()? {
+                for row in chunk.selected_indices() {
+                    let value = |column| chunk.column(column).unwrap().get_value(row).unwrap();
+                    rows.push((0..columns).map(value).collect::<Vec<_>>());
+                }
+            }
+            Ok::<_, OperatorError>(rows)
+        };
+        let (one, two, null) = (Value::Int64(1), Value::Int64(2), Value::Null);
+        for (join_type, expected) in [
+            (JoinType::Inner, vec![vec![one.clone(); 2]]),
+            (JoinType::Semi, vec![vec![one]]),
+            (JoinType::Anti, vec![vec![null], vec![two]]),
+        ] {
+            assert_eq!(join(join_type, 0, 0).unwrap(), expected, "{join_type:?}");
+            for (probe_key, build_key) in [(3, 0), (0, 3)] {
+                let error = join(join_type, probe_key, build_key).unwrap_err();
+                assert!(
+                    matches!(&error, OperatorError::ColumnNotFound(column) if column == "column 3"),
+                    "{join_type:?}: {error}"
+                );
+            }
+        }
+    }
+
     /// A semi-join returns its probe rows in their own types.
     #[test]
     fn a_semi_join_keeps_the_probe_types() {
@@ -2344,6 +2701,103 @@ mod tests {
             key(Term::iri("http://example.org/a")).cmp(&key(Term::iri("http://example.org/b"))),
             Ordering::Less
         );
+    }
+
+    /// Each of these values gives some expression another answer than every
+    /// other, so none may share a key that stands for its row.
+    #[test]
+    fn values_an_expression_tells_apart_have_different_row_keys() {
+        use grafeo_common::types::{Date, Decimal, Duration, Time, Timestamp, ZonedDatetime};
+
+        let time = |hour| Time::from_hms(hour, 0, 0).unwrap();
+        let noon = Timestamp::from_micros(43_200_000_000);
+        let list = |items: Vec<Value>| Value::List(items.into());
+        let map = |items: Vec<(&str, Value)>| {
+            Value::Map(Arc::new(
+                items
+                    .into_iter()
+                    .map(|(name, value)| (name.into(), value))
+                    .collect(),
+            ))
+        };
+        let counter = |of: &[(&str, u64)]| {
+            Arc::new(
+                of.iter()
+                    .map(|&(name, count)| (name.to_string(), count))
+                    .collect(),
+            )
+        };
+        let plain = vec![
+            Value::Null,
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int64(0),
+            Value::Int64(1),
+            Value::Float64(0.0),
+            Value::Float64(-0.0),
+            Value::Float64(1.0),
+            Value::Float64(f64::NAN),
+            Value::Int64(1.0_f64.to_bits().cast_signed()),
+            Value::String("".into()),
+            Value::String("1".into()),
+            Value::Bytes(b"1".to_vec().into()),
+            Value::Timestamp(Timestamp::from_micros(1)),
+            Value::Timestamp(noon),
+            Value::Date(Date::from_days(1)),
+            Value::Time(time(12)),
+            Value::Time(time(12).with_offset(0)),
+            Value::Time(time(12).with_offset(7_200)),
+            Value::Time(time(10).with_offset(0)),
+            Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(noon, 0)),
+            Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(noon, 7_200)),
+            Value::Duration(Duration::from_days(1)),
+            Value::Duration(Duration::from_nanos(86_400_000_000_000)),
+            Value::Decimal(Decimal::parse("1.5").unwrap()),
+            Value::Decimal(Decimal::parse("1.50").unwrap()),
+            Value::NodeRef(NodeId::new(1)),
+            Value::EdgeRef(EdgeId::new(1)),
+            Value::Vector(vec![1.0_f32].into()),
+            Value::GCounter(counter(&[("a", 1)])),
+            Value::GCounter(counter(&[("b", 1)])),
+            Value::OnCounter {
+                pos: counter(&[("a", 1)]),
+                neg: counter(&[]),
+            },
+            Value::OnCounter {
+                pos: counter(&[]),
+                neg: counter(&[("a", 1)]),
+            },
+            Value::Path {
+                nodes: vec![Value::NodeRef(NodeId::new(1))].into(),
+                edges: vec![].into(),
+            },
+            Value::Path {
+                nodes: vec![].into(),
+                edges: vec![Value::NodeRef(NodeId::new(1))].into(),
+            },
+            list(vec![]),
+            map(vec![]),
+            list(vec![Value::String("a".into()), Value::Int64(1)]),
+            map(vec![("a", Value::Int64(1))]),
+            map(vec![("a", Value::Null)]),
+        ];
+        let nested = plain.iter().map(|value| list(vec![value.clone()]));
+        let twice = plain.iter().map(|value| map(vec![("b", value.clone())]));
+        let values: Vec<Value> = plain.iter().cloned().chain(nested).chain(twice).collect();
+        let keys: Vec<HashKey> = values.iter().map(HashKey::for_row).collect();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(
+                *key,
+                HashKey::for_row(&values[i].clone()),
+                "{:?}",
+                values[i]
+            );
+            for (j, other) in keys.iter().enumerate().skip(i + 1) {
+                assert_ne!(key, other, "{:?} and {:?}", values[i], values[j]);
+                assert_eq!(key.cmp(other), other.cmp(key).reverse());
+                assert_ne!(key.cmp(other), Ordering::Equal);
+            }
+        }
     }
 
     /// A decimal key is its value, apart from integers and floats: `1.50`
@@ -2688,6 +3142,17 @@ mod tests {
                 Value::Vector(vec![0.0_f32].into()),
                 Value::Vector(vec![-0.0_f32].into()),
                 Value::Vector(vec![1.0_f32].into()),
+                Value::Vector(Vec::<f32>::new().into()),
+                Value::Vector(vec![0.1_f32, 0.2].into()),
+                list(vec![Value::Float64(0.0)]),
+                list(vec![Value::Float64(0.1), Value::Float64(0.2)]),
+                list(vec![Value::Float64(0.1_f32.into()), Value::Float64(0.2)]),
+                list(vec![Value::Float64(0.1), Value::from("0.2")]),
+                // Above 2^53, where an integer reaches `f32` by way of its float.
+                list(vec![Value::Int64((1 << 60) + (1 << 36) + 1)]),
+                list(vec![Value::Float64(((1_i64 << 60) + (1 << 36)) as f64)]),
+                map("a", list(vec![Value::Float64(0.1)])),
+                map("a", Value::Vector(vec![0.1_f32].into())),
                 Value::Path {
                     nodes: vec![Value::Int64(1), Value::Float64(2.0)].into(),
                     edges: vec![Value::Int64(3)].into(),
@@ -2717,17 +3182,36 @@ mod tests {
             predicate.eval_at(&chunk, 0).unwrap() == Some(Value::Bool(true))
         }
 
+        fn beside_vectors(value: &Value) -> Option<HashKey> {
+            HashKey::for_equality_beside_vectors_in(value, TemporalComparison::default())
+        }
+
+        /// Timestamps in milliseconds that are one number in 32 bits: a list of each keeps its own
+        /// key, or a join of lists would compare every one with every other.
+        #[test]
+        fn lists_of_large_numbers_have_keys_of_their_own() {
+            let at = |n: i64| list(vec![Value::Int64(1_766_500_000_000 + n), Value::Int64(7)]);
+            let keys: std::collections::HashSet<_> = (0..1_000)
+                .map(|n| HashKey::for_equality(&at(n)).unwrap())
+                .collect();
+            assert_eq!(keys.len(), 1_000);
+            assert_eq!(beside_vectors(&at(0)), beside_vectors(&at(1)));
+        }
+
         #[test]
         fn values_that_compare_equal_have_equal_keys() {
             let values = values();
             for a in &values {
                 for b in &values {
                     if equal(a, b) {
-                        assert_eq!(
-                            HashKey::for_equality(a),
-                            HashKey::for_equality(b),
-                            "{a:?} = {b:?}"
-                        );
+                        if !holds_vector(a) && !holds_vector(b) {
+                            assert_eq!(
+                                HashKey::for_equality(a),
+                                HashKey::for_equality(b),
+                                "{a:?} = {b:?}"
+                            );
+                        }
+                        assert_eq!(beside_vectors(a), beside_vectors(b), "{a:?} = {b:?}");
                     }
                 }
             }
@@ -2758,6 +3242,15 @@ mod tests {
                     Value::Vector(vec![0.0_f32].into()),
                     Value::Vector(vec![-0.0_f32].into()),
                 ),
+                // A vector equals the list it would be stored for, also inside a map.
+                (
+                    list(vec![Value::Float64(0.1), Value::Int64(2)]),
+                    Value::Vector(vec![0.1_f32, 2.0].into()),
+                ),
+                (
+                    map("a", Value::Vector(vec![0.1_f32].into())),
+                    map("a", list(vec![Value::Float64(0.1)])),
+                ),
             ];
             for (a, b) in pairs {
                 assert!(equal(&a, &b), "{a:?} = {b:?}");
@@ -2779,6 +3272,19 @@ mod tests {
                     list(vec![Value::Float64(1.0), Value::Null]),
                 ),
                 (list(vec![Value::from("1")]), list(vec![Value::Int64(1)])),
+                // Two lists compare as themselves, whatever vector both would be.
+                (
+                    list(vec![Value::Float64(0.1)]),
+                    list(vec![Value::Float64(0.1_f32.into())]),
+                ),
+                (
+                    list(vec![Value::Float64(0.1), Value::Null]),
+                    Value::Vector(vec![0.1_f32, 0.0].into()),
+                ),
+                (
+                    list(vec![Value::Float64(0.1)]),
+                    Value::Vector(vec![0.1_f32, 0.2].into()),
+                ),
                 (Value::from("5.0"), Value::Int64(5)),
                 (Value::Int64(two_to_53), Value::Int64(two_to_53 + 1)),
                 (
@@ -2885,6 +3391,120 @@ mod tests {
                 }
             }
             pairs
+        }
+
+        /// The rows an inner join of the chunks `probe` with the chunks `build` pairs, by their
+        /// places on each side, sorted.
+        fn paired_rows(probe: &[Vec<Value>], build: &[Vec<Value>]) -> Vec<(i64, i64)> {
+            let side = |chunks: &[Vec<Value>]| {
+                let mut place = 0;
+                let chunks = chunks
+                    .iter()
+                    .map(|values| {
+                        let mut builder =
+                            DataChunkBuilder::new(&[LogicalType::Any, LogicalType::Int64]);
+                        for value in values {
+                            builder.column_mut(0).unwrap().push_value(value.clone());
+                            builder
+                                .column_mut(1)
+                                .unwrap()
+                                .push_value(Value::Int64(place));
+                            builder.advance_row();
+                            place += 1;
+                        }
+                        builder.finish()
+                    })
+                    .collect();
+                Box::new(MockOperator::new(chunks))
+            };
+            let mut join = HashJoinOperator::new(
+                side(probe),
+                side(build),
+                vec![0],
+                vec![0],
+                JoinType::Inner,
+                vec![
+                    LogicalType::Any,
+                    LogicalType::Int64,
+                    LogicalType::Any,
+                    LogicalType::Int64,
+                ],
+            )
+            .with_value_equality_keys();
+            let mut pairs = Vec::new();
+            while let Some(chunk) = join.next().unwrap() {
+                for row in chunk.selected_indices() {
+                    let place = |column: usize| {
+                        let value = chunk.column(column).unwrap().get_value(row).unwrap();
+                        value.as_int64().unwrap()
+                    };
+                    pairs.push((place(1), place(3)));
+                }
+            }
+            pairs.sort_unstable();
+            pairs
+        }
+
+        /// A list meets the vector it equals wherever the first vector is: on either side, in a
+        /// later chunk, and inside a map or a list. The rows read before it are found too.
+        #[test]
+        fn a_join_pairs_lists_with_vectors_wherever_the_first_vector_is() {
+            let numbers = || list(vec![Value::Float64(0.1), Value::Int64(2)]);
+            let vector = || Value::Vector(vec![0.1_f32, 2.0].into());
+            let other = || list(vec![Value::Float64(0.5)]);
+            let forms: [(&str, fn(Value) -> Value); 3] = [
+                ("as it is", |value| value),
+                ("in a map", |value| map("a", value)),
+                ("in a list", |value| list(vec![value, Value::from("x")])),
+            ];
+            for (what, form) in forms {
+                let of = |chunks: &[&[Value]]| -> Vec<Vec<Value>> {
+                    let chunk = |values: &&[Value]| values.iter().cloned().map(form).collect();
+                    chunks.iter().map(chunk).collect()
+                };
+                let lists = of(&[&[numbers(), other()], &[numbers()]]);
+                let late = of(&[&[numbers(), other()], &[other(), vector()], &[numbers()]]);
+                let vectors = of(&[&[vector()], &[vector()]]);
+                assert_eq!(
+                    paired_rows(&lists, &vectors),
+                    [(0, 0), (0, 1), (2, 0), (2, 1)],
+                    "{what}: vectors on the build side"
+                );
+                assert_eq!(
+                    paired_rows(&vectors, &lists),
+                    [(0, 0), (0, 2), (1, 0), (1, 2)],
+                    "{what}: vectors on the probe side"
+                );
+                // The other lists meet each other, before and after the vector.
+                assert_eq!(
+                    paired_rows(&lists, &late),
+                    [
+                        (0, 0),
+                        (0, 3),
+                        (0, 4),
+                        (1, 1),
+                        (1, 2),
+                        (2, 0),
+                        (2, 3),
+                        (2, 4)
+                    ],
+                    "{what}: a vector in the second build chunk"
+                );
+                assert_eq!(
+                    paired_rows(&late, &lists),
+                    [
+                        (0, 0),
+                        (0, 2),
+                        (1, 1),
+                        (2, 1),
+                        (3, 0),
+                        (3, 2),
+                        (4, 0),
+                        (4, 2)
+                    ],
+                    "{what}: a vector in the second probe chunk"
+                );
+            }
         }
 
         /// 5 meets 5.0 and no string, '5' and '5.0' included (GA04): the keys

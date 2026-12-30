@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use super::{Timestamp, Value};
+use super::{Timestamp, Value, map_of_entries};
 
 /// How `=`, `<` and the other comparisons read a zoned value (a ZONED
 /// DATETIME, or a time with an offset) against a local one of the same kind
@@ -101,11 +101,11 @@ impl TemporalComparison {
                 {
                     return Cow::Borrowed(value);
                 }
-                Cow::Owned(Value::Map(std::sync::Arc::new(
+                Cow::Owned(Value::Map(std::sync::Arc::new(map_of_entries(
                     map.iter()
                         .map(|(key, item)| (key.clone(), self.normalize(item).into_owned()))
                         .collect(),
-                )))
+                ))))
             }
             Value::Path { nodes, edges } => {
                 match (self.normalize_all(nodes), self.normalize_all(edges)) {

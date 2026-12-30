@@ -1801,11 +1801,18 @@ mod tests {
         let state = GroupState {
             key_values: vec![Value::Int64(1)],
             accumulators: vec![AggregateState::PercentileDisc {
-                values: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+                values: vec![
+                    Value::Int64((1 << 53) + 1),
+                    Value::Float64(1.5),
+                    Value::Decimal(
+                        grafeo_common::types::Decimal::parse("9007199254740995.5").unwrap(),
+                    ),
+                ],
                 percentile: 0.5,
             }],
         };
         let expected = state.accumulators[0].finalize().unwrap();
+        assert_eq!(expected, Value::Int64((1 << 53) + 1));
         let mut buf = Vec::new();
         serialize_group_state(&state, &mut buf).unwrap();
         let restored = deserialize_group_state(&mut &buf[..]).unwrap();
@@ -2335,6 +2342,7 @@ mod tests {
             AggregateFunction::Variance,
             AggregateFunction::VariancePop,
             AggregateFunction::PercentileDisc,
+            AggregateFunction::GqlPercentileDisc,
             AggregateFunction::PercentileCont,
             AggregateFunction::GroupConcat,
             AggregateFunction::Sample,
@@ -2540,8 +2548,10 @@ mod tests {
     #[cfg(feature = "spill")]
     fn spill_percentile_and_separator_configuration_resumes() {
         for (function, distinct, expected) in [
+            (AggregateFunction::PercentileDisc, false, Value::Int64(2)),
+            // Position 1 + 0.25 * 3, cut off
             (
-                AggregateFunction::PercentileDisc,
+                AggregateFunction::GqlPercentileDisc,
                 false,
                 Value::Float64(2.0),
             ),

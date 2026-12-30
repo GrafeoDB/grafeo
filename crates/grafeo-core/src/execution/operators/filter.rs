@@ -13,8 +13,10 @@ use crate::graph::GraphStore;
 use crate::graph::lpg::{Edge, Node};
 use grafeo_common::types::{
     Decimal, DecimalError, EdgeId, HashableValue, LogicalType, NodeId, PropertyDataType,
-    PropertyKey, PropertyMap, ReadView, StatementLanguage, TemporalComparison, Value, ValueType,
+    PropertyKey, PropertyMap, ReadView, STAR, StatementLanguage, TemporalComparison, Value,
+    ValueType, map_of_entries,
 };
+use grafeo_common::utils::error::QueryErrorKind;
 use grafeo_common::utils::hash::FxHashMap;
 use grafeo_common::utils::warning::{Warning, WarningSink};
 #[cfg(feature = "regex")]
@@ -28,141 +30,20 @@ use regex_lite as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+#[cfg(feature = "cypher-temporal")]
+mod cypher_temporal;
 #[cfg(feature = "spatial")]
 mod spatial;
 
-/// Extracts a required integer field from a temporal constructor map.
-///
-/// Returns `Some(value)` when the key is present and holds a valid integer
-/// (or a finite float that can be truncated to i64). Returns `None` when
-/// the key is absent. Rejects non-finite floats (NaN, Infinity) by
-/// returning `Some(None)` through `map_int_checked`, which lets callers
-/// distinguish "missing" from "invalid".
-/// The LOCAL DATETIME a text names: a date (at midnight) or a date and a
-/// time; a time with an offset gives its instant.
-fn local_datetime_of_text(text: &str) -> Option<grafeo_common::types::Timestamp> {
-    use grafeo_common::types::{Date, Time};
+/// The instant a text names: a date (at midnight) or a date and a time, at
+/// its offset or +00:00.
+fn instant_of_text(text: &str) -> Option<grafeo_common::types::Timestamp> {
+    use grafeo_common::types::{Date, Time, Timestamp};
     if let Some(date) = Date::parse(text) {
-        return timestamp_of(date, Time::default());
+        return Timestamp::checked_from_date_time(date, Time::default());
     }
-    let (date, time) = text.split_once('T')?;
-    timestamp_of(Date::parse(date)?, Time::parse(time)?)
-}
-
-/// A date and a time as a timestamp, which counts microseconds in an `i64`:
-/// `None` for a date more than about 292,000 years from 1970.
-fn timestamp_of(
-    date: grafeo_common::types::Date,
-    time: grafeo_common::types::Time,
-) -> Option<grafeo_common::types::Timestamp> {
-    // The days of `i64::MAX` microseconds, less one for the time of day and
-    // its offset.
-    const MAX_DAYS: i64 = i64::MAX / 86_400_000_000 - 1;
-    (i64::from(date.as_days()).abs() <= MAX_DAYS)
-        .then(|| grafeo_common::types::Timestamp::from_date_time(date, time))
-}
-
-/// The time of day a temporal map names: `{hour, minute, second}` and the
-/// sub-second fields `millisecond`, `microsecond` and `nanosecond`, each 0
-/// when not given. `None` for a field that is no integer, and an error for
-/// one outside its range (see [`temporal::time_of_fields`]).
-fn time_of_map(
-    m: &BTreeMap<PropertyKey, Value>,
-) -> Option<Result<grafeo_common::types::Time, OperatorError>> {
-    let given = |key: &str| match map_int_checked(m, key) {
-        MapIntResult::Absent => Some(None),
-        MapIntResult::Valid(number) => Some(Some(number)),
-        MapIntResult::Invalid => None,
-    };
-    let fields = temporal::time_of_fields(
-        map_int_or(m, "hour", 0)?,
-        map_int_or(m, "minute", 0)?,
-        map_int_or(m, "second", 0)?,
-        [
-            given("millisecond")?,
-            given("microsecond")?,
-            given("nanosecond")?,
-        ],
-    );
-    Some(match fields {
-        Ok(nanos) => Ok(grafeo_common::types::Time::from_nanos(
-            u64::try_from(nanos).ok()?,
-        )?),
-        Err(error) => Err(error),
-    })
-}
-
-/// The LOCAL DATETIME a map names: `{epochMillis: n}` and `{epochSeconds: n,
-/// nanosecond: m}` the instant that long after 1970-01-01T00:00:00Z, and
-/// `{year, month, day}` with the fields of [`time_of_map`] that date and
-/// time. `None` for a field that is no integer, and an error for one outside
-/// its range.
-fn local_datetime_of_map(
-    m: &BTreeMap<PropertyKey, Value>,
-) -> Option<Result<grafeo_common::types::Timestamp, OperatorError>> {
-    use grafeo_common::types::Timestamp;
-    if m.contains_key(&PropertyKey::from("epochMillis")) {
-        let micros = map_int(m, "epochMillis")?.checked_mul(1_000)?;
-        return Some(Ok(Timestamp::from_micros(micros)));
-    }
-    if m.contains_key(&PropertyKey::from("epochSeconds")) {
-        let nanosecond = map_int_or(m, "nanosecond", 0)?;
-        if !(0..=999_999_999).contains(&nanosecond) {
-            return Some(Err(OperatorError::datetime_field_overflow(
-                "nanosecond",
-                nanosecond,
-                0,
-                999_999_999,
-            )));
-        }
-        let micros = map_int(m, "epochSeconds")?
-            .checked_mul(1_000_000)?
-            .checked_add(nanosecond.div_euclid(1_000))?;
-        return Some(Ok(Timestamp::from_micros(micros)));
-    }
-    let date = temporal::date_of_fields(
-        temporal::Kind::LocalDatetime,
-        map_int(m, "year")?,
-        map_int_or(m, "month", 1)?,
-        map_int_or(m, "day", 1)?,
-    );
-    let date = match date {
-        Ok(date) => date,
-        Err(error) => return Some(Err(error)),
-    };
-    match time_of_map(m)? {
-        Ok(time) => timestamp_of(date, time).map(Ok),
-        Err(error) => Some(Err(error)),
-    }
-}
-
-/// The ZONED DATETIME a map names: as [`local_datetime_of_map`], in the
-/// offset its `timezone` gives (`'+01:00'`, `'Z'`), +00:00 without one. An
-/// epoch map names an instant, which the offset does not move.
-fn zoned_datetime_of_map(
-    m: &BTreeMap<PropertyKey, Value>,
-) -> Option<Result<grafeo_common::types::ZonedDatetime, OperatorError>> {
-    use grafeo_common::types::{Timestamp, ZonedDatetime};
-    let local = match local_datetime_of_map(m)? {
-        Ok(local) => local,
-        Err(error) => return Some(Err(error)),
-    };
-    let offset = match m.get(&PropertyKey::from("timezone")) {
-        None => 0,
-        Some(Value::String(zone)) => temporal::offset_of_zone(zone)?,
-        Some(_) => return None,
-    };
-    let epoch = m.contains_key(&PropertyKey::from("epochMillis"))
-        || m.contains_key(&PropertyKey::from("epochSeconds"));
-    let utc_micros = if epoch {
-        local.as_micros()
-    } else {
-        local.as_micros() - i64::from(offset) * 1_000_000
-    };
-    Some(Ok(ZonedDatetime::from_timestamp_offset(
-        Timestamp::from_micros(utc_micros),
-        offset,
-    )))
+    let (date, time) = text.split_once(['T', 't'])?;
+    Timestamp::checked_from_date_time(Date::parse(date)?, Time::parse(time)?)
 }
 
 /// The node a node record names: the `_id` of a map that has `_labels`, as
@@ -182,54 +63,21 @@ fn node_record_id(value: &Value) -> Option<NodeId> {
     }
 }
 
-fn map_int(m: &BTreeMap<PropertyKey, Value>, key: &str) -> Option<i64> {
-    match map_int_checked(m, key) {
-        MapIntResult::Absent => None,
-        MapIntResult::Valid(v) => Some(v),
-        // Invalid floats (NaN, Infinity): treat as missing so callers
-        // that use map_int for required fields will fail with None.
-        MapIntResult::Invalid => None,
-    }
-}
-
-/// Result of extracting an integer field, distinguishing absent from invalid.
-enum MapIntResult {
-    /// Key was not present in the map.
-    Absent,
-    /// Key was present with a valid integer value.
-    Valid(i64),
-    /// Key was present but the value is not convertible (NaN, Infinity, wrong type).
-    Invalid,
-}
-
-/// Extracts an integer field with three-way result: absent, valid, or invalid.
-fn map_int_checked(m: &BTreeMap<PropertyKey, Value>, key: &str) -> MapIntResult {
-    match m.get(&PropertyKey::from(key)) {
-        None => MapIntResult::Absent,
-        Some(Value::Int64(v)) => MapIntResult::Valid(*v),
-        Some(Value::Float64(f)) => {
-            let f = *f;
-            if f.is_nan() || f.is_infinite() || f > i64::MAX as f64 || f < i64::MIN as f64 {
-                MapIntResult::Invalid
-            } else {
-                // reason: intentional truncation of finite float to integer for temporal field extraction
-                #[allow(clippy::cast_possible_truncation)]
-                MapIntResult::Valid(f as i64)
-            }
+/// The selected rows of `chunk` that pass `test`, or its first error.
+fn rows_that_pass(
+    chunk: &DataChunk,
+    mut test: impl FnMut(usize) -> Result<bool, OperatorError>,
+) -> Result<SelectionVector, OperatorError> {
+    let Some(existing) = chunk.selection() else {
+        return SelectionVector::try_from_predicate(chunk.total_row_count(), test);
+    };
+    let mut passed = SelectionVector::new_empty();
+    for row in existing.iter() {
+        if test(row)? {
+            passed.push(row);
         }
-        Some(_) => MapIntResult::Invalid,
     }
-}
-
-/// Extracts an optional integer field from a temporal constructor map,
-/// returning a default value when the key is absent. Returns `None` when
-/// the key is present but holds an invalid value (NaN, Infinity).
-fn map_int_or(m: &BTreeMap<PropertyKey, Value>, key: &str, default: i64) -> Option<i64> {
-    match map_int_checked(m, key) {
-        MapIntResult::Absent => Some(default),
-        MapIntResult::Valid(v) => Some(v),
-        MapIntResult::Invalid => None,
-    }
+    Ok(passed)
 }
 
 /// A predicate for filtering rows.
@@ -254,20 +102,7 @@ pub trait Predicate: Send + Sync {
     /// The first error of evaluating the chunk's rows or reading a batch from
     /// the store.
     fn evaluate_batch(&self, chunk: &DataChunk) -> Result<SelectionVector, OperatorError> {
-        if let Some(existing) = chunk.selection() {
-            let mut sel = SelectionVector::new_empty();
-            for pos in 0..existing.len() {
-                if let Some(row) = existing.get(pos)
-                    && self.evaluate(chunk, row)?
-                {
-                    sel.push(row);
-                }
-            }
-            Ok(sel)
-        } else {
-            let count = chunk.total_row_count();
-            SelectionVector::try_from_predicate(count, |row| self.evaluate(chunk, row))
-        }
+        rows_that_pass(chunk, |row| self.evaluate(chunk, row))
     }
 
     /// Returns `false` if zone map proves no rows in this chunk can match.
@@ -865,6 +700,18 @@ fn value_text(value: &Value) -> String {
     }
 }
 
+/// The error of a sum or a difference of temporal values that its type does not hold: GQLSTATUS
+/// 22003 for a duration (of two durations or two datetimes), 22008 for the others.
+fn temporal_out_of_range(left: &Value, op: BinaryFilterOp, right: &Value) -> OperatorError {
+    let text = binary_text(left, op, right);
+    let is_duration = |value: &Value| matches!(value, Value::Duration(_));
+    if is_duration(left) == is_duration(right) {
+        OperatorError::numeric_out_of_range(text)
+    } else {
+        OperatorError::query_data(QueryErrorKind::DatetimeFieldOverflow, text)
+    }
+}
+
 fn wrong_kinds(left: &Value, op: BinaryFilterOp, right: &Value) -> OperatorError {
     OperatorError::wrong_kind(wrong_kinds_text(left, op, right))
 }
@@ -921,6 +768,38 @@ fn entity_shape_is_of(data_type: &PropertyDataType, shape: &LogicalType) -> bool
 /// Text without the spaces around it, as SQL casts a character string.
 fn trim_spaces(text: &str) -> &str {
     text.trim_matches(' ')
+}
+
+/// The value of the temporal type `target`, as `CAST` names it, that `text`
+/// spells; `None` for text that spells none.
+fn temporal_of_cast_text(target: &str, text: &str) -> Option<Value> {
+    use grafeo_common::types::{Duration, Time};
+    use temporal::Kind;
+    let kind = match target {
+        "TIME" => return Time::parse(text).map(Value::Time),
+        "DATETIME" | "TIMESTAMP" => return instant_of_text(text).map(Value::Timestamp),
+        "DURATION" => return Duration::parse(text).map(Value::Duration),
+        "DATE" => Kind::Date,
+        "LOCALTIME" => Kind::LocalTime,
+        "LOCALDATETIME" => Kind::LocalDatetime,
+        "ZONED TIME" => Kind::Time,
+        "ZONED DATETIME" => Kind::Datetime,
+        _ => return None,
+    };
+    temporal::construct(kind, &Value::from(text))?.ok()
+}
+
+/// `text` with each number in it 1 or 11, zero padded to its length. Text that
+/// is a temporal value then, and is none itself, has a field out of range.
+fn with_small_numbers(text: &str) -> String {
+    let digit_at = |at: usize| text.as_bytes().get(at).is_some_and(u8::is_ascii_digit);
+    text.char_indices()
+        .map(|(at, c)| match c {
+            '0'..='9' if digit_at(at + 1) && digit_at(at + 2) => '0',
+            '0'..='9' => '1',
+            _ => c,
+        })
+        .collect()
 }
 
 /// Text as a number: an integer, else a decimal, else a float (exponent
@@ -1146,8 +1025,10 @@ pub struct SessionContext {
     /// Lazily-computed `schema()` result.
     pub schema_info: LazyValue,
     /// Where the statement's run raises its warnings, shared by every operator and worker of
-    /// the run.
-    pub warnings: Arc<WarningSink>,
+    /// the run. `None` in a context made before its statement's (an operator's own until its
+    /// planner gives it the statement's), so making one allocates nothing: a raise there is
+    /// dropped, as it reached no result before either.
+    pub warnings: Option<Arc<WarningSink>>,
 }
 
 /// A filter expression that can be evaluated.
@@ -1411,6 +1292,8 @@ pub enum UnaryFilterOp {
     IsNull,
     /// IS NOT NULL.
     IsNotNull,
+    /// Whether a variable holds a node. Never raises; false on a null.
+    IsNode,
     /// Numeric negation.
     Neg,
     /// Unary plus: a number as it is; anything else, as for negation, is
@@ -1601,11 +1484,11 @@ impl ExpressionPredicate {
         }
     }
 
-    /// Whether the row holds, for the pattern variable `name`, anything but a
-    /// node (an edge, for `edge`) or a null: a reference of the other kind or
-    /// a value, which is recorded as an operand of the wrong kind (22G12) by
-    /// the check of [`node_at`](super::node_at) and [`edge_at`](super::edge_at).
-    fn refused_reference(&self, name: &str, edge: bool, chunk: &DataChunk, row: usize) -> bool {
+    /// Whether the row holds, for the pattern variable `name`, anything but what
+    /// is `needed` (a node, an edge or a list of edges) or a null: a reference
+    /// of another kind or a value, which is recorded as an operand of the wrong
+    /// kind (22G12).
+    fn refused_reference(&self, name: &str, needed: Needed, chunk: &DataChunk, row: usize) -> bool {
         let Some(column) = self
             .variable_columns
             .get(name)
@@ -1613,12 +1496,7 @@ impl ExpressionPredicate {
         else {
             return false;
         };
-        let checked = if edge {
-            super::edge_at(column, row).map(|_| ())
-        } else {
-            super::node_at(column, row).map(|_| ())
-        };
-        match checked {
+        match needed(column, row) {
             Ok(()) => false,
             Err(error) => {
                 self.errors.record(error);
@@ -1652,9 +1530,9 @@ impl ExpressionPredicate {
         }
     }
 
-    /// The element the SAME or ALL_DIFFERENT argument `arg` holds in the row:
-    /// its id and whether it is an edge; `None` for anything but a variable
-    /// holding a node or an edge.
+    /// The element the SAME or ALL_DIFFERENT argument `arg` yields at `row`:
+    /// its id and whether it is an edge; `None` for anything but a node or an
+    /// edge.
     fn element_at(
         &self,
         arg: &FilterExpression,
@@ -1662,7 +1540,10 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<(u64, bool)> {
         let FilterExpression::Variable(var) = arg else {
-            return None;
+            let id_of = |kind| self.entity_id(arg, kind, chunk, row);
+            return id_of(&LogicalType::Node)
+                .map(|id| (id, false))
+                .or_else(|| id_of(&LogicalType::Edge).map(|id| (id, true)));
         };
         let column = chunk.column(*self.variable_columns.get(var)?)?;
         Some(match column.data_type() {
@@ -1698,16 +1579,16 @@ impl ExpressionPredicate {
         row: usize,
         limit: usize,
     ) -> usize {
-        if [(pattern.start, false), (pattern.end, false)]
-            .into_iter()
+        let edge: Needed = match pattern.hops {
+            Hops::One => |column, row| super::edge_at(column, row).map(drop),
             // A variable-length pattern binds its edge variable to a list.
-            .chain(
-                pattern
-                    .edge
-                    .filter(|_| !matches!(pattern.hops, Hops::Path(_)))
-                    .map(|edge| (edge, true)),
-            )
-            .any(|(name, edge)| self.refused_reference(name, edge, chunk, row))
+            Hops::Path(_) => |column, row| super::edge_list_at(column, row).map(drop),
+        };
+        let node: Needed = |column, row| super::node_at(column, row).map(drop);
+        if [(pattern.start, node), (pattern.end, node)]
+            .into_iter()
+            .chain(pattern.edge.map(|name| (name, edge)))
+            .any(|(name, needed)| self.refused_reference(name, needed, chunk, row))
         {
             return 0;
         }
@@ -1784,7 +1665,7 @@ impl ExpressionPredicate {
     /// How often the row's edge matches a one-edge pattern between `start`
     /// and `end` (the nodes the row binds, if any): once, or once each way
     /// for an undirected pattern with free ends, as walking the edges of
-    /// every node would find it (a self-loop too).
+    /// every node would find it (a self-loop once: both ways are one).
     fn bound_edge_matches(
         &self,
         edge: EdgeId,
@@ -1802,7 +1683,8 @@ impl ExpressionPredicate {
         // from its target.
         let forward = matches!(pattern.direction, Direction::Outgoing | Direction::Both)
             .then_some((record.src, record.dst));
-        let backward = matches!(pattern.direction, Direction::Incoming | Direction::Both)
+        let backward = (pattern.direction == Direction::Incoming
+            || pattern.direction == Direction::Both && record.src != record.dst)
             .then_some((record.dst, record.src));
         [forward, backward]
             .into_iter()
@@ -1829,7 +1711,7 @@ impl ExpressionPredicate {
         max_hops: Option<u32>,
     ) -> bool {
         if let Some(name) = pattern.edge {
-            match self.bound(name, chunk, row, edge_id_list) {
+            match self.bound(name, chunk, row, checked_edges) {
                 Bound::Null => return false,
                 Bound::To(edges) => {
                     return self.path_follows(&edges, start, end, pattern, max_hops);
@@ -1951,10 +1833,36 @@ impl ExpressionPredicate {
         }
     }
 
+    /// The answer of a test of an element for an `expr` that yields none: null for a null (ISO/IEC
+    /// 39075 19.8 and 19.13, general rule 2 a), else `false`.
+    fn false_unless_null(
+        &self,
+        expr: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        match self.eval_expr(expr, chunk, row)? {
+            Value::Null => None,
+            _ => Some(Value::Bool(false)),
+        }
+    }
+
     /// The edge `expr` yields at `row`, as [`node_of`](Self::node_of) finds
     /// a node.
     fn edge_of(&self, expr: &FilterExpression, chunk: &DataChunk, row: usize) -> Option<Edge> {
         self.resolve_edge(self.edge_id_of(expr, chunk, row)?)
+    }
+
+    /// The start and the end node of the edge [`edge_of`](Self::edge_of) finds,
+    /// without building the edge.
+    fn edge_ends_of(
+        &self,
+        expr: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<(NodeId, NodeId)> {
+        let id = self.edge_id_of(expr, chunk, row)?;
+        self.seen(self.store.edge_ends(id, self.view), None)
     }
 
     /// The ID of the edge [`edge_of`](Self::edge_of) finds, without
@@ -2119,6 +2027,10 @@ impl ExpressionPredicate {
                 };
                 self.binary_values(&left_val, *op, &right_val)
             }
+            FilterExpression::Unary {
+                op: UnaryFilterOp::IsNode,
+                operand,
+            } => Some(Value::Bool(self.node_id_of(operand, chunk, row).is_some())),
             FilterExpression::Unary { op, operand } => {
                 let val = self.eval_expr(operand, chunk, row);
                 self.eval_unary_op(*op, val)
@@ -2141,7 +2053,7 @@ impl ExpressionPredicate {
                 let mut map = BTreeMap::new();
                 for (k, v) in pairs {
                     let val = self.eval_expr(v, chunk, row);
-                    if k == "*" {
+                    if k == STAR {
                         // AllProperties marker: flatten the inner map into the result
                         if let Some(Value::Map(inner)) = val {
                             map.extend(inner.iter().map(|(pk, pv)| (pk.clone(), pv.clone())));
@@ -2434,8 +2346,8 @@ impl ExpressionPredicate {
     /// column gives its type (the planner types a column by what it holds);
     /// `nodes(p)`, `relationships(p)`, `startNode(r)` and `endNode(r)` give
     /// theirs; list and map literals, keys, items, slices, `head`, `last`,
-    /// `tail` and `reverse` follow what they are made of or read from. A
-    /// plain value, and anything else, is `Any`.
+    /// `tail` and `reverse` follow what they are made of or read from, and a
+    /// `CASE` the part it takes. A plain value, and anything else, is `Any`.
     fn shape(&self, expr: &FilterExpression, chunk: &DataChunk, row: usize) -> LogicalType {
         let column = |name: &str| {
             self.variable_columns
@@ -2497,10 +2409,19 @@ impl ExpressionPredicate {
             FilterExpression::Map(pairs) => struct_type(
                 pairs
                     .iter()
-                    .filter(|(key, _)| key != "*")
+                    .filter(|(key, _)| key != STAR)
                     .map(|(key, value)| (key.clone(), self.shape(value, chunk, row)))
                     .collect(),
             ),
+            FilterExpression::Case {
+                operand,
+                when_clauses,
+                else_clause,
+            } => self
+                .case_part(operand.as_deref(), when_clauses, chunk, row)
+                .map(|index| &when_clauses[index].1)
+                .or(else_clause.as_deref())
+                .map_or(LogicalType::Any, |part| self.shape(part, chunk, row)),
             _ => LogicalType::Any,
         }
     }
@@ -2514,6 +2435,9 @@ impl ExpressionPredicate {
     /// For structural equality (DISTINCT, GROUP BY), use [`values_equal`]
     /// directly, which treats NULL == NULL as true.
     fn eval_binary_op(&self, left: &Value, op: BinaryFilterOp, right: &Value) -> Option<Value> {
+        let held = |value: Option<Value>| {
+            value.or_else(|| self.fail(temporal_out_of_range(left, op, right)))
+        };
         match op {
             // Three-valued logic for AND/OR/XOR (ISO/IEC 39075 Section 21)
             BinaryFilterOp::And => match (left.as_bool(), right.as_bool()) {
@@ -2639,7 +2563,7 @@ impl ExpressionPredicate {
                     // Temporal addition
                     (Value::Date(d), Value::Duration(dur))
                     | (Value::Duration(dur), Value::Date(d)) => {
-                        Some(Value::Date(d.add_duration(dur)))
+                        held(d.checked_add_duration(dur).map(Value::Date))
                     }
                     (Value::Time(t), Value::Duration(dur))
                     | (Value::Duration(dur), Value::Time(t)) => {
@@ -2647,21 +2571,24 @@ impl ExpressionPredicate {
                     }
                     (Value::Timestamp(ts), Value::Duration(dur))
                     | (Value::Duration(dur), Value::Timestamp(ts)) => {
-                        Some(Value::Timestamp(ts.add_duration(dur)))
+                        held(ts.checked_add_duration(dur).map(Value::Timestamp))
                     }
                     (Value::ZonedDatetime(zdt), Value::Duration(dur))
                     | (Value::Duration(dur), Value::ZonedDatetime(zdt)) => {
-                        Some(Value::ZonedDatetime(zdt.add_duration(dur)))
+                        held(zdt.checked_add_duration(dur).map(Value::ZonedDatetime))
                     }
-                    (Value::Duration(a), Value::Duration(b)) => Some(Value::Duration(a.add(*b))),
+                    (Value::Duration(a), Value::Duration(b)) => {
+                        held(a.checked_add(*b).map(Value::Duration))
+                    }
                     // GQL's and SQL/PGQ's `+` joins two lists as `||` does, deprecated since
                     // 0.6.2.
                     (Value::List(a), Value::List(b)) => {
                         if matches!(
                             self.session_context.language,
                             StatementLanguage::Gql | StatementLanguage::SqlPgq
-                        ) {
-                            self.session_context.warnings.raise(Warning::ListPlus);
+                        ) && let Some(warnings) = &self.session_context.warnings
+                        {
+                            warnings.raise(Warning::ListPlus);
                         }
                         Some(joined(a, b))
                     }
@@ -2677,15 +2604,20 @@ impl ExpressionPredicate {
             }
             BinaryFilterOp::Sub => match (left, right) {
                 // Temporal subtraction
-                (Value::Date(a), Value::Duration(dur)) => Some(Value::Date(a.sub_duration(dur))),
+                (Value::Date(a), Value::Duration(dur)) => {
+                    held(a.checked_sub_duration(dur).map(Value::Date))
+                }
                 (Value::Time(a), Value::Duration(dur)) => {
-                    Some(Value::Time(a.add_duration(&dur.neg())))
+                    // Without its whole days the negative fits; a time reads no other part
+                    let nanos = dur.nanos() % 86_400_000_000_000;
+                    let back = grafeo_common::types::Duration::from_nanos(-nanos);
+                    Some(Value::Time(a.add_duration(&back)))
                 }
                 (Value::Timestamp(a), Value::Duration(dur)) => {
-                    Some(Value::Timestamp(a.add_duration(&dur.neg())))
+                    held(a.checked_sub_duration(dur).map(Value::Timestamp))
                 }
                 (Value::ZonedDatetime(a), Value::Duration(dur)) => {
-                    Some(Value::ZonedDatetime(a.add_duration(&dur.neg())))
+                    held(a.checked_sub_duration(dur).map(Value::ZonedDatetime))
                 }
                 (Value::Date(a), Value::Date(b)) => {
                     let days = a.as_days() as i64 - b.as_days() as i64;
@@ -2702,19 +2634,16 @@ impl ExpressionPredicate {
                     )))
                 }
                 (Value::Timestamp(a), Value::Timestamp(b)) => {
-                    let micros = a.duration_since(*b);
-                    Some(Value::Duration(grafeo_common::types::Duration::from_nanos(
-                        micros * 1000,
-                    )))
+                    held(a.checked_duration_since(*b).map(Value::Duration))
                 }
                 // Two zoned datetimes: the time between their instants
                 (Value::ZonedDatetime(a), Value::ZonedDatetime(b)) => {
-                    let micros = a.as_timestamp().duration_since(b.as_timestamp());
-                    Some(Value::Duration(grafeo_common::types::Duration::from_nanos(
-                        micros * 1000,
-                    )))
+                    let since = a.as_timestamp().checked_duration_since(b.as_timestamp());
+                    held(since.map(Value::Duration))
                 }
-                (Value::Duration(a), Value::Duration(b)) => Some(Value::Duration(a.sub(*b))),
+                (Value::Duration(a), Value::Duration(b)) => {
+                    held(a.checked_sub(*b).map(Value::Duration))
+                }
                 _ => self.eval_arithmetic(
                     left,
                     right,
@@ -2964,7 +2893,10 @@ impl ExpressionPredicate {
     /// to a boolean, in every direction, as DuckDB casts them. Every other
     /// value is the value itself. Text that is no number fails a cast to an
     /// integer, a float or a decimal (22018), and NaN one to an integer
-    /// (22003), as SQL and DuckDB refuse them.
+    /// (22003), as SQL and DuckDB refuse them. Text for a temporal type is
+    /// read here, and fails the cast when it gives no such value (22007, and
+    /// 22G0H for a duration: ISO/IEC 39075 20.8). SQL/PGQ gives text with a
+    /// field out of range a code of its own (22008).
     fn cast_operand(&self, value: Value, target: &str) -> Option<Value> {
         match (target, value) {
             ("INTEGER" | "FLOAT" | "DECIMAL", Value::String(text)) => {
@@ -2990,6 +2922,28 @@ impl ExpressionPredicate {
                         "CAST('{text}' AS {target})"
                     ))),
                 }
+            }
+            (
+                "DATE" | "TIME" | "LOCALTIME" | "DATETIME" | "TIMESTAMP" | "LOCALDATETIME"
+                | "DURATION" | "ZONED TIME" | "ZONED DATETIME",
+                Value::String(text),
+            ) => {
+                let trimmed = trim_spaces(&text);
+                temporal_of_cast_text(target, trimmed).or_else(|| {
+                    let kind = if target == "DURATION" {
+                        QueryErrorKind::InvalidDurationFormat
+                    } else if self.session_context.language == StatementLanguage::SqlPgq
+                        && temporal_of_cast_text(target, &with_small_numbers(trimmed)).is_some()
+                    {
+                        QueryErrorKind::DatetimeFieldOverflow
+                    } else {
+                        QueryErrorKind::InvalidDatetimeFormat
+                    };
+                    self.fail(OperatorError::query_data(
+                        kind,
+                        format!("CAST('{text}' AS {target})"),
+                    ))
+                })
             }
             (_, Value::String(text)) => match trim_spaces(&text) {
                 trimmed if trimmed.len() == text.len() => Some(Value::String(text)),
@@ -3186,6 +3140,13 @@ impl ExpressionPredicate {
             FunctionGroup::String => self.eval_string_fn(function, args, chunk, row),
             FunctionGroup::Numeric => self.eval_numeric_fn(function, args, chunk, row),
             FunctionGroup::Temporal => self.eval_temporal_fn(function, args, chunk, row),
+            #[cfg(feature = "cypher-temporal")]
+            FunctionGroup::CypherTemporal => {
+                self.eval_cypher_temporal_fn(function, args, chunk, row)
+            }
+            // The planner refuses the call, as for the point functions.
+            #[cfg(not(feature = "cypher-temporal"))]
+            FunctionGroup::CypherTemporal => None,
             FunctionGroup::Path => self.eval_path_fn(function, args, chunk, row),
             FunctionGroup::Vector => self.eval_vector_fn(function, args, chunk, row),
             FunctionGroup::Text => self.eval_text_fn(function, args, chunk, row),
@@ -3275,19 +3236,16 @@ impl ExpressionPredicate {
             // startNode(edge) and endNode(edge): the edge's source and
             // destination node, as the node's ID in a node column (RETURN
             // gives the node, and a property read reads the node's).
-            BuiltinFunction::StartNode => {
+            BuiltinFunction::StartNode | BuiltinFunction::EndNode => {
                 if args.len() != 1 {
                     return None;
                 }
-                let edge = self.edge_of(&args[0], chunk, row)?;
-                Some(Value::NodeRef(edge.src))
-            }
-            BuiltinFunction::EndNode => {
-                if args.len() != 1 {
-                    return None;
-                }
-                let edge = self.edge_of(&args[0], chunk, row)?;
-                Some(Value::NodeRef(edge.dst))
+                let (start, end) = self.edge_ends_of(&args[0], chunk, row)?;
+                Some(Value::NodeRef(if function == BuiltinFunction::StartNode {
+                    start
+                } else {
+                    end
+                }))
             }
             BuiltinFunction::PropertyExists => {
                 // property_exists(entity, key) - checks if a property key exists on an entity
@@ -3298,110 +3256,57 @@ impl ExpressionPredicate {
                     return None;
                 };
                 // Try node first, then edge
-                if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    if let Some(nid) = col.get_node_id(row)
-                        && let Some(node) = self.resolve_node(nid)
-                    {
-                        let exists = node
-                            .properties
-                            .iter()
-                            .any(|(k, _)| k.as_str() == key.as_str());
-                        return Some(Value::Bool(exists));
-                    }
-                    if let Some(eid) = col.get_edge_id(row)
-                        && let Some(edge) = self.resolve_edge(eid)
-                    {
-                        let exists = edge
-                            .properties
-                            .iter()
-                            .any(|(k, _)| k.as_str() == key.as_str());
-                        return Some(Value::Bool(exists));
-                    }
-                }
-                Some(Value::Bool(false))
+                let properties = if let Some(node) = self.node_of(&args[0], chunk, row) {
+                    node.properties
+                } else if let Some(edge) = self.edge_of(&args[0], chunk, row) {
+                    edge.properties
+                } else {
+                    return self.false_unless_null(&args[0], chunk, row);
+                };
+                let exists = properties.iter().any(|(k, _)| k.as_str() == key.as_str());
+                Some(Value::Bool(exists))
             }
             BuiltinFunction::HasLabel => {
-                // hasLabel(node, label) - checks if a node has a specific label
+                // hasLabel(element, label): a node's label, or an edge's type, which
+                // matches in any ASCII case as in a pattern
                 if args.len() != 2 {
                     return None;
                 }
-                // First arg is the node variable
-                let node_id = if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_node_id(row)?
-                } else {
-                    return None;
-                };
-                // Second arg is the label to check
                 let Value::String(label) = self.eval_expr(&args[1], chunk, row)? else {
                     return None;
                 };
-                // Check if the node has this label
-                self.resolve_has_label(node_id, label.as_str())
-                    .map(Value::Bool)
+                if let Some(node_id) = self.node_id_of(&args[0], chunk, row) {
+                    return self
+                        .resolve_has_label(node_id, label.as_str())
+                        .map(Value::Bool);
+                }
+                let edge_id = self.edge_id_of(&args[0], chunk, row)?;
+                self.seen(self.store.edge_type(edge_id, self.view), None)
+                    .map(|edge_type| Value::Bool(edge_type.eq_ignore_ascii_case(&label)))
             }
-            BuiltinFunction::IsSource => {
-                // isSource(node, edge) - checks if node is the source of edge
+            BuiltinFunction::IsSource | BuiltinFunction::IsDestination => {
+                // isSource(node, edge) and isDestination(node, edge)
                 if args.len() != 2 {
                     return None;
                 }
-                let node_id = if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_node_id(row)?
+                let node_id = self.node_id_of(&args[0], chunk, row)?;
+                let (start, end) = self.edge_ends_of(&args[1], chunk, row)?;
+                let end = if function == BuiltinFunction::IsSource {
+                    start
                 } else {
-                    return None;
+                    end
                 };
-                let edge_id = if let FilterExpression::Variable(var) = &args[1] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_edge_id(row)?
-                } else {
-                    return None;
-                };
-                let edge = self.resolve_edge(edge_id)?;
-                Some(Value::Bool(edge.src == node_id))
-            }
-            BuiltinFunction::IsDestination => {
-                // isDestination(node, edge) - checks if node is the destination of edge
-                if args.len() != 2 {
-                    return None;
-                }
-                let node_id = if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_node_id(row)?
-                } else {
-                    return None;
-                };
-                let edge_id = if let FilterExpression::Variable(var) = &args[1] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    col.get_edge_id(row)?
-                } else {
-                    return None;
-                };
-                let edge = self.resolve_edge(edge_id)?;
-                Some(Value::Bool(edge.dst == node_id))
+                Some(Value::Bool(end == node_id))
             }
             BuiltinFunction::IsDirected => {
                 // isDirected(edge) - checks if an edge is directed (always true in LPG)
                 if args.len() != 1 {
                     return None;
                 }
-                // In LPG, all edges are directed
-                if let FilterExpression::Variable(var) = &args[0] {
-                    let col_idx = *self.variable_columns.get(var)?;
-                    let col = chunk.column(col_idx)?;
-                    // If the column contains an edge ID, it's directed
-                    if col.get_edge_id(row).is_some() {
-                        return Some(Value::Bool(true));
-                    }
+                if self.edge_id_of(&args[0], chunk, row).is_some() {
+                    return Some(Value::Bool(true));
                 }
-                Some(Value::Bool(false))
+                self.false_unless_null(&args[0], chunk, row)
             }
             _ => None,
         }
@@ -3415,6 +3320,12 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<Value> {
         match function {
+            BuiltinFunction::SortKeyError => match self.eval_expr(args.first()?, chunk, row)? {
+                Value::String(message) => {
+                    self.fail(OperatorError::InvalidValue(message.to_string()))
+                }
+                _ => None,
+            },
             BuiltinFunction::ToString => {
                 if args.len() != 1 {
                     return None;
@@ -3542,22 +3453,19 @@ impl ExpressionPredicate {
                 if args.len() != 2 {
                     return None;
                 }
-                let val = self.eval_expr(&args[0], chunk, row)?;
                 let Value::String(elem_type) = self.eval_expr(&args[1], chunk, row)? else {
                     return None;
                 };
-                if matches!(val, Value::Null) {
+                // The items of `CAST(... AS LIST)`; a null stays null
+                let list = self.eval_function(BuiltinFunction::ToList, &args[..1], chunk, row)?;
+                let Value::List(items) = list else {
                     return Some(Value::Null);
-                }
-                // Wrap scalar in a list first
-                let items = match val {
-                    Value::List(items) => items.to_vec(),
-                    other => vec![other],
                 };
                 // Coerce each element to the target type
                 let coerced: Option<Vec<Value>> = items
-                    .into_iter()
-                    .map(|v| Self::coerce_to_type(v, &elem_type))
+                    .iter()
+                    .cloned()
+                    .map(|v| self.coerce_to_type(v, &elem_type, chunk, row))
                     .collect();
                 coerced.map(|v| Value::List(v.into()))
             }
@@ -3648,12 +3556,12 @@ impl ExpressionPredicate {
                 // keys(n) or keys(r) on a node or an edge: the property
                 // keys from the store, sorted (as `properties` and map keys
                 // are), so their order does not depend on how they are stored
-                if let Some(properties) = self.properties_of(&args[0], chunk, row) {
-                    let mut keys: Vec<Value> = properties
+                if let Some(mut properties) = self.properties_of(&args[0], chunk, row) {
+                    properties.sort();
+                    let keys: Vec<Value> = properties
                         .into_iter()
                         .map(|(k, _)| Value::String(k.as_str().into()))
                         .collect();
-                    keys.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
                     return Some(Value::List(keys.into()));
                 }
                 // keys(map) on a map value
@@ -3674,9 +3582,8 @@ impl ExpressionPredicate {
                     return None;
                 };
                 if let Some(properties) = self.properties_of(argument, chunk, row) {
-                    let map: std::collections::BTreeMap<PropertyKey, Value> =
-                        properties.into_iter().collect();
-                    return Some(Value::Map(Arc::new(map)));
+                    let entries = properties.into_iter().collect();
+                    return Some(Value::Map(Arc::new(map_of_entries(entries))));
                 }
                 // A map is its own properties (openCypher).
                 match self.eval_expr(argument, chunk, row)? {
@@ -3687,21 +3594,15 @@ impl ExpressionPredicate {
             // property_values(n) returns all property values of a node or edge as a flat list.
             // Used by Gremlin values() with no keys.
             BuiltinFunction::PropertyValues => {
-                if args.len() != 1 {
+                let [argument] = args else {
                     return None;
-                }
+                };
                 // In key order, so they line up with keys(n) (a store keeps
                 // properties in no particular order).
-                if let FilterExpression::Variable(var) = &args[0] {
-                    let mut properties: Vec<(PropertyKey, Value)> = self
-                        .element_properties(var, chunk, row)?
-                        .into_iter()
-                        .collect();
-                    properties.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-                    let values: Vec<Value> = properties.into_iter().map(|(_, v)| v).collect();
-                    return Some(Value::List(values.into()));
-                }
-                None
+                let mut properties = self.properties_of(argument, chunk, row)?;
+                properties.sort();
+                let values: Vec<Value> = properties.into_iter().map(|(_, v)| v).collect();
+                Some(Value::List(values.into()))
             }
             BuiltinFunction::Head => {
                 // head(list) - returns the first element of a list
@@ -3767,19 +3668,8 @@ impl ExpressionPredicate {
                 }
                 let val = self.eval_expr(&args[0], chunk, row)?;
                 match val {
-                    Value::List(items) => {
-                        let floats: Vec<f32> = items
-                            .iter()
-                            .filter_map(Value::as_vector_component)
-                            .collect();
-                        if floats.len() == items.len() {
-                            Some(Value::Vector(floats.into()))
-                        } else {
-                            None
-                        }
-                    }
                     Value::Vector(v) => Some(Value::Vector(v)),
-                    _ => None,
+                    list => list.list_as_vector(),
                 }
             }
             BuiltinFunction::AllDifferent => {
@@ -4154,15 +4044,14 @@ impl ExpressionPredicate {
                 };
                 match val {
                     Value::String(ref s) => {
-                        use unicode_normalization::UnicodeNormalization;
-                        let normalized: String = match form.as_str() {
-                            "NFC" => s.nfc().collect(),
-                            "NFD" => s.nfd().collect(),
-                            "NFKC" => s.nfkc().collect(),
-                            "NFKD" => s.nfkd().collect(),
-                            _ => return None,
-                        };
-                        Some(Value::String(normalized.into()))
+                        use super::normal_forms::{NormalForm, normalize};
+                        use std::borrow::Cow;
+                        Some(Value::String(
+                            match normalize(s, NormalForm::from_name(&form)?) {
+                                Cow::Borrowed(_) => s.clone(),
+                                Cow::Owned(normalized) => normalized.into(),
+                            },
+                        ))
                     }
                     Value::Null => Some(Value::Null),
                     _ => None,
@@ -4186,15 +4075,8 @@ impl ExpressionPredicate {
                 };
                 match val {
                     Value::String(ref s) => {
-                        use unicode_normalization::UnicodeNormalization;
-                        let normalized = match form.as_str() {
-                            "NFC" => s.nfc().collect::<String>() == s.as_ref(),
-                            "NFD" => s.nfd().collect::<String>() == s.as_ref(),
-                            "NFKC" => s.nfkc().collect::<String>() == s.as_ref(),
-                            "NFKD" => s.nfkd().collect::<String>() == s.as_ref(),
-                            _ => return None,
-                        };
-                        Some(Value::Bool(normalized))
+                        use super::normal_forms::{NormalForm, is_normalized};
+                        Some(Value::Bool(is_normalized(s, NormalForm::from_name(&form)?)))
                     }
                     Value::Null => Some(Value::Null),
                     _ => None,
@@ -4492,6 +4374,15 @@ impl ExpressionPredicate {
         self.session_context.statement_clock.instant()
     }
 
+    /// The value a temporal function gives, or no value and the error that
+    /// fails the query.
+    fn temporal_value(&self, value: Option<Result<Value, OperatorError>>) -> Option<Value> {
+        match value? {
+            Ok(value) => Some(value),
+            Err(error) => self.fail(error),
+        }
+    }
+
     fn eval_temporal_fn(
         &self,
         function: BuiltinFunction,
@@ -4500,159 +4391,69 @@ impl ExpressionPredicate {
         row: usize,
     ) -> Option<Value> {
         match function {
-            BuiltinFunction::Date => {
-                if args.is_empty() {
-                    return Some(Value::Date(self.statement_instant().to_date()));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => grafeo_common::types::Date::parse(&s).map(Value::Date),
-                    Value::Timestamp(ts) => Some(Value::Date(ts.to_date())),
-                    // The date where the value's offset puts it.
-                    Value::ZonedDatetime(zoned) => Some(Value::Date(zoned.to_local_date())),
-                    Value::Date(_) => Some(val),
-                    Value::Map(m) => match temporal::date_of_fields(
-                        temporal::Kind::Date,
-                        map_int(&m, "year")?,
-                        map_int_or(&m, "month", 1)?,
-                        map_int_or(&m, "day", 1)?,
-                    ) {
-                        Ok(date) => Some(Value::Date(date)),
-                        Err(error) => self.fail(error),
-                    },
-                    _ => None,
-                }
-            }
-            BuiltinFunction::Time => {
-                if args.is_empty() {
-                    return Some(Value::Time(self.statement_instant().to_time()));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => grafeo_common::types::Time::parse(&s).map(Value::Time),
-                    Value::Timestamp(ts) => Some(Value::Time(ts.to_time())),
-                    // The time of day where the value's offset puts it, with
-                    // the offset.
-                    Value::ZonedDatetime(zoned) => Some(Value::Time(zoned.to_local_time())),
-                    Value::Time(_) => Some(val),
-                    Value::Map(m) => match time_of_map(&m)? {
-                        Ok(time) => Some(Value::Time(time)),
-                        Err(error) => self.fail(error),
-                    },
-                    _ => None,
-                }
-            }
-            BuiltinFunction::Datetime => {
-                if args.is_empty() {
-                    return Some(Value::Timestamp(self.statement_instant()));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => local_datetime_of_text(&s).map(Value::Timestamp),
-                    Value::Timestamp(_) => Some(val),
-                    // The instant, as `datetime('...+01:00')` reads one.
-                    Value::ZonedDatetime(zoned) => Some(Value::Timestamp(zoned.as_timestamp())),
-                    Value::Map(m) => match local_datetime_of_map(&m)? {
-                        Ok(timestamp) => Some(Value::Timestamp(timestamp)),
-                        Err(error) => self.fail(error),
-                    },
-                    _ => None,
-                }
-            }
-            BuiltinFunction::Duration => {
-                if args.len() != 1 {
-                    return None;
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => {
-                        grafeo_common::types::Duration::parse(&s).map(Value::Duration)
-                    }
-                    Value::Duration(_) => Some(val),
-                    Value::Map(m) => {
-                        let years = map_int_or(&m, "years", 0)?;
-                        let months = map_int_or(&m, "months", 0)?;
-                        let weeks = map_int_or(&m, "weeks", 0)?;
-                        let days = map_int_or(&m, "days", 0)?;
-                        let hours = map_int_or(&m, "hours", 0)?;
-                        let minutes = map_int_or(&m, "minutes", 0)?;
-                        let seconds = map_int_or(&m, "seconds", 0)?;
-                        let nanoseconds = map_int_or(&m, "nanoseconds", 0)?;
-                        let total_months = years * 12 + months;
-                        let total_days = weeks * 7 + days;
-                        let total_nanos = hours * 3_600_000_000_000
-                            + minutes * 60_000_000_000
-                            + seconds * 1_000_000_000
-                            + nanoseconds;
-                        Some(Value::Duration(grafeo_common::types::Duration::new(
-                            total_months,
-                            total_days,
-                            total_nanos,
-                        )))
-                    }
-                    _ => None,
-                }
-            }
-            BuiltinFunction::ZonedDatetime => {
-                if args.is_empty() {
-                    return Some(Value::ZonedDatetime(
-                        grafeo_common::types::ZonedDatetime::from_timestamp_offset(
-                            self.statement_instant(),
-                            0,
-                        ),
-                    ));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                // A text or a map without a zone is at +00:00, the default zone
-                // (openCypher's datetime() resolves to this function).
-                let utc = |ts| grafeo_common::types::ZonedDatetime::from_timestamp_offset(ts, 0);
-                match val {
-                    Value::String(ref s) => grafeo_common::types::ZonedDatetime::parse(s)
-                        .or_else(|| local_datetime_of_text(s).map(utc))
-                        .map(Value::ZonedDatetime),
-                    Value::Timestamp(ts) => Some(Value::ZonedDatetime(utc(ts))),
-                    Value::ZonedDatetime(_) => Some(val),
-                    Value::Map(ref m) => match zoned_datetime_of_map(m)? {
-                        Ok(zoned) => Some(Value::ZonedDatetime(zoned)),
-                        Err(error) => self.fail(error),
-                    },
-                    _ => None,
-                }
-            }
-            BuiltinFunction::ZonedTime => {
-                // A time of day with an offset: the input's, +00:00 (the
-                // default zone) without one, as openCypher's time() reads it
-                // (Cypher's time() resolves to this function).
-                let utc = |time: grafeo_common::types::Time| match time.offset_seconds() {
-                    Some(_) => time,
-                    None => time.with_offset(0),
+            // GQL's: a time of day keeps an offset it is given, and a
+            // datetime is the instant, whether a text, a value or a map
+            // names it.
+            BuiltinFunction::Time | BuiltinFunction::Datetime => {
+                let is_time = function == BuiltinFunction::Time;
+                let value = match args.first() {
+                    Some(arg) => self.eval_expr(arg, chunk, row)?,
+                    None => Value::Timestamp(self.statement_instant()),
                 };
-                if args.is_empty() {
-                    return Some(Value::Time(utc(self.statement_instant().to_time())));
-                }
-                let val = self.eval_expr(&args[0], chunk, row)?;
-                match val {
-                    Value::String(s) => grafeo_common::types::Time::parse(&s)
-                        .map(utc)
-                        .map(Value::Time),
-                    Value::Time(t) => Some(Value::Time(utc(t))),
-                    // The time of day where the value's offset puts it, with
-                    // the offset.
-                    Value::ZonedDatetime(zoned) => Some(Value::Time(zoned.to_local_time())),
-                    Value::Timestamp(ts) => Some(Value::Time(utc(ts.to_time()))),
-                    Value::Map(m) => {
-                        let offset = match m.get(&PropertyKey::from("timezone")) {
-                            None => 0,
-                            Some(Value::String(zone)) => temporal::offset_of_zone(zone)?,
-                            Some(_) => return None,
+                match &value {
+                    Value::String(text) if is_time => {
+                        grafeo_common::types::Time::parse(text).map(Value::Time)
+                    }
+                    Value::String(text) => instant_of_text(text).map(Value::Timestamp),
+                    Value::Time(_) if is_time => Some(value),
+                    Value::ZonedDatetime(zoned) if is_time => {
+                        Some(Value::Time(zoned.to_local_time()))
+                    }
+                    Value::ZonedDatetime(zoned) => Some(Value::Timestamp(zoned.as_timestamp())),
+                    Value::Map(map) if !is_time || temporal::names_offset(map) => {
+                        let kind = if is_time {
+                            temporal::Kind::Time
+                        } else {
+                            temporal::Kind::Datetime
                         };
-                        match time_of_map(&m)? {
-                            Ok(time) => Some(Value::Time(time.with_offset(offset))),
-                            Err(error) => self.fail(error),
+                        match self.temporal_value(temporal::construct(kind, &value))? {
+                            Value::ZonedDatetime(zoned) => {
+                                Some(Value::Timestamp(zoned.as_timestamp()))
+                            }
+                            time => Some(time),
                         }
                     }
-                    _ => None,
+                    _ => {
+                        let kind = if is_time {
+                            temporal::Kind::LocalTime
+                        } else {
+                            temporal::Kind::LocalDatetime
+                        };
+                        self.temporal_value(temporal::construct(kind, &value))
+                    }
                 }
+            }
+            BuiltinFunction::Date
+            | BuiltinFunction::LocalTime
+            | BuiltinFunction::LocalDatetime
+            | BuiltinFunction::ZonedDatetime
+            | BuiltinFunction::ZonedTime => {
+                let kind = match function {
+                    BuiltinFunction::Date => temporal::Kind::Date,
+                    BuiltinFunction::LocalTime => temporal::Kind::LocalTime,
+                    BuiltinFunction::LocalDatetime => temporal::Kind::LocalDatetime,
+                    BuiltinFunction::ZonedDatetime => temporal::Kind::Datetime,
+                    _ => temporal::Kind::Time,
+                };
+                let value = match args.first() {
+                    Some(arg) => self.eval_expr(arg, chunk, row)?,
+                    None => Value::Timestamp(self.statement_instant()),
+                };
+                self.temporal_value(temporal::construct(kind, &value))
+            }
+            BuiltinFunction::Duration => {
+                let value = self.eval_expr(args.first()?, chunk, row)?;
+                self.temporal_value(temporal::duration_of(&value))
             }
             BuiltinFunction::CurrentDate => Some(Value::Date(self.statement_instant().to_date())),
             BuiltinFunction::CurrentTime => Some(Value::Time(self.statement_instant().to_time())),
@@ -4712,10 +4513,7 @@ impl ExpressionPredicate {
                     Some(Value::Map(overrides)) => overrides.as_ref(),
                     Some(_) => return None,
                 };
-                match temporal::truncate(kind, unit, value, overrides)? {
-                    Ok(value) => Some(value),
-                    Err(error) => self.fail(error),
-                }
+                self.temporal_value(temporal::truncate(kind, unit, value, overrides))
             }
             BuiltinFunction::DurationBetween
             | BuiltinFunction::DurationInMonths
@@ -4800,7 +4598,7 @@ impl ExpressionPredicate {
                     Some(arg) => Some(self.eval_expr(arg, chunk, row)?),
                     None => None,
                 };
-                temporal::clock(kind, instant, zone.as_ref())
+                self.temporal_value(temporal::clock(kind, instant, zone.as_ref()))
             }
             _ => None,
         }
@@ -5390,6 +5188,8 @@ impl ExpressionPredicate {
             UnaryFilterOp::IsNotNull => Some(Value::Bool(
                 val.is_some() && !matches!(val, Some(Value::Null)),
             )),
+            // Asked of the variable, not of its value.
+            UnaryFilterOp::IsNode => None,
             UnaryFilterOp::Neg => match val? {
                 Value::Int64(i) => match i.checked_neg() {
                     Some(negated) => Some(Value::Int64(negated)),
@@ -5397,7 +5197,10 @@ impl ExpressionPredicate {
                 },
                 Value::Float64(f) => Some(Value::Float64(-f)),
                 Value::Decimal(d) => Some(Value::Decimal(d.neg())),
-                Value::Duration(d) => Some(Value::Duration(d.neg())),
+                Value::Duration(d) => match d.checked_neg() {
+                    Some(negated) => Some(Value::Duration(negated)),
+                    None => self.fail(OperatorError::numeric_out_of_range(format!("-({d})"))),
+                },
                 Value::Null => None,
                 other => self.fail(sign_of_a_non_number('-', &other)),
             },
@@ -5477,54 +5280,69 @@ impl ExpressionPredicate {
         ValueType::from_name(type_name).is_some_and(|value_type| value_type.is_type_of(val))
     }
 
-    /// Coerces a value to a target GQL type. Returns None if coercion is impossible.
-    fn coerce_to_type(val: Value, type_name: &str) -> Option<Value> {
+    /// An item of a list as `CAST(... AS LIST<type_name>)` gives it, by the scalar CAST's rules
+    /// (see [`cast_operand`](Self::cast_operand)): a null stays null, and `None` is a value the
+    /// type does not take. For a type the scalar CAST refuses (`INT32`, `MAP`), an item of the
+    /// type stays and any other one fails the query.
+    fn coerce_to_type(
+        &self,
+        val: Value,
+        type_name: &str,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        if val.is_null() {
+            return Some(val);
+        }
+        // By the function that the scalar CAST calls
+        let scalar_cast = |function, val| {
+            self.eval_function(function, &[FilterExpression::Literal(val)], chunk, row)
+        };
         match type_name.to_uppercase().as_str() {
-            "INTEGER" | "INT" | "INT64" => match val {
-                Value::Int64(_) => Some(val),
-                // reason: type coercion intentionally truncates float to int
-                #[allow(clippy::cast_possible_truncation)]
-                Value::Float64(f) => Some(Value::Int64(f as i64)),
-                Value::Decimal(d) => d.trunc_to_i64().map(Value::Int64),
-                Value::String(ref s) => s.parse::<i64>().ok().map(Value::Int64),
-                Value::Bool(b) => Some(Value::Int64(i64::from(b))),
-                _ => None,
-            },
-            "FLOAT" | "FLOAT64" | "DOUBLE" => match val {
-                Value::Float64(_) => Some(val),
+            "INTEGER" | "INT" | "INT64" | "BIGINT" => {
+                self.number_to_integer(self.cast_operand(val, "INTEGER")?)
+            }
+            "FLOAT" | "FLOAT64" | "DOUBLE" | "REAL" => match self.cast_operand(val, "FLOAT")? {
+                Value::Float64(f) => Some(Value::Float64(f)),
                 Value::Int64(i) => Some(Value::Float64(i as f64)),
-                Value::Bool(b) => Some(Value::Float64(if b { 1.0 } else { 0.0 })),
                 Value::Decimal(d) => Some(Value::Float64(d.to_f64())),
-                Value::String(ref s) => s.parse::<f64>().ok().map(Value::Float64),
                 _ => None,
             },
-            "DECIMAL" | "DEC" => to_decimal(&val).map(Value::Decimal),
-            "STRING" => match val {
+            "DECIMAL" | "DEC" => {
+                to_decimal(&self.cast_operand(val, "DECIMAL")?).map(Value::Decimal)
+            }
+            "STRING" | "VARCHAR" | "TEXT" => match val {
                 Value::String(_) => Some(val),
                 Value::Timestamp(ts) => Some(Value::String(ts.to_local_text().into())),
                 Value::Float64(f) => Some(Value::String(super::value_utils::float_text(f).into())),
                 other => Some(Value::String(other.to_string().into())),
             },
-            "BOOLEAN" | "BOOL" => match val {
-                Value::Bool(_) => Some(val),
-                Value::Int64(i) => Some(Value::Bool(i != 0)),
-                Value::Float64(f) => Some(Value::Bool(f != 0.0)),
-                Value::Decimal(d) => Some(Value::Bool(d.signum() != 0)),
-                Value::String(ref s) => match s.to_lowercase().as_str() {
+            "BOOLEAN" | "BOOL" => match self.cast_operand(val, "BOOLEAN")? {
+                Value::String(s) => match s.to_lowercase().as_str() {
                     "true" => Some(Value::Bool(true)),
                     "false" => Some(Value::Bool(false)),
                     _ => None,
                 },
-                _ => None,
+                val => matches!(val, Value::Bool(_)).then_some(val),
             },
-            _ => {
-                // For unknown types, keep value as-is if it already matches
-                if Self::value_matches_type(&val, &type_name.to_uppercase()) {
-                    Some(val)
-                } else {
-                    None
+            "LIST" => scalar_cast(BuiltinFunction::ToList, val),
+            name if Self::value_matches_type(&val, name) => Some(val),
+            name @ ("DATE" | "TIME" | "LOCALTIME" | "DATETIME" | "TIMESTAMP" | "LOCALDATETIME"
+            | "DURATION" | "ZONED TIME" | "ZONED DATETIME") => {
+                if matches!(val, Value::String(_)) {
+                    return self.cast_operand(val, name);
                 }
+                // `TIMESTAMP` is `DATETIME`
+                let called = name.replace("TIMESTAMP", "DATETIME").replace(' ', "_");
+                scalar_cast(BuiltinFunction::from_name(&called)?, val)
             }
+            name => self.fail(OperatorError::query_data(
+                QueryErrorKind::Unsupported,
+                format!(
+                    "CAST to LIST<{name}> is not supported for an item of type {}",
+                    val.type_name()
+                ),
+            )),
         }
     }
 
@@ -5660,6 +5478,9 @@ fn checked_edge(column: &ValueVector, row: usize) -> Option<EdgeId> {
     super::edge_at(column, row).ok().flatten()
 }
 
+/// Fails (22G12) when a column does not hold, at a row, what a pattern needs there.
+type Needed = fn(&ValueVector, usize) -> Result<(), super::OperatorError>;
+
 /// What a row binds a variable of a subquery pattern to.
 enum Bound<T> {
     /// The row has no such variable: the pattern binds it.
@@ -5707,19 +5528,9 @@ fn to_decimal(value: &Value) -> Option<Decimal> {
     }
 }
 
-/// The edges of a path's edge list in `column`, as a variable-length expand
-/// writes it.
-fn edge_id_list(column: &ValueVector, row: usize) -> Option<Vec<EdgeId>> {
-    let Value::List(items) = column.get_value(row)? else {
-        return None;
-    };
-    items
-        .iter()
-        .map(|item| match item {
-            Value::EdgeRef(id) => Some(*id),
-            _ => None,
-        })
-        .collect()
+/// The list of edges `column` holds at `row`, as [`checked_node`].
+fn checked_edges(column: &ValueVector, row: usize) -> Option<Vec<EdgeId>> {
+    super::edge_list_at(column, row).ok().flatten()
 }
 
 /// What item `position` of a list of type `list` holds (see
@@ -6030,24 +5841,20 @@ impl Predicate for ExpressionPredicate {
         if row_count == 0 {
             return Ok(SelectionVector::new_empty());
         }
+        // The column says which rows hold a node, without a value for each.
+        if let FilterExpression::Unary {
+            op: UnaryFilterOp::IsNode,
+            operand,
+        } = &self.expression
+            && let FilterExpression::Variable(name) = operand.as_ref()
+            && let Some(column) = (self.variable_columns.get(name)).and_then(|&at| chunk.column(at))
+        {
+            return rows_that_pass(chunk, |row| Ok(column.get_node_id(row).is_some()));
+        }
         // Single-row chunks and predicates with no unconditional entity
         // property reads avoid any batch setup overhead.
         if row_count == 1 || self.batch_plan.is_empty() {
-            return if let Some(existing) = chunk.selection() {
-                let mut sel = SelectionVector::new_empty();
-                for pos in 0..existing.len() {
-                    if let Some(row) = existing.get(pos)
-                        && self.evaluate(chunk, row)?
-                    {
-                        sel.push(row);
-                    }
-                }
-                Ok(sel)
-            } else {
-                SelectionVector::try_from_predicate(chunk.total_row_count(), |row| {
-                    self.evaluate(chunk, row)
-                })
-            };
+            return rows_that_pass(chunk, |row| self.evaluate(chunk, row));
         }
 
         let mut scratch = self.batch_scratch.lock();
@@ -8110,6 +7917,44 @@ mod tests {
         let chunk = builder.finish();
         let result = pred.eval_at(&chunk, 0).unwrap();
         assert_eq!(result, Some(Value::Bool(true)));
+    }
+
+    /// Among a node, an edge with the same id, an integer, a null and another node, `IsNode`
+    /// passes the nodes: a row at a time and a chunk at a time, with a selection and without.
+    #[test]
+    fn is_node_passes_the_nodes_of_a_mixed_column() {
+        use crate::graph::rowgroup::RowGroupStore;
+
+        let predicate = ExpressionPredicate::new(
+            unary(
+                UnaryFilterOp::IsNode,
+                FilterExpression::Variable("x".to_string()),
+            ),
+            HashMap::from([("x".to_string(), 0)]),
+            Arc::new(RowGroupStore::new()),
+            ReadView::latest(),
+        );
+        let mut column = ValueVector::with_type(LogicalType::Any);
+        for value in [
+            Value::NodeRef(NodeId::new(3)),
+            Value::EdgeRef(EdgeId::new(3)),
+            Value::Int64(3),
+            Value::Null,
+            Value::NodeRef(NodeId::new(4)),
+        ] {
+            column.push_value(value);
+        }
+        let mut chunk = DataChunk::new(vec![column]);
+        let passed = |chunk: &DataChunk| -> Vec<usize> {
+            predicate.evaluate_batch(chunk).unwrap().iter().collect()
+        };
+        assert_eq!(passed(&chunk), [0, 4]);
+        for row in 0..5 {
+            let alone = predicate.evaluate(&chunk, row).unwrap();
+            assert_eq!(alone, [0, 4].contains(&row), "row {row}");
+        }
+        chunk.set_selection(SelectionVector::from_predicate(5, |row| row > 0));
+        assert_eq!(passed(&chunk), [4]);
     }
 
     // === STARTS WITH / ENDS WITH / CONTAINS ===

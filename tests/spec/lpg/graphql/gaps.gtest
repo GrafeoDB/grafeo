@@ -1,13 +1,12 @@
-# Known GraphQL LPG implementation gaps
+# GraphQL on LPG data: variables, directives, root fields and aggregation
 #
 # Covers: variable/parameter substitution, directive execution (@skip, @include),
-# multiple root fields, and aggregation. All tests here are skipped because
-# the features are not yet implemented. Expected results reflect correct behavior.
+# multiple root fields, and aggregation.
 
 meta:
   language: graphql
   model: lpg
-  title: GraphQL LPG implementation gaps
+  title: GraphQL variables, directives, root fields and aggregation on LPG data
   dataset: social_network
 
 tests:

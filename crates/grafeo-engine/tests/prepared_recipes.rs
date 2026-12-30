@@ -796,3 +796,196 @@ fn a_sql_range_fold_gives_todays_rows() {
         assert_eq!(prepared, plain, "{id:?}");
     }
 }
+
+/// Statements with a projection below their sort: a RETURN whose other items wait for the LIMIT,
+/// and a WITH that renames, computes nothing and is followed by more of a query.
+const SORTED_PROJECTIONS: [&str; 13] = [
+    "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId ORDER BY m.creationDate DESC LIMIT $n",
+    "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m, m.id AS id, m.creationDate AS created ORDER BY created SKIP $s LIMIT $n",
+    "MATCH (:Person {id: $personId})<-[h:HAS_CREATOR]-(m:Message) RETURN h, m.id ORDER BY m.missing, m.creationDate LIMIT $n",
+    // The key repeats a column that hides its variable.
+    "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.creationDate AS m ORDER BY m.creationDate LIMIT $n",
+    // Renamed names, and swapped ones, where the key reads the node in the column that hides a
+    // variable: as a property, and in a computed key, which no recipe covers.
+    "MATCH (p:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) WITH m AS message, p AS writer ORDER BY message.creationDate LIMIT $n RETURN message.id AS id, writer.firstName AS name",
+    "MATCH (p:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) WITH p AS m, m AS p ORDER BY p.creationDate LIMIT $n RETURN m.firstName AS name, p.id AS id",
+    "MATCH (p:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) WITH p AS m, m AS p ORDER BY coalesce(p.creationDate, 0) LIMIT $n RETURN m.firstName AS name, p.id AS id",
+    // More of the query after the WITH: a pattern, a filter on its far node, a filter alone, a
+    // key as a parameter, and patterns that close.
+    "MATCH (a:Person)-[k:KNOWS]->(b:Person) WITH b, k.creationDate AS since ORDER BY since LIMIT $n MATCH (b)<-[:HAS_CREATOR]-(m:Message) RETURN b.id AS b, m.id AS m, since",
+    "MATCH (a:Person)-[k:KNOWS]->(b:Person) WITH a, k.creationDate AS since ORDER BY since DESC LIMIT $n MATCH (a)-[:LIVES_IN]->(c:City) WHERE c.id > 10 RETURN a.id AS a, c.id AS c, since",
+    "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) WITH m, m.creationDate AS at ORDER BY at LIMIT $n WHERE m.id <> 102 RETURN m.id AS id, at",
+    "MATCH (a:Person)-[k:KNOWS]->(b:Person) WITH a, b, k.creationDate AS since ORDER BY since LIMIT $n MATCH (b)-[:KNOWS]->(c:Person {id: $personId}) RETURN a.id AS a, b.id AS b, c.id AS c",
+    "MATCH (a:Person)-[k:KNOWS]->(b:Person) WITH a, k.creationDate AS since ORDER BY since LIMIT $n MATCH (a)-[:KNOWS]-(c:Person)-[:KNOWS]-(d:Person)-[:KNOWS]-(a) RETURN a.id AS a, c.id AS c, d.id AS d",
+    "MATCH (a:Person)-[k:KNOWS]->(b:Person) WITH a, b, k.creationDate AS since ORDER BY since DESC LIMIT $n MATCH (a)-[:KNOWS]-(c:Person)-[:KNOWS]-(b) RETURN a.id AS a, b.id AS b, c.id AS c",
+];
+
+/// [`people`] with a friendship that makes Alix, Gus and Vincent friends of each other.
+fn friends(config: Config) -> GrafeoDB {
+    let db = people(config);
+    db.execute(
+        "MATCH (v:Person {id: 3}), (a:Person {id: 1}) INSERT (v)-[:KNOWS {creationDate: 6}]->(a)",
+    )
+    .unwrap();
+    db
+}
+
+/// The values of a call: the person, the rows to skip and the rows to keep.
+fn page(person: Value, skip: i64, limit: i64) -> HashMap<String, Value> {
+    HashMap::from([
+        ("personId".to_string(), person),
+        ("s".to_string(), Value::Int64(skip)),
+        ("n".to_string(), Value::Int64(limit)),
+    ])
+}
+
+/// Each statement of [`SORTED_PROJECTIONS`], with its plan saved and called twice, gives the rows
+/// of today's path, in both languages.
+fn sorted_projections_are_todays(db: &GrafeoDB, when: &str) {
+    for query in SORTED_PROJECTIONS {
+        for cypher in [false, true] {
+            let values = page(Value::Int64(1), 1, 2);
+            let expected = today_ordered(db, cypher, query, &values);
+            assert!(expected.is_ok(), "{when}: {query}: {expected:?}");
+            for call in 1..=2 {
+                assert_eq!(
+                    run_ordered(db, cypher, query, values.clone()),
+                    expected,
+                    "{when}, call {call}, cypher {cypher}: {query}"
+                );
+            }
+        }
+    }
+}
+
+/// No row, one, some and all of them, with rows skipped: each call on one saved plan gives the
+/// rows, in order, of the statement with its values written in.
+#[test]
+fn a_projection_below_a_sort_gives_todays_rows() {
+    let db = friends(Config::in_memory());
+    let mut found = [0; SORTED_PROJECTIONS.len()];
+    for (query, found) in SORTED_PROJECTIONS.iter().zip(&mut found) {
+        // No recipe covers a computed key, nor a MATCH that starts at a node bound before it.
+        #[cfg(grafeo_work_counters)]
+        let planned = u64::from(query.contains("coalesce(") || query.contains("$n MATCH"));
+        for cypher in [false, true] {
+            for person in keys() {
+                for (skip, limit) in [(0, 2), (0, 0), (0, 1), (1, 1), (1, 3), (0, 100), (9, 100)] {
+                    let values = page(person.clone(), skip, limit);
+                    #[cfg(grafeo_work_counters)]
+                    let _ = grafeo_common::work::take();
+                    let rows = run_ordered(&db, cypher, query, values.clone());
+                    #[cfg(grafeo_work_counters)]
+                    assert_eq!(
+                        grafeo_common::work::take().get(grafeo_common::work::Work::PlanBuilt),
+                        planned,
+                        "plans built on a call of {query}"
+                    );
+                    assert_eq!(
+                        rows,
+                        today_ordered(&db, cypher, query, &values),
+                        "{query} with {values:?}, cypher {cypher}"
+                    );
+                    *found += rows.unwrap().len();
+                }
+            }
+        }
+    }
+    assert!(
+        found.iter().all(|rows| *rows > 0),
+        "a query without rows: {found:?}"
+    );
+}
+
+/// What changes between two calls counts in the next one: an index, a declared type, a written
+/// key, a map in a column that hides the variable of the key, a compaction.
+#[test]
+fn a_change_between_two_calls_of_a_sorted_projection_counts() {
+    let mut db = friends(Config::in_memory());
+    sorted_projections_are_todays(&db, "at first");
+    for property in ["id", "creationDate"] {
+        db.create_property_index(property).unwrap();
+        sorted_projections_are_todays(&db, "an index more");
+    }
+    for write in [
+        "MATCH (m:Message {id: 103}) SET m.creationDate = 1",
+        "CREATE NODE TYPE Reader (name STRING)",
+        "MATCH (m:Message {id: 104}) SET m.id = {creationDate: 0}",
+        "MATCH (m:Message {id: 105}) SET m.creationDate = 'a text'",
+        "MATCH (m:Message {id: 102}) DETACH DELETE m",
+    ] {
+        db.execute(write).unwrap();
+        sorted_projections_are_todays(&db, write);
+    }
+    for property in ["id", "creationDate"] {
+        assert!(db.drop_property_index(property).unwrap());
+        sorted_projections_are_todays(&db, "an index less");
+    }
+    db.compact().unwrap();
+    sorted_projections_are_todays(&db, "compacted");
+}
+
+/// A saved plan reads each call's own view: an older epoch, a transaction with a change of its
+/// own, and another session beside that transaction.
+#[test]
+fn a_sorted_projection_reads_the_view_of_its_call() {
+    use grafeo_engine::HistoryRetention;
+
+    // Turns the order of every sort key round; twice gives the first order again.
+    let turn = |session: &grafeo_engine::session::Session| {
+        for write in [
+            "MATCH (m:Message) SET m.creationDate = 100 - m.creationDate",
+            "MATCH ()-[k:KNOWS]->() SET k.creationDate = 100 - k.creationDate",
+        ] {
+            session.execute(write).unwrap();
+        }
+    };
+    let values = page(Value::Int64(1), 0, 2);
+    for query in SORTED_PROJECTIONS {
+        let config = Config::in_memory().with_history_retention(HistoryRetention::Forever);
+        let db = friends(config);
+        let session = db.session();
+        let rows = |session: &grafeo_engine::session::Session| {
+            let result = session.execute_with_params(query, values.clone());
+            format!("{:?}", result.unwrap().rows())
+        };
+        let before = rows(&session);
+        let epoch = db.current_epoch();
+        turn(&session);
+        let after = rows(&session);
+        let written = today_ordered(&db, false, query, &values).unwrap();
+        assert_eq!(after, format!("[{}]", written.join(", ")), "{query}");
+        assert_ne!(after, before, "the other order gives other rows: {query}");
+        let older = session.execute_at_epoch_with_params(query, epoch, Some(values.clone()));
+        assert_eq!(
+            format!("{:?}", older.unwrap().rows()),
+            before,
+            "at the older epoch: {query}"
+        );
+
+        let mut own = db.session();
+        own.begin_transaction().unwrap();
+        turn(&own);
+        assert_eq!(rows(&own), before, "with its own change: {query}");
+        assert_eq!(rows(&session), after, "beside a transaction: {query}");
+        own.rollback().unwrap();
+        assert_eq!(rows(&own), after, "rolled back: {query}");
+    }
+}
+
+/// The same on a file: before it is closed, after it is opened again, and after a write then.
+#[cfg(feature = "storage")]
+#[test]
+fn a_sorted_projection_gives_todays_rows_after_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("friends.grafeo");
+    let db = friends(Config::persistent(&path));
+    sorted_projections_are_todays(&db, "new");
+    db.close().unwrap();
+    drop(db);
+    let db = GrafeoDB::open(&path).unwrap();
+    sorted_projections_are_todays(&db, "reopened");
+    db.execute("MATCH (m:Message {id: 103}) SET m.creationDate = 1")
+        .unwrap();
+    sorted_projections_are_todays(&db, "written after the reopen");
+}

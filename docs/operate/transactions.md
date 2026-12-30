@@ -205,8 +205,8 @@ def withdraw(db, account, amount):
 
 ### MERGE and concurrent transactions
 
-Two transactions that `MERGE` the same pattern do not both create it: a MERGE that finds no match claims its
-pattern before it creates it. Values under a `UNIQUE`, `PRIMARY KEY` or `NODE KEY` constraint are claimed the same
+Two transactions that `MERGE` the same pattern do not both create it: a MERGE that finds no match claims the
+pattern it creates. Values under a `UNIQUE`, `PRIMARY KEY` or `NODE KEY` constraint are claimed the same
 way. Of two open transactions that claim one pattern or key value, the one that began first wins, and the other
 fails with the retryable `GRAFEO-T001`:
 
@@ -232,7 +232,7 @@ stays out:
 - Different patterns that each match what the other creates (`MERGE (n:A {k: 1}) ON CREATE SET n:B` against
   `MERGE (:A:B {k: 1})`) do not conflict.
 - A Gremlin `coalesce(V().has(...), addV(...))` upsert is a read and a create, not a MERGE.
-- Updates of existing nodes keep first-writer-wins until 0.6.4: transactions that update the same nodes in
+- Updates of existing nodes are first-writer-wins: transactions that update the same nodes in
   overlapping orders (`MERGE ... ON MATCH SET`, `SET n += ...`, `upsert_nodes` over existing keys) can fail on
   every retry.
 

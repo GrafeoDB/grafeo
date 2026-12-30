@@ -627,7 +627,7 @@ tests:
 
   # IC10. Friend recommendation.
   - name: ic10_friend_recommendation
-    skip: "a pattern predicate inside a list comprehension fails (Internal error: Unsupported EXISTS subquery pattern)"
+    skip: "a pattern predicate inside a list comprehension fails (unsupported: an EXISTS or COUNT subquery is supported here only when it follows one edge from a variable)"
     params:
       personId: 228
       month: 7

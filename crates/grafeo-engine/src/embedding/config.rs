@@ -2,13 +2,18 @@
 
 use std::path::PathBuf;
 
-/// Known model specification for preset variants.
-struct ModelSpec {
+use grafeo_common::utils::error::Error;
+
+/// Known model specification for preset variants, as the model's own repository states it.
+pub(crate) struct ModelSpec {
     repo_id: &'static str,
     model_file: &'static str,
     tokenizer_file: &'static str,
     expected_dimensions: usize,
     display_name: &'static str,
+    pub pooling: Pooling,
+    /// The longest text in tokens, special tokens included; the rest of a longer one is cut.
+    pub max_tokens: usize,
 }
 
 const MINILM_L6_V2: ModelSpec = ModelSpec {
@@ -17,6 +22,8 @@ const MINILM_L6_V2: ModelSpec = ModelSpec {
     tokenizer_file: "tokenizer.json",
     expected_dimensions: 384,
     display_name: "all-MiniLM-L6-v2",
+    pooling: Pooling::Mean,
+    max_tokens: 256,
 };
 
 const MINILM_L12_V2: ModelSpec = ModelSpec {
@@ -25,6 +32,8 @@ const MINILM_L12_V2: ModelSpec = ModelSpec {
     tokenizer_file: "tokenizer.json",
     expected_dimensions: 384,
     display_name: "all-MiniLM-L12-v2",
+    pooling: Pooling::Mean,
+    max_tokens: 128,
 };
 
 const BGE_SMALL_EN_V15: ModelSpec = ModelSpec {
@@ -33,7 +42,19 @@ const BGE_SMALL_EN_V15: ModelSpec = ModelSpec {
     tokenizer_file: "tokenizer.json",
     expected_dimensions: 384,
     display_name: "bge-small-en-v1.5",
+    pooling: Pooling::Cls,
+    max_tokens: 512,
 };
+
+impl ModelSpec {
+    fn files(&self) -> ResolveInfo<'static> {
+        ResolveInfo::Hub {
+            repo_id: self.repo_id,
+            model_file: self.model_file,
+            tokenizer_file: self.tokenizer_file,
+        }
+    }
+}
 
 /// Pre-configured embedding model specifications.
 ///
@@ -62,11 +83,11 @@ const BGE_SMALL_EN_V15: ModelSpec = ModelSpec {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum EmbeddingModelConfig {
-    /// all-MiniLM-L6-v2 (384 dims, ~23MB, fast).
+    /// all-MiniLM-L6-v2 (384 dims, ~90 MB, fast; a text is cut after 256 tokens).
     MiniLmL6v2,
-    /// all-MiniLM-L12-v2 (384 dims, ~33MB, better quality).
+    /// all-MiniLM-L12-v2 (384 dims, ~133 MB, better quality; cut after 128 tokens).
     MiniLmL12v2,
-    /// BGE-small-en-v1.5 (384 dims, ~33MB, popular alternative).
+    /// BGE-small-en-v1.5 (384 dims, ~133 MB, popular alternative; cut after 512 tokens).
     BgeSmallEnV15,
     /// Custom model from a HuggingFace repository.
     HuggingFace {
@@ -118,7 +139,7 @@ impl EmbeddingModelConfig {
     }
 
     /// Returns the internal model spec for preset variants.
-    fn model_spec(&self) -> Option<&'static ModelSpec> {
+    pub(crate) fn model_spec(&self) -> Option<&'static ModelSpec> {
         match self {
             Self::MiniLmL6v2 => Some(&MINILM_L6_V2),
             Self::MiniLmL12v2 => Some(&MINILM_L12_V2),
@@ -130,30 +151,9 @@ impl EmbeddingModelConfig {
     /// Returns the HuggingFace repo ID and file paths for download resolution.
     pub(crate) fn resolve_info(&self) -> ResolveInfo<'_> {
         match self {
-            Self::MiniLmL6v2 => {
-                let spec = &MINILM_L6_V2;
-                ResolveInfo::Hub {
-                    repo_id: spec.repo_id,
-                    model_file: spec.model_file,
-                    tokenizer_file: spec.tokenizer_file,
-                }
-            }
-            Self::MiniLmL12v2 => {
-                let spec = &MINILM_L12_V2;
-                ResolveInfo::Hub {
-                    repo_id: spec.repo_id,
-                    model_file: spec.model_file,
-                    tokenizer_file: spec.tokenizer_file,
-                }
-            }
-            Self::BgeSmallEnV15 => {
-                let spec = &BGE_SMALL_EN_V15;
-                ResolveInfo::Hub {
-                    repo_id: spec.repo_id,
-                    model_file: spec.model_file,
-                    tokenizer_file: spec.tokenizer_file,
-                }
-            }
+            Self::MiniLmL6v2 => MINILM_L6_V2.files(),
+            Self::MiniLmL12v2 => MINILM_L12_V2.files(),
+            Self::BgeSmallEnV15 => BGE_SMALL_EN_V15.files(),
             Self::HuggingFace {
                 repo_id,
                 model_file,
@@ -187,10 +187,35 @@ pub(crate) enum ResolveInfo<'a> {
     },
 }
 
+/// How the vectors a model gives for the tokens of a text become the one vector of the text. The
+/// model's card states it; the wrong one gives vectors that compare badly, without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Pooling {
+    /// The mean over the tokens of the text (`"mean"`).
+    Mean,
+    /// The vector of the first token, `[CLS]` (`"cls"`).
+    Cls,
+}
+
+impl std::str::FromStr for Pooling {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Error> {
+        match name {
+            "mean" => Ok(Self::Mean),
+            "cls" => Ok(Self::Cls),
+            _ => Err(Error::InvalidValue(format!(
+                "unknown pooling '{name}': use 'mean' or 'cls'"
+            ))),
+        }
+    }
+}
+
 /// Options for embedding model loading and inference.
 ///
-/// Use the builder methods to customize batch size and thread configuration.
-/// Defaults are tuned for single-user workloads on CPU.
+/// Use the builder methods to customize batch size, threads, and how a model of your own makes
+/// the vector of a text. Defaults are tuned for single-user workloads on CPU.
 ///
 /// # Examples
 ///
@@ -203,12 +228,17 @@ pub(crate) enum ResolveInfo<'a> {
 /// ```
 #[derive(Debug, Clone)]
 pub struct EmbeddingOptions {
-    /// Maximum batch size for embedding generation.
+    /// Maximum batch size for embedding generation. A model without an `attention_mask` input gets
+    /// its texts one by one.
     pub batch_size: usize,
     /// Number of ONNX intra-op threads (parallelism within a single operation).
     pub intra_threads: usize,
     /// Number of ONNX inter-op threads (parallelism across operations).
     pub inter_threads: usize,
+    /// How token vectors become the vector of a text; `None` takes what the preset states.
+    pub pooling: Option<Pooling>,
+    /// Whether a vector is scaled to length 1; `None` does so for the presets only.
+    pub normalize: Option<bool>,
 }
 
 impl Default for EmbeddingOptions {
@@ -217,6 +247,8 @@ impl Default for EmbeddingOptions {
             batch_size: 32,
             intra_threads: 1,
             inter_threads: 1,
+            pooling: None,
+            normalize: None,
         }
     }
 }
@@ -228,7 +260,8 @@ impl EmbeddingOptions {
         Self::default()
     }
 
-    /// Sets the maximum batch size for embedding generation.
+    /// Sets the maximum batch size for embedding generation. A model without an `attention_mask`
+    /// input gets its texts one by one.
     #[must_use]
     pub fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.batch_size = batch_size;
@@ -254,6 +287,24 @@ impl EmbeddingOptions {
         self.inter_threads = threads;
         self
     }
+
+    /// Sets how the token vectors of a model become the vector of a text.
+    ///
+    /// A model of your own that gives one vector per token does not load without it. It does
+    /// nothing for a model that gives one vector per text.
+    #[must_use]
+    pub fn with_pooling(mut self, pooling: Pooling) -> Self {
+        self.pooling = Some(pooling);
+        self
+    }
+
+    /// Sets whether each vector is scaled to length 1. The presets do so by default, a model of
+    /// your own does not.
+    #[must_use]
+    pub fn with_normalize(mut self, normalize: bool) -> Self {
+        self.normalize = Some(normalize);
+        self
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +325,39 @@ mod tests {
             EmbeddingModelConfig::BgeSmallEnV15.expected_dimensions(),
             Some(384)
         );
+    }
+
+    /// As each model's own repository states them (`1_Pooling`, `sentence_bert_config.json`).
+    #[test]
+    fn a_preset_states_its_pooling_and_its_longest_text() {
+        let stated = |config: EmbeddingModelConfig| {
+            let spec = config.model_spec().unwrap();
+            (spec.pooling, spec.max_tokens)
+        };
+        assert_eq!(
+            stated(EmbeddingModelConfig::MiniLmL6v2),
+            (Pooling::Mean, 256)
+        );
+        assert_eq!(
+            stated(EmbeddingModelConfig::MiniLmL12v2),
+            (Pooling::Mean, 128)
+        );
+        assert_eq!(
+            stated(EmbeddingModelConfig::BgeSmallEnV15),
+            (Pooling::Cls, 512)
+        );
+    }
+
+    #[test]
+    fn a_pooling_is_read_by_the_words_of_the_model_cards() {
+        assert_eq!("mean".parse::<Pooling>().unwrap(), Pooling::Mean);
+        assert_eq!("cls".parse::<Pooling>().unwrap(), Pooling::Cls);
+        for name in ["max", "Mean", ""] {
+            let error = name.parse::<Pooling>().unwrap_err();
+            assert!(matches!(error, Error::InvalidValue(_)), "{error:?}");
+            let text = error.to_string();
+            assert!(text.contains("'mean' or 'cls'"), "{text}");
+        }
     }
 
     #[test]

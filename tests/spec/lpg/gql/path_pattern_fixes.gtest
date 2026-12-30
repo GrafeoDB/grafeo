@@ -16,6 +16,14 @@ meta:
 
 tests:
 
+  - name: a_relationship_with_an_arrow_and_no_closing_dash_has_that_direction
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (a:Person)<-[r](b) RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Gus, Alix]
+
   - name: a_questioned_edge_under_any_shortest_is_refused
     setup:
       - "INSERT (:N {name: 'Alix'})-[:R]->(:N {name: 'Gus'})"

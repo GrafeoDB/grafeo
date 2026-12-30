@@ -98,6 +98,36 @@ tests:
       rows:
         - [Alix, 30, null]
 
+  - name: a_property_after_a_map_holds
+    setup:
+      - "INSERT (:P {name: 'Alix', age: 30})"
+    variants:
+      gql: "MATCH (n:P) SET n = {age: 31}, n.name = 'Gus' RETURN n.name AS name, n.age AS age"
+      cypher: "MATCH (n:P) SET n = {age: 31}, n.name = 'Gus' RETURN n.name AS name, n.age AS age"
+    expect:
+      rows:
+        - [Gus, 31]
+
+  - name: a_property_after_a_plus_map_holds
+    setup:
+      - "INSERT (:P {name: 'Alix', age: 30})"
+    variants:
+      gql: "MATCH (n:P) SET n += {name: 'Vincent'}, n.name = 'Gus' RETURN n.name AS name, n.age AS age"
+      cypher: "MATCH (n:P) SET n += {name: 'Vincent'}, n.name = 'Gus' RETURN n.name AS name, n.age AS age"
+    expect:
+      rows:
+        - [Gus, 30]
+
+  - name: a_property_after_a_map_holds_on_a_relationship
+    setup:
+      - "INSERT (:P {name: 'Alix'})-[:R {w: 1}]->(:P {name: 'Gus'})"
+    variants:
+      gql: "MATCH ()-[r:R]->() SET r = {since: 2020}, r.w = 5 RETURN r.since AS since, r.w AS w"
+      cypher: "MATCH ()-[r:R]->() SET r = {since: 2020}, r.w = 5 RETURN r.since AS since, r.w AS w"
+    expect:
+      rows:
+        - [2020, 5]
+
   - name: plus_a_node_adds_its_properties
     setup:
       - "INSERT (:P {name: 'Alix', age: 30}), (:P {name: 'Gus', city: 'Berlin'})"

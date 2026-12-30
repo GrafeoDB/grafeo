@@ -1,0 +1,526 @@
+# Reviewed differences between 0.6.4 and 0.6.5: case key, fingerprint of the reviewed result, why it changed.
+FY10|gql 23a9a2ee43 A CAST of text that spells no date fails with 22007 (ISO/IEC 39075 data exception); 0.6.4 gave null.
+FY11|gql 46293d2c8e A CAST of a date text with a field out of range fails with 22007, as any text that gives no date; 0.6.4 gave null.
+FY12|gql 2de10a9411 GQL's time zone displacement is hours and minutes, so a CAST of an offset with seconds fails with 22007; 0.6.4 gave null.
+FY13|gql f3d61b0f55 A CAST of text that gives no duration fails with 22G0H (ISO/IEC 39075 20.8); 0.6.4 gave null.
+FY14|gql f2abd66f78 A CAST reads the text past a fraction's ninth digit, here an offset with seconds, and fails with 22007; 0.6.4 dropped it and gave a time without an offset.
+FY15|cypher 31e12e82ce A duration map carries a fraction of a month on past the hours the map gives (openCypher); 0.6.4 cut it in Cypher and gave null in GQL.
+FY15|gql 31e12e82ce A duration map carries a fraction of a month on past the hours the map gives (openCypher); 0.6.4 cut it in Cypher and gave null in GQL.
+FY16|cypher d9b55b9ce0 A temporal text is read to its end, with no sign inside it and no T without a time after it, so these texts give null; 0.6.4 ignored what it could not read.
+FY16|gql d9b55b9ce0 A temporal text is read to its end, with no sign inside it and no T without a time after it, so these texts give null; 0.6.4 ignored what it could not read.
+FY17|cypher 52cb7880c3 An offset is 18 hours at most, with minutes to 59, so the first two give null; 0.6.4 took any.
+FY17|gql 4717fb1942 An offset is 18 hours at most, with minutes to 59, so the first two give null; 0.6.4 took any.
+FY18|cypher 6599d7f2bf timezone moves a value built from a time with an offset to the same instant there, as in openCypher; 0.6.4 gave null or midnight.
+FY18|gql e3aabc0a42 timezone moves a value built from a time with an offset to the same instant there, as in openCypher; 0.6.4 gave null or midnight.
+FY19|gql 65fa2e4322 GQL's datetime and time take the timezone of a map; 0.6.4 dropped it.
+FY1|cypher 481dba545c A date map takes week, ordinalDay, quarter and dayOfQuarter (ISO 8601 week dates, as in openCypher); 0.6.4 ignored them and gave January 1.
+FY1|gql 481dba545c A date map takes week, ordinalDay, quarter and dayOfQuarter (ISO 8601 week dates, as in openCypher); 0.6.4 ignored them and gave January 1.
+FY20|gql 560c802a03 A DATE literal whose text is no date is an error; 0.6.4 returned the text.
+FY21|gql f425c4b623 A DURATION literal whose text is no duration is an error wherever it is written, also in a branch that does not run; 0.6.4 read it as a string.
+FY22|gql faa5d1564d A ZONED TIME literal needs an offset, so one without is an error; 0.6.4 returned the text.
+FY23|gql af76ec651c TIMESTAMP '...' is the DATETIME literal (ISO/IEC 39075 21.2), and the t may be a small letter; 0.6.4 had a syntax error.
+FY2|cypher c4ac9e51b6 A temporal map takes a value to start from, as openCypher does (date with day, date with time); 0.6.4 gave null.
+FY3|cypher 98ebbac81e Cypher's constructors read openCypher's week, ordinal and basic texts; 0.6.4 gave null.
+FY5|cypher f64cbfe9cc localdatetime keeps the local fields of a value with an offset, as openCypher and a cast from ZONED to LOCAL DATETIME do; 0.6.4 gave the UTC fields.
+FY5|gql 4bd2eaf363 localdatetime keeps the local fields of a value with an offset, as openCypher and a cast from ZONED to LOCAL DATETIME do; 0.6.4 gave the UTC fields.
+FY7|cypher 180b426ac2 A duration map carries a fraction down to the smaller parts and counts milliseconds; 0.6.4 cut the fraction in Cypher, gave null in GQL, and ignored milliseconds.
+FY7|gql 180b426ac2 A duration map carries a fraction down to the smaller parts and counts milliseconds; 0.6.4 cut the fraction in Cypher, gave null in GQL, and ignored milliseconds.
+FY8|cypher 50202c1896 A map that mixes two forms of a date (month and week) fails with 22G05 (ISO/IEC 39075 20.27); 0.6.4 ignored the week.
+FY8|gql 50202c1896 A map that mixes two forms of a date (month and week) fails with 22G05 (ISO/IEC 39075 20.27); 0.6.4 ignored the week.
+FY9|cypher f2da5b704f localtime gives a local time: it drops the offset, which 0.6.4 kept.
+FY9|gql 73bce720c0 localtime gives a local time: it drops the offset, which 0.6.4 kept.
+GM10|cypher 1df5d3d720 RETURN * has the name m once, with the new value; 0.6.4 refused it as a duplicate column.
+GM11|cypher 24e5357a13 What GM9 left: nodes 1 and 3, where 0.6.4 left 1 and 2.
+GM15|gql 79836ee699 A MATCH after LET m = z starts from z; 0.6.4 matched the node m was before.
+GM16|gql 8e1e817247 What GM13 and GM14 wrote: both properties are on node 2, where 0.6.4 put them on node 3.
+GM18|gql 927fb88901 What GM17 left: nodes 1 and 3, where 0.6.4 left 1 and 2.
+GM19|cypher 1df5d3d720 WITH DISTINCT * compares the new value of m only, so one row; 0.6.4 compared the old m too.
+GM19|gql 1df5d3d720 WITH DISTINCT * compares the new value of m only, so one row; 0.6.4 compared the old m too.
+GM20|gql 443f8fbd1a A LET after WITH m WHERE runs after the WHERE, so the row stays; 0.6.4 filtered on the new m and gave none.
+GM21|gql a5126cf965 A LET after a WITH reads its own earlier definitions (ISO/IEC 39075, let statement); 0.6.4 did not find a.
+GM23|cypher dd23baa4ee An import ends when UNWIND gives its name a value, so m is undefined after a WITH that leaves it out; 0.6.4 gave 7.
+GM23|gql dd23baa4ee An import ends when UNWIND gives its name a value, so m is undefined after a WITH that leaves it out; 0.6.4 gave 7.
+GM24|cypher dd23baa4ee An import ends when UNWIND gives its name a value, so m is undefined after the aggregation; 0.6.4 gave the imported node.
+GM24|gql dd23baa4ee An import ends when UNWIND gives its name a value, so m is undefined after the aggregation; 0.6.4 gave the imported node.
+GM25|gql 0fc484f996 The item and the position of a FOR need two names (ISO/IEC 39075 14.8 SR 10 c); 0.6.4 gave the position.
+GM26|gql 1393b626c2 LET gives a name a path whatever it held before; 0.6.4 refused a path under the name of a node.
+GM27|gql 689a2c07bb After LET c = 0 - c the count(*) of the WITH is gone, so ordering by it is refused; 0.6.4 sorted by the new c.
+GM5|cypher a35df1b5a6 A MATCH after UNWIND [z] AS m starts from z; 0.6.4 matched the node m was before.
+GM6|cypher 0169553058 An EXISTS after UNWIND [z] AS m reads z; 0.6.4 read the node m was before.
+GM7|cypher 0f2cae870a CALL (m) imports the value m has by now; 0.6.4 imported the one before.
+GM8|cypher 40a8345a06 What GM3 and GM4 wrote: both properties are on node 2, where 0.6.4 put them on node 3.
+GN10|cypher ad356d43a1 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GN11|cypher e73ab62d29 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GN13|cypher ee2e439430 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GN15|cypher 8202a15d29 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GN16|cypher 8133434ea5 Cypher's LOAD CSV keeps the clauses before it: their writes are made and each of their rows meets each row of the file; 0.6.4 dropped them.
+GD2|gql db0d3a3158 A SET reads every row before it writes one, so all 5,000 rows give the old age; 0.6.4 gave the new one from row 2,049 on.
+GD3|gql face81c547 The rows before a CALL that writes are read first, so all three give the old age; 0.6.4 gave the new one from row 2 on.
+GD6|cypher 117873c68e The WHERE before a SET sees the graph as it was, so it keeps all 5,000 rows; 0.6.4 dropped those from row 2,049 on.
+GD7|cypher face81c547 The rows before a MERGE that sets a property are read first, so all three give the old age; 0.6.4 gave the new one from row 2 on.
+GD8|cypher c34c8cd917 The rows before a FOREACH that writes are read first, so all three give the old age; 0.6.4 gave the new one from row 2 on.
+GP1|cypher a0467c4c71 A condition on the outer node inside a NOT EXISTS stays there; 0.6.4 also applied it to the OPTIONAL MATCH after the filter and gave null for its values.
+GP1|gql a0467c4c71 A condition on the outer node inside a NOT EXISTS stays there; 0.6.4 also applied it to the OPTIONAL MATCH after the filter and gave null for its values.
+GP2|cypher a0467c4c71 A condition on the outer node inside a NOT EXISTS stays there; 0.6.4 also applied it to the OPTIONAL MATCH after the filter and gave null for its values.
+GP2|gql a0467c4c71 A condition on the outer node inside a NOT EXISTS stays there; 0.6.4 also applied it to the OPTIONAL MATCH after the filter and gave null for its values.
+GW1|gql 7c550fcd01 An EXISTS whose pattern ends at a node of the row looks for that node; 0.6.4 matched any node there once the EXISTS read another name of the row.
+GW2|gql 5793a1adb6 A NOT EXISTS whose pattern ends at a node of the row looks for that node; 0.6.4 matched any node there and dropped rows.
+GW3|gql 7c550fcd01 As GW1, with the EXISTS beside another condition in an OR.
+GW5|gql 9bf80de342 The second pattern of an EXISTS ends at a node of the row and looks for that node; 0.6.4 matched any node there.
+GW6|cypher b11a0c9a1c The second pattern of a COUNT subquery ends at a node of the row and looks for that node; 0.6.4 counted the matches of any node.
+GW6|gql b11a0c9a1c The second pattern of a COUNT subquery ends at a node of the row and looks for that node; 0.6.4 counted the matches of any node.
+GW7|cypher 3cf4c03354 As GW6, with the count returned: each person gets their own count; 0.6.4 gave the count over all.
+GW7|gql 3cf4c03354 As GW6, with the count returned: each person gets their own count; 0.6.4 gave the count over all.
+GW15|gql dd9aa4a57a What the SETs of the cases before it left: a on the item with a match, b on the two without one; 0.6.4 set a on all three and b on none.
+GW17|gql 6cacf0590b What the DELETE of the case before it left: only the item with a match goes; 0.6.4 deleted all three.
+GW25|cypher dd9aa4a57a What the SETs of the cases before it left: b on the two items without a match, whose COUNT is 0; 0.6.4 counted the matches of any item and set it on none.
+GW27|cypher 6cacf0590b What the DELETE of the case before it left: only the item with a match goes; 0.6.4 deleted all three.
+GT1|cypher d3a64ea3af NOT of a label test of an edge holds for the edges of another type; 0.6.4 gave null and no row.
+GT1|gql d3a64ea3af NOT of a label test of an edge holds for the edges of another type; 0.6.4 gave null and no row.
+GT2|cypher a1a78969a8 A label test reads the node startNode gives, so only the nodes without such an edge are left; 0.6.4 gave null and kept every node.
+GT2|gql a1a78969a8 A label test reads the node startNode gives, so only the nodes without such an edge are left; 0.6.4 gave null and kept every node.
+GT3|cypher c7a079a234 property_exists of a null is null, so the person without a b goes; 0.6.4 gave false and kept that row.
+GT4|gql c7a079a234 property_exists of a null is null, so the person without a b goes; 0.6.4 gave false and kept that row.
+GA3|gql 3cc29c8482 What GA2 left: a property set after SET p = {...} holds; 0.6.4 lost it without an error.
+GA5|gql 8143cc7922 What GA4 left: a property set after SET p += {...} holds; 0.6.4 kept the map's value.
+GA7|gql b25c193140 What GA6 left: as GA3, on an edge.
+GA9|gql 9fdc337655 What GA8 left: a value on the map's own variable reads the graph after the map, as in Cypher, so y is 7; 0.6.4 read the old n.
+GA11|gql ef93086d7e What GA10 left: properties(q) does not hold what a later item of the same SET writes, so p gets no x; 0.6.4 gave it the 5.
+GA16|gql 6f97b3c260 The items of a SET apply in the order written, as in Cypher, so a takes key 1 while b still holds it, which UNIQUE refuses; 0.6.4 wrote b first.
+GA17|gql 30e17cdb79 What GA16 left: the SET failed, so both keys are as before; 0.6.4 had changed them.
+GA18|gql 0197c21812 The items of a SET apply in the order written, as in Cypher, so a gives up key 10 before b takes it; 0.6.4 wrote b first and refused.
+GA19|gql 83311826bd What GA16 and GA18 left: the second SET wrote and the first did not, where 0.6.4 had it the other way round.
+GE5|gql 4facceec28 A stored procedure that writes runs for all 2,100 rows, also under a LIMIT 1; 0.6.4 stopped after the first 1,024.
+GE7|cypher 4facceec28 A stored procedure that writes runs for all 2,100 rows, also under a LIMIT 1; 0.6.4 stopped after the first 1,024.
+GF2|gql 6b5dc9205d The m that CALL yields is a number, so a pattern cannot end at it: 22G12; 0.6.4 matched any node there and returned its id as m.
+GF9|gql b67c543e7b INSERT cannot make a node under the name CALL yields; 0.6.4 made one and lost the yielded value.
+GF10|gql 57d395cb95 MERGE cannot make a node under the name CALL yields; 0.6.4 merged one and lost the yielded value.
+GF11|cypher 74e4c416a9 WITH * takes the names CALL yields along; 0.6.4 did not know m after it.
+GF12|cypher 2092c788a8 RETURN * holds the names CALL yields and groups by them; 0.6.4 left m out and counted over both of its values.
+GF16|gql 117f2ea393 GROUP BY a means the RETURN item of that name, as in GF15; 0.6.4 refused it because a is a variable of the rows too.
+GF17|gql 78fdfbd00b MERGE cannot give a bound node a label, as Cypher's cannot; 0.6.4 dropped the label without an error.
+GF22|cypher 6b5dc9205d The m that CALL yields is a number, so a pattern cannot end at it: 22G12; 0.6.4 matched any node there and returned its id as m.
+GF29|cypher 17ca9bfb37 CREATE cannot make a node under the name CALL yields; 0.6.4 made one and lost the yielded value.
+GF30|cypher 57d395cb95 MERGE cannot make a node under the name CALL yields; 0.6.4 merged one and lost the yielded value.
+GF33|cypher 5d966be177 An EXISTS reads the m that CALL yields; 0.6.4 found no row for it.
+GF34|cypher 5d966be177 A NOT EXISTS reads the m that CALL yields; 0.6.4 found no row for its EXISTS and kept all four.
+GI1|gql bf809dc25b ORDER BY m sorts by the column m after DISTINCT; 0.6.4 sorted by the m of the rows, so LIMIT 1 gave the wrong row.
+GI2|gql 5333d86f3a ORDER BY m sorts by the column m after an aggregate; 0.6.4 sorted by the m of the rows, so LIMIT 1 gave the wrong row.
+GI3|gql bf809dc25b As GI1, in a WITH that sorts by an expression over m.
+GI4|gql bf809dc25b As GI2, in a WITH.
+GI6|cypher bf809dc25b ORDER BY m sorts by the column m after DISTINCT; 0.6.4 sorted by the m of the rows, so LIMIT 1 gave the wrong row.
+GI7|cypher 5333d86f3a ORDER BY m sorts by the column m after an aggregate; 0.6.4 sorted by the m of the rows, so LIMIT 1 gave the wrong row.
+GI8|cypher bf809dc25b As GI6, in a WITH that sorts by an expression over m.
+GI9|cypher bf809dc25b As GI7, in a WITH.
+GX1|cypher c8675a94a3 A condition on the row's node inside a NOT EXISTS stays there (#863); 0.6.4 also asked it of the OPTIONAL MATCH after the filter and gave null for its values.
+GX1|gql c8675a94a3 A condition on the row's node inside a NOT EXISTS stays there (#863); 0.6.4 also asked it of the OPTIONAL MATCH after the filter and gave null for its values.
+GX2|cypher c0e24b7731 As GX1, with the filter over a pair of nodes (#863); 0.6.4 gave null for the f of Jules.
+GX2|gql c0e24b7731 As GX1, with the filter over a pair of nodes (#863); 0.6.4 gave null for the f of Jules.
+GX4|cypher 5961c3291c The list pattern reads the n of its row (#864); 0.6.4 took any person in Amsterdam, so each list had one name.
+GX5|cypher 9a0523f64c The EXISTS in the list pattern reads the n of its row (#864); 0.6.4 found nobody, so each list was empty.
+GX6|cypher 2ece2d5589 A path that comes back to its new node ends at that node (#865), which no city does; 0.6.4 took two nodes and kept all five people.
+GX6|gql 2ece2d5589 A path that comes back to its new node ends at that node (#865), which no city does; 0.6.4 took two nodes and kept all five people.
+GX7|cypher 32e3c346b8 As GX6 with NOT EXISTS (#865), so all five people stay; 0.6.4 dropped them all.
+GX7|gql 32e3c346b8 As GX6 with NOT EXISTS (#865), so all five people stay; 0.6.4 dropped them all.
+GX10|cypher bfdc2047f3 An EXISTS answers for a null of the row too (#867), so the null stays; 0.6.4 gave no row.
+GX10|gql bfdc2047f3 An EXISTS answers for a null of the row too (#867), so the null stays; 0.6.4 gave no row.
+GX11|cypher def6255edd As GX10 with NOT EXISTS (#867), so only the 1 stays; 0.6.4 kept the null as well.
+GX11|gql def6255edd As GX10 with NOT EXISTS (#867), so only the 1 stays; 0.6.4 kept the null as well.
+GX14|cypher 2ece2d5589 A null is no node, so MATCH (b) of a null b drops the row; 0.6.4 kept it.
+GX14|gql 2ece2d5589 A null is no node, so MATCH (b) of a null b drops the row; 0.6.4 kept it.
+GX17|cypher 5122d4197e A null is no node, so the COUNT over it is 0; 0.6.4 gave 1.
+GX17|gql 5122d4197e A null is no node, so the COUNT over it is 0; 0.6.4 gave 1.
+GX24|gql ff5e45002c What the SET and the DELETE of the cases before it left: a = 1 on both nodes with a match, and only node 2 deleted; 0.6.4 wrote a on none.
+GX34|cypher ff5e45002c What the SET and the DELETE of the cases before it left: a = 1 on both nodes with a match, and only node 2 deleted; 0.6.4 wrote a on none.
+GY1|gql 32e3c346b8 The map and the WHERE of a subquery's pattern both read the row's n; 0.6.4 gave no row.
+GY2|gql 2ece2d5589 The map and the WHERE of a subquery's pattern both read the row's n; 0.6.4 kept every row.
+GY3|gql 32e3c346b8 The map and the WHERE of a subquery's pattern both read the row's n; 0.6.4 gave no row.
+GY4|gql 4850b2a0c6 The map and the WHERE of a subquery's pattern both read the row's n; 0.6.4 gave no row.
+GY5|gql 4850b2a0c6 The map of the second MATCH and the WHERE both read the row's n; 0.6.4 gave no row.
+GY6|cypher 32e3c346b8 A subquery's later pattern reads the row's n in its map; 0.6.4 gave no row.
+GY6|gql 32e3c346b8 A subquery's later pattern reads the row's n in its map; 0.6.4 gave no row.
+GY7|cypher 2ece2d5589 A subquery's later pattern reads the row's n in its map; 0.6.4 counted 0 for every row.
+GY7|gql 2ece2d5589 A subquery's later pattern reads the row's n in its map; 0.6.4 counted 0 for every row.
+GY8|cypher ab9ceac9c0 The map of a subquery's first pattern reads the row's n beside a second pattern; 0.6.4 gave no row.
+GY8|gql ab9ceac9c0 The map of a subquery's first pattern reads the row's n beside a second pattern; 0.6.4 gave no row.
+GY9|cypher 1c35c1c2db A subquery's later pattern reads the row's n in its map; 0.6.4 counted 0.
+GY9|gql 1c35c1c2db A subquery's later pattern reads the row's n in its map; 0.6.4 counted 0.
+GY14|gql f05e9001de What GY12 and GY13 wrote: a on node 1 and b on node 3, whose conditions hold; 0.6.4 wrote neither.
+GY22|cypher f05e9001de What GY20 and GY21 wrote: a on node 1 and b on node 3, whose conditions hold; 0.6.4 wrote only a.
+GY16|gql e22ba2a91f What GY15 wrote: c on nodes 1 and 2, as the pattern exists for node 3; 0.6.4 wrote it on all three.
+GY24|cypher e22ba2a91f What GY23 wrote: c on nodes 1 and 2, as the pattern exists for node 3; 0.6.4 wrote it on all three.
+GY18|gql 1542616e54 What GY17 left: node 1, which has a later node of its k; 0.6.4 deleted all three.
+GY36|gql 1db8941709 The map of the OPTIONAL MATCH reads n, so node 2 finds node 1; 0.6.4 compared with null and found none.
+GY42|cypher 1db8941709 The map of the OPTIONAL MATCH reads n, so node 2 finds node 1; 0.6.4 compared with null and found none.
+GY38|gql 960d58919d What GY37 wrote: a on node 2, from the node its OPTIONAL MATCH finds; 0.6.4 wrote null.
+GY44|cypher 960d58919d What GY43 wrote: a on node 2, from the node its OPTIONAL MATCH finds; 0.6.4 wrote null.
+GY40|gql c5060ce7c2 What GY39 left: node 2, whose OPTIONAL MATCH finds a node; 0.6.4 deleted all three.
+GY46|cypher c5060ce7c2 What GY45 left: node 2, whose OPTIONAL MATCH finds a node; 0.6.4 deleted all three.
+GY48|gql 61c5324402 A subquery in a map names the elements of its whole MATCH, so n is the node at the other end, with one edge; 0.6.4 took any node and counted 2.
+GY52|cypher 61c5324402 A subquery in a map names the elements of its whole MATCH, so n is the node at the other end, with one edge; 0.6.4 took any node and counted 2.
+GY50|gql 6f51859a55 What GY49 left: it deleted node 2, which its subquery's count matches; 0.6.4 deleted nothing.
+GY54|cypher 6f51859a55 What GY53 left: it deleted node 2, which its subquery's count matches; 0.6.4 deleted nothing.
+GY55|gql 51d167f03b The n in the node's WHERE is the n of the MATCH, so only the edges from Alix; 0.6.4 took any node and kept every edge.
+GY56|gql c9a24fb01e The n in the node's WHERE is the n of the MATCH, so every edge but those from Alix; 0.6.4 took any node and gave none.
+GY57|gql f993f87710 DIFFERENT EDGES works with a repeated pattern of two edges, whose walks of 2 and 4 different edges are counted; 0.6.4 matched none.
+HA1|cypher aaa3abe61a A subquery that reads a variable the statement does not have is an error; 0.6.4 read it as null, so NOT EXISTS kept every row.
+HA1|gql aaa3abe61a A subquery that reads a variable the statement does not have is an undefined variable; 0.6.4 gave an internal error.
+AY2|cypher f007ec1cd0 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+EN1|gql d2245f01e0 A MERGE whose pattern has a null property is an error in GQL too, as in Cypher; 0.6.4 wrote a node without it.
+EN2|gql d2245f01e0 As EN1, the same statement a second time.
+EN3|gql d2245f01e0 As EN1, with the null in a parameter.
+EN4|cypher d2245f01e0 The null of a parameter in a MERGE of a path is an error; 0.6.4 took it for no condition.
+EN7|gql 1f12d699bb The MERGEs with a null wrote nothing, so there is no node; 0.6.4 had the two nodes of EN1.
+EN8|gql abcdc94af3 As EN7, for the relationships.
+EN9|cypher d2dbdc0f25 A row whose MERGE key is null fails the statement; 0.6.4 wrote a node without the key.
+EN9|gql d2dbdc0f25 A row whose MERGE key is null fails the statement; 0.6.4 wrote a node without the key.
+EN11|cypher d2484e59b7 The failed EN9 left no node without a key; 0.6.4 had one.
+EN11|gql d2484e59b7 The failed EN9 left no node without a key; 0.6.4 had one.
+EX1|cypher 6f3b307ad9 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+GL2|gql c7a079a234 A condition on the last node that reads the path chooses among the paths; 0.6.4 did not know e.
+GL6|gql 02b376a3a2 A condition of the first node that reads the last one sees it; 0.6.4 read it as null and counted 0.
+GL7|gql cbfb7e3416 A condition on an end that reads a repeated edge is refused, as it needs every path; 0.6.4 answered from one path for each pair.
+GL10|gql dccc92e762 What GL9 left: node 1 has an edge with w 4 and stays; 0.6.4 looked at its other edge and deleted it.
+GQ1|cypher afa250b8c8 A map projection of null is null, as in openCypher; 0.6.4 gave a map of nulls.
+GQ2|cypher 32054397dc A map projection of null is null, as in openCypher; 0.6.4 gave the map {x: 1}.
+GQ3|cypher 21fa534e7d A map projection of null is null, which collect leaves out; 0.6.4 collected a map of nulls.
+GQ4|cypher a0c6f88ac2 A map projection of null is null, as in openCypher; 0.6.4 gave a map of nulls.
+GR1|gql ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
+GR2|gql ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 gave an internal error.
+GR3|gql ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
+GR5|gql 45c6478eaa The alias of an aggregate is an undefined variable for the items beside it; 0.6.4 gave an internal error.
+GR8|gql 6d033a6bc2 The WHERE of a WITH reads its aliases and the names that came in, so the row with 2 passes; 0.6.4 did not know x.
+GR21|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
+GR22|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 gave an internal error.
+GR23|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null.
+GR24|cypher ddfeda5636 A name that the item list itself sets is an undefined variable in that list; 0.6.4 read it as null, so no row passed.
+GR25|cypher 45c6478eaa The alias of an aggregate is an undefined variable for the items beside it; 0.6.4 gave an internal error.
+GR29|cypher a727d79784 An item that reads an alias of its own clause is an undefined variable; 0.6.4 read it as null.
+GS1|gql b419d485a9 ORDER BY reads a variable that is returned under another name; 0.6.4 read x as null, so the LIMIT kept the first two rows.
+GS2|gql 9a131be751 ORDER BY reads a variable that is returned under another name; 0.6.4 gave an internal error.
+GS3|gql 9a131be751 ORDER BY reads a variable that is returned under another name; 0.6.4 read x as null and did not sort.
+GS4|gql a82457361c ORDER BY reads a variable that is returned under another name; 0.6.4 gave an internal error.
+GS7|gql 361b81ac8c ORDER BY reads z, which is not returned; 0.6.4 read it as null and did not sort.
+GS8|gql d13695ac91 ORDER BY reads the returned x and z, which is not returned; 0.6.4 read z as null and did not sort.
+GS21|cypher b419d485a9 ORDER BY reads a variable that is returned under another name; 0.6.4 read x as null, so the LIMIT kept the first two rows.
+GS22|cypher 9a131be751 ORDER BY reads a variable that is returned under another name; 0.6.4 gave an internal error.
+GS23|cypher 9a131be751 ORDER BY reads a variable that is returned under another name; 0.6.4 read x as null and did not sort.
+GS24|cypher a82457361c ORDER BY reads a variable that is returned under another name; 0.6.4 gave an internal error.
+GS27|cypher 361b81ac8c ORDER BY reads z, which is not returned; 0.6.4 read it as null and did not sort.
+GS28|cypher d13695ac91 ORDER BY reads the returned x and z, which is not returned; 0.6.4 read z as null and did not sort.
+GS43|gql e4eaa0b8e7 ORDER BY a subquery reads n, which the WITH passes on as m, so Vincent with one edge is before Mia with none; 0.6.4 sorted by the name only.
+GS45|gql 70d6c5e150 ORDER BY an expression over a subquery reads this row's n; 0.6.4 sorted by the name only.
+GS46|gql bd1e9c8afe ORDER BY EXISTS reads this row's n, so Vincent, the oldest, is first; 0.6.4 gave an internal error.
+GS63|cypher e4eaa0b8e7 ORDER BY a subquery reads n, which the WITH passes on as m, so Vincent with one edge is before Mia with none; 0.6.4 sorted by the name only.
+GS65|cypher 70d6c5e150 ORDER BY an expression over a subquery reads this row's n; 0.6.4 sorted by the name only.
+GS66|cypher bd1e9c8afe ORDER BY EXISTS reads this row's n, so Vincent, the oldest, is first; 0.6.4 gave an internal error.
+GS71|cypher 63d239ef90 A subquery after WITH and ORDER BY, SKIP or LIMIT that names a variable the WITH dropped is an error; 0.6.4 took any node of that name and kept every row.
+GS72|cypher 63d239ef90 A subquery after WITH and ORDER BY, SKIP or LIMIT that names a variable the WITH dropped is an error; 0.6.4 took any node of that name and kept every row.
+GS73|cypher 63d239ef90 A subquery after WITH and ORDER BY, SKIP or LIMIT that names a variable the WITH dropped is an error; 0.6.4 took any node of that name and kept every row.
+GS78|cypher 63d239ef90 A subquery after WITH and ORDER BY, SKIP or LIMIT that names a variable the WITH dropped is an error; 0.6.4 took any node of that name and kept every row.
+GY58|gql d3a64ea3af The label of an inner node holds in every repetition; 0.6.4 asked it of the last node only.
+GY59|gql 8ca0e77970 The map of an inner node holds in every repetition; 0.6.4 asked it of the last node only.
+GY60|gql 9437d37475 The WHERE of an inner node reads that node in every repetition; 0.6.4 did not know the name.
+GY63|gql ab086659b5 What GY62 left: all three nodes, as the second a is no GyP; 0.6.4 deleted node 1.
+HB1|cypher 578b645fac A list of numbers equals the vector it would be stored as; 0.6.4 never found the two equal.
+HB1|gql 578b645fac A list of numbers equals the vector it would be stored as; 0.6.4 never found the two equal.
+HB2|cypher 7e08a93bc0 A list of numbers equals the vector it would be stored as; 0.6.4 never found the two equal.
+HB2|gql 7e08a93bc0 A list of numbers equals the vector it would be stored as; 0.6.4 never found the two equal.
+HB3|cypher 4305c85a4b A list of numbers equals the vector it would be stored as; 0.6.4 never found the two equal.
+HB3|gql 4305c85a4b A list of numbers equals the vector it would be stored as; 0.6.4 never found the two equal.
+HB4|cypher 4305c85a4b A list of numbers equals the vector it would be stored as; 0.6.4 never found the two equal.
+HB4|gql 4305c85a4b A list of numbers equals the vector it would be stored as; 0.6.4 never found the two equal.
+HC1|cypher 537653b462 inf is the query's variable of that name; 0.6.4 read the number.
+HC1|gql 537653b462 inf is the query's variable of that name; 0.6.4 read the number.
+HC2|cypher 2254a5d49c nan is the query's variable of that name; 0.6.4 read the number, so no row passed.
+HC2|gql 2254a5d49c nan is the query's variable of that name; 0.6.4 read the number, so no row passed.
+HC4|cypher e99d4daab9 infinity in the list comprehension is its own variable; 0.6.4 read the number there.
+HC4|gql e99d4daab9 infinity in the list comprehension is its own variable; 0.6.4 read the number there.
+HD1|cypher e66da7f131 ORDER BY a.age reads the property, not the alias a_age; 0.6.4 sorted by the alias, so the LIMIT kept the oldest.
+HD1|gql e66da7f131 ORDER BY a.age reads the property, not the alias a_age; 0.6.4 sorted by the alias, so the LIMIT kept the oldest.
+HD2|cypher f506189746 sum(a.age) adds the property, not the alias a_age; 0.6.4 gave the sum of the alias twice.
+HD2|gql f506189746 sum(a.age) adds the property, not the alias a_age; 0.6.4 gave the sum of the alias twice.
+HD3|cypher 826a5a3fed a.age as a group key is the property, not the alias a_age; 0.6.4 grouped by the alias.
+HD3|gql 826a5a3fed a.age as a group key is the property, not the alias a_age; 0.6.4 grouped by the alias.
+HD4|cypher 5728de9836 A name that the RETURN gives is its column in the ORDER BY, and a text has no age; 0.6.4 sorted by the node a.
+HD4|gql 5728de9836 A name that the RETURN gives is its column in the ORDER BY, and a text has no age; 0.6.4 sorted by the node a.
+HD7|sql 724cb44703 ORDER BY a.name reads the column of COLUMNS (a.name AS who); 0.6.4 gave an internal error.
+HD8|sql f0c65d1c8f p.age is the property, not the column p_age; 0.6.4 gave the column.
+HD9|sql a993487bcf MIN(a.name) reads the column of COLUMNS (a.name AS who), not a_name; 0.6.4 gave an internal error.
+HE1|cypher 1542616e54 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+HE2|cypher 1542616e54 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+HE3|cypher c5060ce7c2 percentileDisc gives the first value whose share of the rows reaches the percentile, as it is; 0.6.4 gave 1.0.
+HE4|cypher 13a4386d86 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+HE5|cypher 580ba80651 percentileDisc gives the first value whose share of the rows reaches the percentile, as it is; 0.6.4 gave 4.0.
+HE6|cypher 580ba80651 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+HE7|cypher ea7e72ed72 percentileDisc gives the first value whose share of the rows reaches the percentile, so 35 for Alix, and an integer as it is; 0.6.4 gave the one below, as a float.
+HE8|cypher 49c5771142 percentileDisc gives the integer as it is, so p / 2 is an integer division; 0.6.4 gave 1.5.
+HF1|cypher b083059e1a A path length may be hexadecimal, so *0x2 is two steps; 0.6.4 read it as one.
+HF2|cypher 4ef43e7ea1 A path length may be octal or hexadecimal, so 0o1..0x2 is one to two steps; 0.6.4 followed longer paths too.
+HF3|cypher 44be1cc17b A lower bound that does not fit in 32 bits is an error; 0.6.4 read it as 1.
+HF4|cypher 44be1cc17b A lower bound that does not fit in 32 bits is an error; 0.6.4 read it as 1.
+HG1|cypher b99c1fa978 The alias of a pattern comprehension is no name for the items beside it; 0.6.4 compared the count's own x with it and counted 0.
+HG2|cypher 5a4c8a3414 The alias of a pattern comprehension is no name for the items beside it; 0.6.4 failed, as it was a list where the count wants a node.
+HG3|cypher ad62dbce17 The alias of a pattern comprehension is no name for the items beside it; 0.6.4 failed, as it was a list where the EXISTS wants a node.
+HH1|gql bf47a2e0c6 A name inside a repeated part is the list of its elements outside it, one per repetition; 0.6.4 did not know the name.
+HH2|gql a0b55979cc As HH1 for a part repeated once, whose lists have one element.
+HH3|gql 04dacae874 A property of a list is an error that says how to read one element or all; 0.6.4 gave the first and the last node of the whole match.
+HH4|gql 33c78597e0 As HH1, for the first element of the list alone.
+HH6|gql 9d9bad2e02 size(x) is the number of repetitions; 0.6.4 did not know the name.
+HH8|gql 3f3cb0ebae A name bound before cannot be a list in a repeated part, and the error says to write it beside the part; 0.6.4 took it as the first node.
+HH9|gql 6cfe88594d The way out of HH8: x stands beside the part, and the last y of the list is the end of each match; 0.6.4 gave null.
+HH10|sql 41f87e7ea4 As HH6 in SQL/PGQ, for the nodes and the edges.
+HH11|sql 927db4ddb5 As HH3 in SQL/PGQ, where 0.6.4 did not know the name; the error names what COLUMNS can return instead.
+HH12|gql 12ec88bd3d No repetition asks nothing of the labels and properties inside the part, so each person is a match with themselves too, 5 beside the 2 routes from Alix; 0.6.4 kept Alix alone.
+HH13|gql 02cc2041f7 As HH12 with {0} alone: all 5 persons; 0.6.4 gave Alix.
+HH14|gql 5942d6f0e7 As HH12 with a condition on the node behind the part, which the match without a repetition meets too: Vincent and Jules, and Vincent from Alix; 0.6.4 did not know t.
+HH15|gql 9d9d794e08 As HH13 in an OPTIONAL MATCH: t is there for everyone; 0.6.4 found it for Alix alone.
+HH16|sql 12ec88bd3d As HH12, in SQL/PGQ.
+HH17|gql 7ffe29d89b An aggregate over the nodes of a repeated part is an error that names two ways out; 0.6.4 aggregated the last node of every path (5 names).
+HH19|gql bad5d44068 An edge with {1} of its own is also a list in the WHERE of its part, so size(e) = 1 holds for all 10 matches; 0.6.4 found none.
+HH23|gql 270a3c3a35 SAME and ALL_DIFFERENT compare what an expression yields, here the ends of the edge: true for all 5 edges; 0.6.4 gave null for anything but a plain name.
+HI2|gql d3ff3c9088 A label on a node beside a repeated part in parentheses of its own is an error that says where to write it; 0.6.4 ignored the label and counted 5 routes, though none starts in a city.
+L16|cypher f406ece0d5 percentileDisc gives the integer as it is; 0.6.4 gave it as a float.
+GG1|gql 7286ef2908 An EXISTS after a union of path patterns reads the nodes of every side, so the rows that bind c stay; 0.6.4 gave none.
+GG2|gql a50c548055 As GG1, under NOT, over a node only the second side binds; 0.6.4 failed with a type error.
+GO1|gql 63007d34ca An OPTIONAL MATCH in a subquery gives a row when its WHERE matches nothing, so every person counts 1; 0.6.4 dropped the row.
+GO2|gql 63007d34ca As GO1, with a condition on the outer row.
+GO3|gql 20233fc7fc As GO1, in a NOT EXISTS: the body always gives a row, so no person is left; 0.6.4 kept three.
+GU1|cypher cb3292d08a Two \u escapes that hold a surrogate pair are one character (#858); 0.6.4 kept them as text.
+GU1|gql cb3292d08a Two \u escapes that hold a surrogate pair are one character (#858); 0.6.4 kept them as text.
+GU4|cypher 6dc941a626 As GU1: the lone surrogate before the pair stays text (#858).
+GU4|gql 6dc941a626 As GU1: the lone surrogate before the pair stays text (#858).
+GU6|cypher 56e073bdb8 A \u escape takes four hex digits and no sign, so this one stays text (#858); 0.6.4 read it as A.
+GU6|gql 56e073bdb8 A \u escape takes four hex digits and no sign, so this one stays text (#858); 0.6.4 read it as A.
+GU8|sql 8572aa124a As GU1, in SQL/PGQ (#858).
+GU9|gremlin 3bc2f9e93c Gremlin reads \u escapes, a surrogate pair as one character (#858); 0.6.4 dropped the backslashes.
+GU10|gremlin 3bc2f9e93c What GU9 wrote (#858).
+GZ1|cypher e594f0fd03 A path's name must be new in its MATCH (openCypher), so a second path of that name is an error; 0.6.4 gave no rows.
+GZ1|gql e0bf8574fd Two paths of one MATCH cannot share a name; 0.6.4 gave every combination.
+GZ2|cypher e594f0fd03 A path cannot take a name that is already bound (openCypher); 0.6.4 gave every combination.
+GZ2|gql 4c9da86f25 A path name bound before joins on the same path, so two rows are left; 0.6.4 gave every combination.
+GZ3|cypher e594f0fd03 As GZ2, with the name carried through a WITH.
+GZ3|gql 4c9da86f25 As GZ2, with the name carried through a WITH.
+GZ4|cypher 58e02bc18d As GZ2, in an OPTIONAL MATCH; 0.6.4 joined on the path in this form.
+GZ5|cypher 074c57cc83 As GZ2, with a name that holds a number; 0.6.4 ignored the number.
+GZ5|gql 1a5d83613c As GZ2, with a name that holds a number, which equals no path; 0.6.4 ignored the number.
+GZ9|cypher f5eeb77d7c A path a subquery names is its own, whatever the outer query calls p; 0.6.4 gave no rows.
+GZ9|gql f5eeb77d7c A path a subquery names is its own, whatever the outer query calls p; 0.6.4 gave no rows.
+GZ10|cypher f5eeb77d7c As GZ9, with length(p) read in the body.
+GZ10|gql f5eeb77d7c As GZ9, with length(p) read in the body; 0.6.4 failed with an internal error.
+GZ11|gql 39d8df721e As GZ9, in a CALL over a quantified pattern: length(p) is the inner path's 2; 0.6.4 gave the outer path's 1.
+HN1|cypher 6ce6272107 A comment without its end is a syntax error (#881); 0.6.4 dropped the rest of the query, here the LIMIT.
+HN1|gql b06707f88d A comment without its end is a syntax error (#881); 0.6.4 dropped the rest of the query, here the LIMIT.
+HN2|sql 87eaac8bd3 As HN1, in SQL/PGQ (#881).
+HN3|cypher 4a0d2e79ce A relationship without the end of its arrow is a syntax error (#881); 0.6.4 read it as either direction.
+HP7|gql c2f0194831 A union in a COUNT's MATCH counts the rows of both sides; 0.6.4 failed with an internal error.
+HP8|gql 32e3c346b8 The WHERE of an EXISTS over a quantified pattern reads the outer row; 0.6.4 gave no rows.
+M41|cypher a8f10a88fb Each subquery beside an aggregate keeps its own value (#860, #862); 0.6.4 gave the first the value of the second.
+M41|gql a8f10a88fb Each subquery beside an aggregate keeps its own value (#860, #862); 0.6.4 gave the first the value of the second.
+M42|cypher b0379ec688 As M41, with two EXISTS in a WITH (#860, #862).
+M42|gql b0379ec688 As M41, with two EXISTS in a WITH (#860, #862).
+M43|cypher 1ddba213d0 As M41, with a subquery repeated beside a sum (#860, #862).
+M43|gql 1ddba213d0 As M41, with a subquery repeated beside a sum (#860, #862).
+M44|gql b4caf6bfc8 As M41, with VALUE subqueries and a written GROUP BY (#860, #862).
+M45|gql 65e878ea5c As M41, with a HAVING that repeats one of them (#860, #862).
+M46|cypher 5947333bc8 ORDER BY takes the subquery it repeats, here the homes (#860, #862); 0.6.4 sorted by the other one.
+M46|gql 5947333bc8 ORDER BY takes the subquery it repeats, here the homes (#860, #862); 0.6.4 sorted by the other one.
+M47|cypher a8f10a88fb A pattern comprehension can be a grouping key; 0.6.4 failed with an undefined variable.
+M48|cypher 0ccf5e862c A subquery over a node that is no grouping key is an error beside an aggregate; 0.6.4 counted every KNOWS edge.
+M48|gql 0ccf5e862c A subquery over a node that is no grouping key is an error beside an aggregate; 0.6.4 counted every KNOWS edge.
+M49|gql 95ec6c3115 HAVING in a CALL body reads the imported variables, so only who lives somewhere is left; 0.6.4 kept every row.
+M50|gql 56a4688c5b As M49, in the WHERE of a WITH with an aggregate; 0.6.4 gave 0 for everyone.
+M51|cypher 0ccf5e862c As M48, with the subquery in a list comprehension.
+M51|gql 0ccf5e862c As M48, with the subquery in a list comprehension.
+M52|gql 50096095f2 A count in a VALUE body keeps its GROUP BY and LIMIT, so the largest city has 1; 0.6.4 counted all rows.
+M53|gql a8bef521a9 LIMIT 0 in a VALUE body leaves no row, so the value is null; 0.6.4 gave the count.
+GS79|gql aec59ef631 RETURN DISTINCT gives a row once whatever its ORDER BY reads: no Person has a city, so the only row is null; 0.6.4 gave it once for each count (1 and 2).
+GS80|gql aec59ef631 As GS79, with a LIMIT 2 that the one distinct row does not fill.
+GS99|cypher aec59ef631 As GS79, in Cypher.
+GS100|cypher aec59ef631 As GS80, in Cypher.
+HJ1|gql 8fb9f5f2a4 A node from a CALL body with an ORDER BY stays a node (#886): Alix knows Gus and Jules, so the first by name is Gus, with his label; 0.6.4 gave a map, whose labels are null.
+HJ2|gql 73a28596f4 As HJ1 for a MATCH that starts at the node: Gus and Jules come first, who know Vincent and Mia; 0.6.4 refused the map.
+HJ3|gql feb1cdeeab As HJ1: z <> m is false for Gus himself, so four are left; 0.6.4 compared him with a map and kept all five.
+HJ4|gql aa1c7cb55b As HJ1, with DISTINCT and a count as the key: the two that Alix knows come first, because she knows two and the others one or none, and each has its label.
+HJ5|gql f3f9a2e27d As HJ1 for a node in a list: z IN ms is true for Gus; 0.6.4 held a map in the list.
+HJ6|gql 292db9fad4 As HJ1 for an edge: the edge from Alix to Gus (2010) has its type; 0.6.4 gave null.
+HJ8|gql 8fb9f5f2a4 A node from a GQL VALUE stays a node, with or without an ORDER BY, so Gus has his label; 0.6.4 gave a map, whose labels are null.
+HJ9|gql feb1cdeeab As HJ8: z <> m is false for Gus himself, so four are left; 0.6.4 kept all five.
+HJ10|gql 2bee26cbcc As HJ8 for a VALUE that reads the row: each person has the first by name that they know, with its label, and Mia, who knows nobody, has null.
+HJ12|gql 292db9fad4 As HJ8 for an edge: the oldest KNOWS (2010) has its type; 0.6.4 gave null.
+HJ21|cypher 8fb9f5f2a4 As HJ1, in Cypher.
+HJ22|cypher 73a28596f4 As HJ2, in Cypher.
+HJ23|cypher feb1cdeeab As HJ3, in Cypher.
+HJ24|cypher aa1c7cb55b As HJ4, in Cypher.
+HJ25|cypher f3f9a2e27d As HJ5, in Cypher.
+HJ26|cypher 292db9fad4 As HJ6, in Cypher.
+HJ28|cypher bedc3f6296 The nodes of a pattern comprehension are nodes in a WHERE too, so z IN finds the two that Alix knows; 0.6.4 held records and found none.
+HJ29|cypher 6ec02d003c As HJ28 under NOT: the three that Alix does not know, herself among them; 0.6.4 kept all five.
+HJ30|cypher 2a4554e085 As HJ28 for the edges of a comprehension: the two KNOWS edges that leave Alix (2010 and 2018); 0.6.4 found none.
+HJ31|cypher b17169b589 The sides of a UNION give the same columns, and a side without a RETURN gives none, so this is an error; 0.6.4 took the column from the name of its variable.
+HJ33|gql bb1dbf1cc0 ORDER BY m._id in a CALL body sorts by the node's id (#882), and the highest is Mia's, the last person inserted; 0.6.4 did not sort and gave Alix.
+HJ34|cypher bb1dbf1cc0 As HJ33, in Cypher (#882).
+HJ35|cypher c7015b364e A procedure call that is a whole side of a UNION gives its YIELD columns, here the labels City and Person beside Q; 0.6.4 had an internal error.
+HJ36|cypher a110e8fdcc A side of a UNION that ends in a procedure call and has imported variables needs a RETURN, and the error says so; 0.6.4 gave null for Alix in the other side.
+HJ37|gql b52639bfd1 A node that a stored procedure yields is that node, so z <> q is false for Gus and only Alix is left; 0.6.4 compared him with a map and kept both.
+HJ38|cypher b52639bfd1 As HJ37, in Cypher.
+HJ39|gql b52639bfd1 As HJ37 for a list of nodes: NOT z IN q is false for Gus.
+HJ40|cypher b52639bfd1 As HJ39, in Cypher.
+HJ47|cypher 5f93e426e0 WITH DISTINCT * compares what the * returns, here a alone (#873): Alix, who knows two, comes once; 0.6.4 compared the unnamed node and edge too.
+HJ47|gql 5f93e426e0 WITH DISTINCT * compares what the * returns, here a alone (#873): Alix, who knows two, comes once; 0.6.4 compared the unnamed node and edge too.
+HJ50|cypher ee2e439430 As HJ47 where nothing has a name: the rows are all the same, so one is left; 0.6.4 kept all five.
+HJ50|gql ee2e439430 As HJ47 where nothing has a name: the rows are all the same, so one is left; 0.6.4 kept all five.
+HJ51|cypher 5f93e426e0 As HJ47 for a variable whose name starts with _, which the statement writes, so the * has it.
+HJ51|gql 5f93e426e0 As HJ47 for a variable whose name starts with _, which the statement writes, so the * has it.
+HJ53|gql 5f93e426e0 As HJ47 for RETURN DISTINCT * before NEXT.
+HJ54|cypher b3b7bbd270 As HJ47 for a pattern of variable length: each of the five persons comes once; 0.6.4 gave one for each of the 22 paths.
+HJ55|cypher bb9acf9e0c RETURN * returns a variable whose name starts with _; 0.6.4 gave rows without a column.
+HJ55|gql bb9acf9e0c RETURN * returns a variable whose name starts with _; 0.6.4 gave rows without a column.
+HJ56|cypher 3955573dcb As HJ55 with DISTINCT: 1 and 2 are two rows; 0.6.4 compared rows without a column and kept one.
+HJ56|gql 3955573dcb As HJ55 with DISTINCT: 1 and 2 are two rows; 0.6.4 compared rows without a column and kept one.
+HJ57|cypher 5d966be177 As HJ56 in a CALL body, so the count is 2; 0.6.4 counted 1.
+HJ57|gql 5d966be177 As HJ56 in a CALL body, so the count is 2; 0.6.4 counted 1.
+HJ58|cypher eb394578a2 As HJ55 for WITH * beside an aggregate, which groups by _x: 1 once and 2 twice; 0.6.4 did not know _x after it.
+HJ63|cypher f958514a0d RETURN * returns the column a CALL body gives without an alias, so the five ages plus one are five rows; 0.6.4 dropped the column and kept one row.
+HJ63|gql f958514a0d RETURN * returns the column a CALL body gives without an alias, so the five ages plus one are five rows; 0.6.4 dropped the column and kept one row.
+HJ65|cypher ee64f206bb As HJ63 beside an aggregate, which groups by the column: one row for each of the five ages; 0.6.4 dropped it and counted all rows.
+HJ66|cypher 10b3ae94df As HJ63 for an item with a pattern comprehension: the first friend of each person, null for Mia, who knows nobody; 0.6.4 gave rows without a column.
+HJ67|gql 0b37f1a066 A CALL runs for each row before it, also where the rows have no column: 5 persons times 3 cities; 0.6.4 ran it for none.
+HJ68|cypher 0b37f1a066 As HJ67, in Cypher with CALL (*).
+HJ69|gql 0b37f1a066 As HJ67 for OPTIONAL CALL.
+HJ70|gql b8150850be As HJ67 for a body that counts: each of the five rows gets the 3 cities; 0.6.4 gave 0.
+HJ71|cypher d2063c87bc The new column p hides the variable p, and a text has no age, so the key is an error; 0.6.4 left the rows unsorted.
+HJ71|gql d2063c87bc The new column p hides the variable p, and a text has no age, so the key is an error; 0.6.4 left the rows unsorted.
+HJ73|cypher 7bdc7edf1e The key p.age repeats the item age, so it sorts by the ages and Gus, who is 25, comes first; 0.6.4 read age of the name, sorted by the name and gave Alix.
+HJ73|gql 7bdc7edf1e The key p.age repeats the item age, so it sorts by the ages and Gus, who is 25, comes first; 0.6.4 read age of the name, sorted by the name and gave Alix.
+HJ76|cypher d2063c87bc As HJ71 for a computed key after a RETURN; 0.6.4 left the rows unsorted.
+HJ76|gql d2063c87bc As HJ71 for a computed key after a RETURN; 0.6.4 left the rows unsorted.
+HJ77|cypher 75e5187dc8 As HJ71 after an aggregate, where the way out is a column of its own for the key; 0.6.4 left the rows unsorted.
+HJ77|gql 75e5187dc8 As HJ71 after an aggregate, where the way out is a column of its own for the key; 0.6.4 left the rows unsorted.
+HJ80|cypher d2063c87bc As HJ71 for a RETURN in a CALL body with a LIMIT; 0.6.4 gave Alix, who is not the youngest.
+HJ80|gql d2063c87bc As HJ71 for a RETURN in a CALL body with a LIMIT; 0.6.4 gave Alix, who is not the youngest.
+HJ81|gql d2063c87bc As HJ71 for a LET that gives p a new value; 0.6.4 left the rows unsorted.
+HJ82|cypher d2063c87bc As HJ71 for a map projection, which reads the same property; 0.6.4 left the rows unsorted.
+HJ83|cypher 75e5187dc8 As HJ77 for an aggregate called p: a count has no age; 0.6.4 left the rows unsorted.
+HJ83|gql 75e5187dc8 As HJ77 for an aggregate called p: a count has no age; 0.6.4 left the rows unsorted.
+HJ85|cypher d2063c87bc A name that the RETURN gives is its column in the ORDER BY, and a text has no age; 0.6.4 sorted by the node p.
+HJ85|gql d2063c87bc A name that the RETURN gives is its column in the ORDER BY, and a text has no age; 0.6.4 sorted by the node p.
+HJ86|cypher d2063c87bc As HJ71: z is the variable `p.age`, not the property p.age, so the key repeats no item; 0.6.4 left the rows unsorted.
+HJ86|gql d2063c87bc As HJ71: z is the variable `p.age`, not the property p.age, so the key repeats no item; 0.6.4 left the rows unsorted.
+HJ87|cypher 7bdc7edf1e As HJ73 beside a variable called `p.age`: the key is the property, so Gus, who is 25, comes first; 0.6.4 gave Alix.
+HJ87|gql 7bdc7edf1e As HJ73 beside a variable called `p.age`: the key is the property, so Gus, who is 25, comes first; 0.6.4 gave Alix.
+HJ89|gql 38a89b4633 A key before NEXT reads the returned column when that is a node, so the youngest person somebody knows comes first; 0.6.4 sorted by the variable the column hides.
+HJ90|gql d2063c87bc A computed key before NEXT over a column that holds a text and hides the variable is an error, as at the end of a statement: the text has no age; 0.6.4 read the variable and gave the right person.
+HJ91|gql d2063c87bc As HJ85, before a NEXT; 0.6.4 sorted by the node p.
+HJ92|cypher 75e5187dc8 A column beside an aggregate hides the variable in a CALL body with an import too, and a text has no age, so the key is an error; 0.6.4 gave Alix, who is not the youngest.
+HJ92|gql 75e5187dc8 A column beside an aggregate hides the variable in a CALL body with an import too, and a text has no age, so the key is an error; 0.6.4 gave Alix, who is not the youngest.
+HJ93|gql b576b473f1 A WHERE that compares a column with the count reads the column by its new name, so Gus is found (-3 and 1); 0.6.4 gave no rows.
+HJ94|gql 5dd16de832 After two names are swapped the WHERE reads the new p, so everyone in p is over 28; 0.6.4 tested the old p and gave Gus, who is 25.
+HJ95|gql cdf3287a30 The WITH leaves p out, so its WHERE cannot read it, an error as in Cypher; 0.6.4 gave no rows.
+HJ96|gql 0f79c02e65 As HJ93, with a column alone in one branch of an OR: the group of 25 is found; 0.6.4 gave no rows.
+HJ99|gql c85389fd6c A condition in a repeated part behind a comma reads the row around the COUNT, so Alix has the 8 walks of four edges; 0.6.4 read null there and gave 0.
+HJ100|gql 7d28bbbe4c As HJ99, in an OPTIONAL MATCH: Alix has the 16 walks of two and of four edges; 0.6.4 gave 0.
+HJ101|gql 7d28bbbe4c As HJ99, in a union behind a comma: Alix has each of the 8 edges from both ends; 0.6.4 gave 0.
+HJ141|gql 0716bc72d3 The WHERE after a CALL's YIELD reads n of the row, so only the three people who live somewhere stay; 0.6.4 took n for a new variable and kept everyone.
+HJ142|gql 2441464b41 As HJ141 with a property: Jules and Vincent are over 30; 0.6.4 did not know n.
+HJ143|gql 275f3a53a1 As HJ141 with OPTIONAL CALL: the two people who live nowhere stay with a null label; 0.6.4 gave them the label.
+HJ150|cypher 866f2e242e The WITH does not pass q on, so the EXISTS cannot read it: an error; 0.6.4 took q.name as null and kept everyone, Alix too, who knows Gus.
+HJ150|gql 866f2e242e As HJ150 in Cypher.
+HJ151|cypher 09fcc7b92d The first WITH does not pass q on, so the pattern cannot name it: an error; 0.6.4 took q for any node and kept everyone who knows somebody.
+HJ153|cypher 09fcc7b92d As HJ151 for a pattern in the ORDER BY of the second WITH; 0.6.4 took q for any node, so the first row was Alix by chance.
+HJ157|cypher 756a2e1c42 labl is no name, so the condition is an error; 0.6.4 took it as null behind a CALL without YIELD and gave no rows.
+HJ157|gql 756a2e1c42 As HJ157 in Cypher.
+HJ158|cypher 756a2e1c42 As HJ157 in an aggregate; 0.6.4 counted 0.
+HJ158|gql 756a2e1c42 As HJ158 in Cypher.
+HJ159|cypher 75d28a0865 The p in the condition is the matched person, so each row keeps the people that person knows and Mia, who knows nobody, a null; 0.6.4 paired everyone with everyone.
+HJ159|gql 75d28a0865 As HJ159 in Cypher.
+HJ160|cypher 75d28a0865 As HJ159 behind a path search; 0.6.4 paired everyone with everyone.
+HJ160|gql 75d28a0865 As HJ160 in Cypher.
+HJ161|cypher f65739dc4a The WITH does not pass p on and its LIMIT comes before the WHERE, so the EXISTS cannot read p: an error; 0.6.4 took p for any node and kept everyone.
+HJ161|gql f65739dc4a As HJ161 in Cypher.
+HJ162|cypher f65739dc4a As HJ161 with DISTINCT, ORDER BY and COUNT.
+HJ162|gql f65739dc4a As HJ162 in Cypher.
+HJ163|cypher f65739dc4a As HJ161 for the second WHERE of a WITH; 0.6.4 took p for any node and gave no rows.
+HJ163|gql f65739dc4a As HJ163 in Cypher; 0.6.4 failed too, at the first WHERE, which is right and runs now.
+HJ164|cypher f65739dc4a As HJ161 behind a CALL without YIELD.
+HJ164|gql f65739dc4a As HJ164 in Cypher.
+HJ167|cypher bfabb2f41a label is a column of the CALL without YIELD, so the pattern cannot use it as a new variable: an error that names YIELD; 0.6.4 failed too, with a message about a string.
+HJ167|gql bfabb2f41a As HJ167 in Cypher.
+HJ168|cypher bfabb2f41a As HJ167 for an edge behind a WITH; 0.6.4 took label for any edge and kept everyone who knows somebody.
+HJ168|gql bfabb2f41a As HJ168 in Cypher.
+HJ104|gql 6b5dc9205d A value where a subquery's pattern needs a node of the row is an error; 0.6.4 matched nothing.
+HJ105|cypher 6b5dc9205d A value where a subquery's pattern needs a node is an error; 0.6.4 matched nothing, so NOT EXISTS kept every row.
+HJ105|gql 6b5dc9205d As HJ105 in Cypher.
+HJ106|cypher 6b5dc9205d The value 5 in the list is no node, so the pattern of the EXISTS is an error; WHERE x:Person (HJ107) keeps the nodes.
+HJ106|gql 6b5dc9205d As HJ106 in Cypher.
+HJ109|cypher 20233fc7fc A plain MATCH of a name that holds a value finds nothing; 0.6.4 passed the row on.
+HJ109|gql 20233fc7fc As HJ109 in Cypher.
+HJ114|gql 6b5dc9205d A condition on another name lets the value 5 come to the pattern in the CALL: an error; 0.6.4 counted 0 for it.
+HJ115|gql 3e6e04bf20 k is a node and a longer edge of one pattern: an error, as in a plain MATCH; 0.6.4 matched any edges.
+HJ116|cypher 3e6e04bf20 As HJ115 in Cypher.
+HJ117|cypher 6906e7ad74 p is a node of the row, so it is no edge: known before the query runs now; 0.6.4 failed at the first row.
+HJ117|gql 6906e7ad74 As HJ117 in Cypher.
+HJ119|cypher d5a61a92aa q is a path and a node of one pattern: an error, as in a plain MATCH; 0.6.4 ran it as if the path had no name.
+HJ119|gql 53234d7ef9 As HJ119 in Cypher.
+HJ120|cypher 3d5fc43306 As HJ119 with a name of the row.
+HJ120|gql 812a52198f As HJ120 in Cypher.
+HJ171|gql eb4494865d An age is no list of edges, so the longer edge of the CALL body is an error; 0.6.4 counted 0.
+HJ172|cypher 33d55e0ad8 A path search cannot match a list of edges, so it is an error that names the pattern without the search; 0.6.4 found no path.
+HJ173|gql 812a52198f p is a path and a node of its repeated part: an error (ISO/IEC 39075 16.3); 0.6.4 gave the path.
+HJ174|gql 36b8ec1fd4 p is the list of a repeated part, so it cannot be a path after it: an error; 0.6.4 gave the path.
+HJ175|cypher 2780de85a6 A datetime minus the longest negative duration is about 292 years later; 0.6.4 gave one that much earlier.
+HJ175|gql 3742fa409f As HJ175 in Cypher.
+HJ176|cypher 099817c7ea Each condition on the edges of a path reads its own names, so f.age is the age of the person; 0.6.4 read it from the edge that the other condition calls f and found no path.
+HJ176|gql 099817c7ea As HJ176 in Cypher.
+HJ177|cypher c71d94d8ec Everyone has an age, so nobody is found; 0.6.4 looked for the age on the edge and found everyone with a path.
+HJ177|gql c71d94d8ec As HJ177 in Cypher.
+HJ124|cypher 9785a15dd3 400 years are more than a duration holds (about 292 years), so the difference is an error; 0.6.4 wrapped to a negative one.
+HJ124|gql 9785a15dd3 As HJ124 in Cypher.
+HJ125|cypher aca117760f The day is past the last datetime, so the sum is an error; 0.6.4 wrapped to the year -34949.
+HJ125|gql aca117760f As HJ125 in Cypher.
+HJ126|cypher 905bb78c24 4,000,000 hours are more than a duration holds, so the sum is an error; 0.6.4 wrapped to a negative one.
+HJ126|gql 905bb78c24 As HJ126 in Cypher.
+HJ128|cypher 12365fa49a 2,562,047 hours are 106,751 days and 23 hours, so 23:59 becomes 22:59; 0.6.4 wrapped before it went round the clock.
+HJ128|gql 84ccd285c4 As HJ128 in Cypher.
+HJ129|cypher a7c82952ef After a CALL without YIELD a name used again is the same edge: 5 edges for each of the 2 labels; 0.6.4 paired every edge with every other and counted 50.
+HJ129|gql a7c82952ef As HJ129 in Cypher.
+HJ130|cypher cc29c04c86 label is the matched person, not the column of the procedure called after it, so the name is Alix; 0.6.4 read the label and gave null.
+HJ130|gql cc29c04c86 As HJ130 in Cypher.
+HJ131|cypher cc29c04c86 As HJ130 with the CALL first: the MATCH finds Alix; 0.6.4 compared the node with the label and gave no rows.
+HJ131|gql cc29c04c86 As HJ131 in Cypher.
+HJ132|gql 8a80b41e84 A CAST to a typed list converts each item as a CAST of it alone does, and a null item stays null; 0.6.4 gave null for all three lists.
+HJ133|gql 8e0de030fa Alix is no integer, so the CAST fails with 22018, as a CAST of the item alone does; 0.6.4 gave null.
+HJ134|gql dc7975a48e 1e300 is more than an INT64 holds, so the CAST fails with 22003, as a CAST of the item alone does; 0.6.4 gave the largest integer.
+HJ135|cypher 9d8a7597b8 A time zone that is no offset fails with 22009; 0.6.4 gave null.
+HJ135|gql 9d8a7597b8 As HJ135 in Cypher; 0.6.4 ignored the zone in GQL and gave a datetime without it.
+HJ136|cypher c853f43eac An offset is 18 hours at most, so the last one gives null; 0.6.4 took any.
+HJ136|gql e9949a636c The map's zone counts, so midnight at +02:00 is 22:00 the day before, and a null zone gives null; 0.6.4 ignored both in GQL. The last one as in Cypher.
+HJ137|gql 213b824ff9 No conversion gives a value of the item type INT32, so the CAST is an error; 0.6.4 gave null for the list.
+HJ138|gql a062706fa9 An item becomes a list as in CAST(1 AS LIST); 0.6.4 gave null for the whole list. The maps and the empty list are as before.
+HJ139|cypher 6b5dc9205d The p in the pattern is the returned number, which is no node; 0.6.4 matched the node p.
+HJ139|gql 6b5dc9205d The p in the pattern is the returned number, which is no node; 0.6.4 matched the node p.
+HJ140|sql d2063c87bc As HJ85, for a column of COLUMNS; 0.6.4 sorted by the node p.
+HS1|cypher 6b2ed28539 An aggregate may have the text of a grouping key as its name, so a is the age (#877); 0.6.4 gave it the count.
+HS1|gql 6b2ed28539 As HS1 in Cypher (#877).
+HS2|cypher c0bc7d4e7b An aggregate may have the name of the variable the RETURN groups by, so y is the value of x; 0.6.4 gave it the count.
+HS2|gql c0bc7d4e7b As HS2 in Cypher.
+HS3|cypher b08d57093e As HS2 in a WITH: a is the person, so a.name is their name; 0.6.4 read it from the count and gave null.
+HS3|gql b08d57093e As HS3 in Cypher.
+HS4|cypher 8133434ea5 count(`*`) counts the values of a variable called `*`, here none but null; 0.6.4 counted the rows.
+HS6|cypher c556d462e7 `*` in backquotes is the column of that name; 0.6.4 returned every column.
+HX1|sparql 683368f94a The sub-SELECT does not return ?a, so the FILTER outside reads it unbound and keeps no row; 0.6.4 read the ?a inside.
+HX2|sparql 29b73efd9a The FILTER reads the joined rows, three of the four with ?z = 2; 0.6.4 dropped the one whose ?z the second VALUES binds.
+HX3|sparql de1a93db1b The second branch binds ?z, so only the row of the first branch has it unbound; 0.6.4 kept both.
+HT1|cypher 7f88dc503f The SET keeps the type of an edge pattern's first node, so a number as the name of a Stop is refused; 0.6.4 dropped the type and stored it.
+HT2|gql 41aa9fc0eb As HT1: both ends of the edge pattern are types of the graph; 0.6.4 kept neither.
+HT4|cypher fad4af91e8 The ADD declares a node type with its properties, so a text as the number of a Line is refused; 0.6.4 kept the name alone and stored it.
+HT6|cypher 2d79e7dd8c An ADD that gives an existing type other properties is refused; 0.6.4 ignored it and reported success.
+HT7|cypher e8f5acd4a4 An edge written without a direction may run both ways, as in GQL; 0.6.4 allowed one direction.
+HW1|cypher f7121d4a86 KNOWS and knows are one type, so no person has two such relationships from different people; 0.6.4 matched one relationship for both hops.
+HW2|cypher d585570a95 As HW1 in a subquery: 0.6.4 counted each relationship with itself.
+HW3|gql f7121d4a86 As HW1: DIFFERENT EDGES holds in any letter case; 0.6.4 matched one edge in both patterns.
+HZ4|cypher 389fc8842d The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 counted what the rows before it created.
+HZ4|gql 389fc8842d The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 counted what the rows before it created.
+HZ5|cypher 0197c21812 A SET that also adds a label computes a COUNT with a MATCH before the clause; 0.6.4 refused it with an internal error.
+HZ6|cypher e77fdc296f The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 refused the SET, so nothing was stored.
+HZ6|gql e77fdc296f The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 refused the SET, so nothing was stored.

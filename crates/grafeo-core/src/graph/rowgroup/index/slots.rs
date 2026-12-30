@@ -23,7 +23,7 @@ use std::any::Any;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-#[cfg(feature = "vector-index")]
+#[cfg(any(feature = "text-index", feature = "vector-index"))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,7 +47,7 @@ use super::super::{Inner, RowGroupStore, Touched};
 use super::EVERY_GROUP;
 use super::Indexes;
 #[cfg(any(feature = "text-index", feature = "vector-index"))]
-use super::key::{SearchKeyRef, search_key};
+use super::key::{SearchKey, SearchKeyRef, search_key};
 use crate::execution::warnings;
 use crate::graph::traits::GraphStore;
 
@@ -116,6 +116,10 @@ pub(super) struct Slot {
     /// The distinct values the file counted, of a property index: what the planner reads until the
     /// index is built.
     pub(super) distinct: Option<u64>,
+    /// What a text or vector index would hold after its first use, once it was counted
+    /// ([`RowGroupStore::count_waiting_indexes`]).
+    #[cfg(any(feature = "text-index", feature = "vector-index"))]
+    members: Arc<OnceLock<usize>>,
     /// Held while a thread builds it: the others that need it wait, and find it built.
     building: Arc<Mutex<()>>,
 }
@@ -129,6 +133,8 @@ impl Slot {
             label: label.map(ToString::to_string),
             property: PropertyKey::new(property),
             distinct: None,
+            #[cfg(any(feature = "text-index", feature = "vector-index"))]
+            members: Arc::default(),
             building: Arc::new(Mutex::new(())),
         }
     }
@@ -306,6 +312,14 @@ impl Indexes {
         built.chain(waiting)
     }
 
+    /// What the text or vector index on `on` was counted to hold, 0 before that; `None` when it does
+    /// not wait for its first use.
+    #[cfg(any(feature = "text-index", feature = "vector-index"))]
+    pub(super) fn members_counted(&self, kind: Kind, on: &SearchKey) -> Option<usize> {
+        let slot = self.slot_on(kind, Some(&on.label), &on.property)?;
+        Some(slot.members.get().copied().unwrap_or(0))
+    }
+
     /// About the heap bytes the index of `slot` takes per node; `None` when it is gone.
     fn bytes_per_node(&self, slot: &Slot) -> Option<usize> {
         match slot.kind {
@@ -390,7 +404,7 @@ impl Inner {
             #[cfg(feature = "text-index")]
             Kind::Text => match self.indexes.text.get(&slot.search_key()) {
                 Some(entry) => self.each_labelled(slot, group, from, |raw| {
-                    self.sync_text_entry(raw, entry, false)
+                    self.sync_text_entry(raw, entry, false, None)
                 }),
                 None => Ok(None),
             },
@@ -436,6 +450,63 @@ impl Inner {
 }
 
 impl RowGroupStore {
+    /// Counts what each text and vector index that waits for its first use would hold after it, in
+    /// this store and its named graphs, for [`counted_breakdown`](Self::counted_breakdown). Each is
+    /// counted once and still waits; later writes leave the number as it is. One whose rows do not
+    /// read is counted again at the next call: the query that reads them gives the error.
+    #[cfg(any(feature = "text-index", feature = "vector-index"))]
+    pub fn count_waiting_indexes(&self) {
+        let declared = self.inner.read().indexes.declared.clone();
+        for slot in declared {
+            let _uncounted = self.count_waiting(&slot);
+        }
+        let graphs = self.graph_names();
+        for graph in graphs.iter().filter_map(|name| self.graph(name)) {
+            graph.count_waiting_indexes();
+        }
+    }
+
+    /// Counts the text or vector index of `slot`: from its saved form when no row of that changed,
+    /// else from the rows, a hold's worth of them at a time.
+    #[cfg(any(feature = "text-index", feature = "vector-index"))]
+    fn count_waiting(&self, slot: &Slot) -> Result<()> {
+        if slot.kind == Kind::Property || slot.members.get().is_some() {
+            return Ok(());
+        }
+        let mut held = 0;
+        let groups: Vec<u64> = self.inner.read().nodes.keys().copied().collect();
+        #[cfg(feature = "vector-index")]
+        if slot.kind == Kind::Vector
+            && let Some(entry) = self.inner.read().indexes.vector.get(&slot.search_key())
+            && let Some(form) = &entry.saved
+            && let Some(saved) = form.members()
+        {
+            slot.members.get_or_init(|| saved);
+            return Ok(());
+        }
+        for group in groups {
+            let mut next = Some(0);
+            while let Some(from) = next {
+                (held, next) = self.read_with(|inner| {
+                    let mut held = held;
+                    let next = inner.each_labelled(slot, group, from, |raw| {
+                        held += usize::from(match slot.kind {
+                            Kind::Property => false,
+                            #[cfg(feature = "text-index")]
+                            Kind::Text => inner.takes_text(raw, slot.search_key())?,
+                            #[cfg(feature = "vector-index")]
+                            Kind::Vector => inner.takes_vector(raw, slot.search_key())?,
+                        });
+                        Ok(())
+                    })?;
+                    Ok((held, next))
+                })?;
+            }
+        }
+        slot.members.get_or_init(|| held);
+        Ok(())
+    }
+
     /// Holds an index on `property` of the nodes with `label` (`None`: of every node) by its
     /// definition, without reading a row: its first use builds it. An index on them already, built
     /// or declared, is kept.

@@ -114,3 +114,57 @@ tests:
     expect:
       error: "syntax error"
       gql_status: "42001"
+
+  # Two \u escapes that hold a surrogate pair are one character.
+  # Reported by Meehai in #858.
+  - name: a_surrogate_pair_escape_is_one_character
+    query: |
+      RETURN char_length('\ud83d\ude00') AS n, '\uD83D\uDE00' = '😀' AS same, '\ud83d\ude00' = '\U0001F600' AS as_one_escape
+    expect:
+      rows:
+        - [1, true, true]
+
+  - name: half_a_surrogate_pair_stays_text
+    query: |
+      RETURN char_length('\ud83d') AS half, char_length('\ud83d\n') AS half_and_newline, char_length('\ud83d\ud83d\ude00') AS half_and_pair, char_length('\u+041') AS sign
+    expect:
+      rows:
+        - [6, 7, 7, 6]
+
+  # Reported by Meehai in #858.
+  - name: a_surrogate_pair_escape_is_stored_as_its_character
+    setup:
+      - "INSERT (:Message {text: 'Hi \\ud83d\\ude00'})"
+    query: "MATCH (m:Message) RETURN m.text, size(m.text)"
+    expect:
+      rows:
+        - ["Hi 😀", 4]
+
+  # Reported by Meehai in #858.
+  - name: a_text_stored_with_a_surrogate_pair_is_found_by_its_character
+    setup:
+      - "INSERT (:Message {text: 'Hi \\ud83d\\ude00'})"
+    query: "MATCH (m:Message {text: 'Hi 😀'}) RETURN count(m)"
+    expect:
+      rows:
+        - [1]
+
+  # Reported by Meehai in #858.
+  - name: a_backspace_escape_is_one_character
+    xfail:
+      spec: "ISO/IEC 39075 21.2: <escaped backspace> and <escaped form feed>"
+      issue: "fix in 0.7.0"
+    query: RETURN size('\b')
+    expect:
+      rows:
+        - [1]
+
+  # Reported by Meehai in #858.
+  - name: a_form_feed_escape_is_one_character
+    xfail:
+      spec: "ISO/IEC 39075 21.2: <escaped backspace> and <escaped form feed>"
+      issue: "fix in 0.7.0"
+    query: RETURN size('\f')
+    expect:
+      rows:
+        - [1]

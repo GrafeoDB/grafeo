@@ -88,7 +88,7 @@ db.disableCdc();
 
 In Python, Node.js and C, as in Rust, the stored setting keeps the WAL for
 the durable change feed up to the retention limit, and turning it off releases
-that WAL at the next checkpoint. Only the Rust API reads the feed in 0.6.4.
+that WAL at the next checkpoint. Only the Rust API reads the feed.
 
 ### C
 

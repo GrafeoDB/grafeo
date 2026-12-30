@@ -422,7 +422,8 @@ fn the_refusal_names_the_kind_of_what_it_found() {
     let db = people();
     for (query, found) in [
         (
-            "MATCH ()-[x:KNOWS]->() WHERE EXISTS { MATCH (c:Person)-[]->(x) } RETURN x",
+            "MATCH ()-[r:KNOWS]->() WITH {k: r} AS m WITH m.k AS x \
+             WHERE EXISTS { MATCH (c:Person)-[]->(x) } RETURN x",
             "EDGE",
         ),
         (

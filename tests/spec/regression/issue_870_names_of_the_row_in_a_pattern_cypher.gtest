@@ -1,0 +1,126 @@
+# The pattern of a subquery or an OPTIONAL MATCH meets the nodes of its row wherever it names
+# them: in its second part, in a property map before the node, in an OPTIONAL MATCH of the body
+# (#870).
+# Reported by weeksie in #870.
+
+meta:
+  language: cypher
+  model: lpg
+  requires: [cypher]
+  section: regression
+  title: "Names of the row in the pattern of a subquery or an OPTIONAL MATCH"
+  dataset: empty
+
+tests:
+
+  - name: count_whose_second_part_names_the_row
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    query: "MATCH (b:Person) RETURN b.name AS name, COUNT { MATCH (a:Person), (a)-->(b) } AS n"
+    expect:
+      rows:
+        - [Alix, 0]
+        - [Gus, 1]
+
+  - name: exists_whose_second_part_names_the_row
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    query: "MATCH (b:Person) WHERE EXISTS { MATCH (a:Person), (a)-->(b) } RETURN b.name AS name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: delete_where_that_count_is_zero
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    statements:
+      - "MATCH (b:Person) WHERE COUNT { MATCH (a:Person), (a)-->(b) } = 0 DETACH DELETE b"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: exists_whose_property_map_reads_a_later_node
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    query: "MATCH (b:Person) WHERE EXISTS { MATCH (a {city: b.city})-->(b) } RETURN b.name AS name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: delete_after_a_not_exists_whose_property_map_reads_a_later_node
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    statements:
+      - "MATCH (b:Person) WHERE NOT EXISTS { MATCH (a {city: b.city})-->(b) } DETACH DELETE b"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: optional_match_whose_property_map_reads_a_later_node
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    query: "MATCH (b:Person {name: 'Gus'}) OPTIONAL MATCH (a {city: b.city})-->(b) RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Alix, Gus]
+
+  - name: delete_where_that_optional_match_finds_nothing
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    statements:
+      - "MATCH (b:Person) OPTIONAL MATCH (a {city: b.city})-->(b) WITH b, count(a) AS n WHERE n = 0 DETACH DELETE b"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: exists_with_an_optional_match_to_the_row
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    query: "MATCH (a:Person) WHERE EXISTS { MATCH (b:Person) OPTIONAL MATCH (b)-->(a) } RETURN a.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: the_same_exists_as_a_result
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    query: "MATCH (a:Person) RETURN a.name AS name, EXISTS { MATCH (b:Person) OPTIONAL MATCH (b)-->(a) } AS v"
+    expect:
+      rows:
+        - [Alix, true]
+        - [Gus, true]
+
+  - name: delete_after_a_not_exists_with_an_optional_match_to_the_row
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', city: 'Rome'})-[:KNOWS]->(:Person {name: 'Gus', city: 'Rome'})"
+    statements:
+      - "MATCH (a:Person) WHERE NOT EXISTS { MATCH (b:Person) OPTIONAL MATCH (b)-->(a) } DETACH DELETE a"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: optional_match_of_a_path_and_its_end
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a)"
+    query: "MATCH (a)<--(b) OPTIONAL MATCH (b)-->()-->(c), (c) WHERE (a)<--() RETURN b.name AS b, c.name AS c"
+    expect:
+      rows:
+        - [Alix, Alix]
+        - [Gus, Gus]
+
+  - name: set_from_that_optional_match
+    setup_gql:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(b:Person {name: 'Gus'}), (b)-[:KNOWS]->(a)"
+    statements:
+      - "MATCH (a)<--(b) OPTIONAL MATCH (b)-->()-->(c), (c) WHERE (a)<--() SET b.seen = c.name"
+      - "MATCH (z:Person) RETURN z.name AS name, z.seen AS seen"
+    expect:
+      rows:
+        - [Alix, Alix]
+        - [Gus, Gus]

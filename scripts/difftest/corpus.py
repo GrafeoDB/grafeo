@@ -100,7 +100,7 @@ def empty(grafeo):
 
 
 def writes(grafeo):
-    """An empty database for the cases that write (sections BR, BS, BU, ES, EU, EV, FA and FU),
+    """An empty database for the cases that write (sections BR, BS, BU, ES, EU, EV, FA, FU, GA, GD, GE and GF),
     which no other case reads."""
     return grafeo.GrafeoDB()
 
@@ -222,7 +222,8 @@ def mixed(grafeo, indexed=False):
 
 def procedures(grafeo):
     """Two stored procedures for section BZ: `pair(a, ab, abc)` returns its three
-    arguments, `same(x)` returns its one; Alix and Gus as `Person` nodes."""
+    arguments, `same(x)` returns its one; Alix and Gus as `Person` nodes. For section HJ:
+    `gus()` returns the node Gus, `gus_list()` a list of it."""
     db = grafeo.GrafeoDB()
     db.execute("INSERT (:Person {name: 'Alix'}), (:Person {name: 'Gus'})")
     db.execute(
@@ -230,6 +231,12 @@ def procedures(grafeo):
         "RETURNS (a STRING, ab STRING, abc STRING) AS { RETURN $abc AS abc, $a AS a, $ab AS ab }"
     )
     db.execute("CREATE PROCEDURE same(x ANY) RETURNS (v ANY) AS { RETURN $x AS v }")
+    db.execute(
+        "CREATE PROCEDURE gus() RETURNS (q NODE) AS { MATCH (q:Person {name: 'Gus'}) RETURN q }"
+    )
+    db.execute(
+        "CREATE PROCEDURE gus_list() RETURNS (q LIST) AS { MATCH (p:Person {name: 'Gus'}) RETURN collect(p) AS q }"
+    )
     return db
 
 
@@ -448,7 +455,32 @@ def rdf_complex_paths(grafeo):
 
 WRITE_FIXTURES = {
     "rdf_graphs_writes": {"DZ"},
-    "writes": {"BR", "BS", "BU", "CT", "DB", "ES", "EU", "EV", "FA", "FU", "FV", "FX"},
+    "writes": {
+        "BR",
+        "BS",
+        "BU",
+        "CT",
+        "DB",
+        "ES",
+        "EU",
+        "EV",
+        "FA",
+        "FU",
+        "FV",
+        "FX",
+        "GA",
+        "GD",
+        "GE",
+        "GF",
+        "GM",
+        "GN",
+        "GL",
+        "GU",
+        "GW",
+        "GX",
+        "GY",
+        "HZ",
+    },
     "rdf_writes": {"DD"},
     "merges": {"CC"},
     "leads": {"CF"},
@@ -472,6 +504,8 @@ WRITE_FIXTURES = {
     "graph_replace": {"EQ"},
     # Writes of a node, an edge or a path to a property (0.6.3 stored ids)
     "element_writes": {"FS"},
+    # Writes that break or follow a changed graph type
+    "altered_type": {"HT"},
 }
 
 
@@ -541,6 +575,19 @@ def type_scope(grafeo):
     db.execute("USE GRAPH bound")
     db.execute("INSERT (:Person {age: 2})")
     db.execute("USE GRAPH default")
+    return db
+
+
+def altered_type(grafeo):
+    """A graph type changed by Cypher's `SET` with two edge patterns and by its `ADD`, and one
+    `Stop` that follows it."""
+    db = grafeo.GrafeoDB()
+    db.execute_cypher(
+        "ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING})-[:LEG]->(:Halt), "
+        "(:Halt)-[:NEAR]-(:Stop) }"
+    )
+    db.execute_cypher("ALTER CURRENT GRAPH TYPE ADD { (:Line {number INT64}) }")
+    db.execute_cypher("CREATE (:Stop {name: 'Centraal'})")
     return db
 
 
@@ -802,6 +849,7 @@ FIXTURES = {
     "unlabeled": unlabeled,
     "raising": raising,
     "type_scope": type_scope,
+    "altered_type": altered_type,
     "rules_over_data": rules_over_data,
     "label_mix": label_mix,
     "label_writes": label_writes,
@@ -1102,7 +1150,8 @@ for case_id, query, languages, fixture in [
     ordered(case_id, query, languages, fixture)
 
 # M: EXISTS and COUNT subqueries: nodes and edges shared with the row, nulls, paths, a
-# second pattern and path modes
+# second pattern and path modes. M41 to M48: two subqueries beside an aggregate or in an ORDER
+# BY keep their own values (0.6.5; both had the value of one before)
 for case_id, query, languages, fixture in [
     ("M1", "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE EXISTS { MATCH (b)-[:KNOWS]->(a) } RETURN a.name AS a, b.name AS b", BOTH, "social"),
     ("M2", "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE NOT EXISTS { MATCH (b)-[:KNOWS]->(a) } RETURN a.name AS a, b.name AS b", BOTH, "social"),
@@ -1144,6 +1193,19 @@ for case_id, query, languages, fixture in [
     ("M38", "MATCH (a:N)-[:NEXT]->(b:N) WHERE NOT EXISTS { MATCH (b)-[:NEXT]->(a) } RETURN count(*) AS n", BOTH, "chain"),
     ("M39", "MATCH (n:N) WHERE n.i < 4 RETURN n.i AS i, EXISTS { MATCH (n)-[:NEXT]->(m) } AS out, COUNT { MATCH (m)-[:NEXT]->(n) } AS inn ORDER BY i", BOTH, "chain"),
     ("M40", "MATCH (a:N {i: 10})-[:NEXT]->(b) RETURN b.i AS i, EXISTS { MATCH (a)-[:NEXT]->(b) } AS e, COUNT { MATCH (b)<-[:NEXT]-(a) } AS c", BOTH, "chain"),
+    ("M41", "MATCH (a:Person) RETURN COUNT { MATCH (a)-[:KNOWS]->() } AS knows, COUNT { MATCH (a)-[:LIVES_IN]->() } AS homes, count(*) AS n", BOTH, "social"),
+    ("M42", "MATCH (a:Person) WITH EXISTS { MATCH (a)<-[:KNOWS]-() } AS known, EXISTS { MATCH (a)-[:LIVES_IN]->() } AS housed, collect(a.name) AS names RETURN known, housed, size(names) AS n", BOTH, "social"),
+    ("M43", "MATCH (a:Person) RETURN COUNT { MATCH (a)-[:KNOWS]->() } AS knows, COUNT { MATCH (a)-[:LIVES_IN]->() } AS homes, sum(a.age) + 100 * COUNT { MATCH (a)-[:LIVES_IN]->() } AS x", BOTH, "social"),
+    ("M44", "MATCH (a:Person) RETURN COUNT { MATCH (a)-[:KNOWS]->() } AS knows, VALUE { MATCH (a)-[:LIVES_IN]->(c) RETURN count(c) } AS homes, VALUE { MATCH (a)<-[:KNOWS]-(p) RETURN count(p) } AS known, count(*) AS n GROUP BY knows, homes, known", GQL, "social"),
+    ("M45", "MATCH (a:Person) RETURN COUNT { MATCH (a)-[:KNOWS]->() } AS knows, COUNT { MATCH (a)-[:LIVES_IN]->() } AS homes, count(*) AS n HAVING COUNT { MATCH (a)-[:LIVES_IN]->() } = 1", GQL, "social"),
+    ("M46", "MATCH (a:Person) RETURN DISTINCT a.name AS name, COUNT { MATCH (a)-[:KNOWS]->() } AS knows, COUNT { MATCH (a)-[:LIVES_IN]->() } AS homes ORDER BY COUNT { MATCH (a)-[:LIVES_IN]->() }, name LIMIT 2", BOTH, "social"),
+    ("M47", "MATCH (a:Person) RETURN size([(a)-[:KNOWS]->(p) | p]) AS knows, size([(a)-[:LIVES_IN]->(c) | c]) AS homes, count(*) AS n", CYPHER, "social"),
+    ("M48", "MATCH (a:Person) RETURN a.age AS age, COUNT { MATCH (a)-[:KNOWS]->() } + count(*) AS x", BOTH, "social"),
+    ("M49", "MATCH (a:Person) CALL (a) { MATCH (b:Person) RETURN count(*) AS n HAVING COUNT { MATCH (a)-[:LIVES_IN]->() } > 0 } RETURN a.name AS name, n", GQL, "social"),
+    ("M50", "MATCH (a:Person) CALL (a) { MATCH (b:Person) WITH b.age AS age, count(*) AS n WHERE n > COUNT { MATCH (a)-[:KNOWS]->() } RETURN count(*) AS groups } RETURN a.name AS name, groups", BOTH, "social"),
+    ("M51", "MATCH (a:Person) RETURN a.age AS age, [x IN [1] | COUNT { MATCH (a)-[:KNOWS]->() }][0] + count(*) AS x", BOTH, "social"),
+    ("M52", "MATCH (a:Person)-[:LIVES_IN]->(c) RETURN DISTINCT c.name AS city, VALUE { MATCH (p:Person)-[:LIVES_IN]->(d) RETURN count(*) AS n GROUP BY d.name ORDER BY n DESC LIMIT 1 } AS largest", GQL, "social"),
+    ("M53", "RETURN VALUE { MATCH (p:Person) RETURN count(*) AS n LIMIT 0 } AS none, VALUE { MATCH (p:Person) RETURN count(*) AS n LIMIT 1 } AS one", GQL, "social"),
 ]:
     case(case_id, query, languages, fixture)
 
@@ -3709,7 +3771,9 @@ case("EM3", "SELECT n FROM GRAPH_TABLE (MATCH (p:Person {w: NULL}) COLUMNS (p.na
 #     it again finds the path: a null literal (EN1, EN2), a null parameter in GQL (EN3) and in
 #     Cypher (EN4), on an edge between bound nodes (EN5, EN6). In corpus order, on a fixture of
 #     its own; EN7 and EN8 count what they made: one city, one country, one edge of each type.
-#     In 0.6.1 a null parameter inserted the path again.
+#     In 0.6.1 a null parameter inserted the path again. Since 0.6.5 a null in the pattern is an
+#     error, so EN1 to EN4 fail and the rest finds nothing; EN9 is a row without its key before a
+#     SET, EN10 the statement that leaves it out, EN11 what they wrote.
 for case_id, query, languages, params in [
     ("EN1", "MERGE (a:City {name: 'Amsterdam', code: null})-[:LOCATED_IN]->(c:Country {name: 'NL'})", GQL, None),
     ("EN2", "MERGE (a:City {name: 'Amsterdam', code: null})-[:LOCATED_IN]->(c:Country {name: 'NL'})", GQL, None),
@@ -3719,6 +3783,9 @@ for case_id, query, languages, params in [
     ("EN6", "MATCH (a:City {name: 'Amsterdam'}), (b:Country {name: 'NL'}) MERGE (a)-[:VISITED {since: $c}]->(b)", CYPHER, {"c": None}),
     ("EN7", "MATCH (n) RETURN labels(n) AS l, count(n) AS c", GQL, None),
     ("EN8", "MATCH ()-[e]->() RETURN type(e) AS t, count(e) AS c", GQL, None),
+    ("EN9", "UNWIND [{k: 'x', v: 1}, {k: null, v: 2}] AS r MERGE (q:Q {key: r.k}) SET q.v = r.v", BOTH, None),
+    ("EN10", "UNWIND [{k: 'x', v: 1}, {k: null, v: 2}] AS r WITH r WHERE r.k IS NOT NULL MERGE (q:Q {key: r.k}) SET q.v = r.v RETURN q.v AS v", BOTH, None),
+    ("EN11", "MATCH (q:Q) RETURN q.key AS k, q.v AS v ORDER BY v", BOTH, None),
 ]:
     case(case_id, query, languages, "merge_nulls", params=params)
 
@@ -4203,5 +4270,1051 @@ for case_id, query in [
     ("FX7", "MATCH (n:FxHub|FxLeaf) RETURN count(n) AS n"),
 ]:
     case(case_id, query, CYPHER, "writes")
+
+# FY: temporal constructors (0.6.5, #805): a map's week, ordinal and quarter fields count (FY1, the
+#     year's first day before) and a value given is a base for the others (FY2, null before);
+#     openCypher's texts without separators or of a week (FY3, null before) are not GQL's (FY4);
+#     localdatetime keeps the local fields of an offset (FY5, the instant before), datetime does
+#     not (FY6); a duration's fractions carry down (FY7, cut before); a map of two date forms is an
+#     error (FY8, the year's fields before) and localtime drops an offset (FY9, kept in GQL before);
+#     a cast of text that is no temporal value is an error (FY10 to FY13, null before),
+#     also with text past a fraction's ninth digit (FY14, that text dropped before);
+#     a fraction of many digits adds to many hours (FY15, cut before), a text is read to its end
+#     (FY16, the rest dropped before) and an offset is 18 hours at most (FY17, any before);
+#     a timezone moves the whole value (FY18, not before), and GQL's datetime and time
+#     take a map's offset (FY19, dropped before); a temporal literal whose text gives no value is
+#     an error (FY20 to FY22, a string before) and TIMESTAMP is DATETIME (FY23, an error before)
+for case_id, query, languages in [
+    ("FY1", "RETURN date({year: 2020, week: 53}) AS w, date({year: 2024, ordinalDay: 366}) AS o, date({year: 2024, quarter: 2, dayOfQuarter: 91}) AS q", BOTH),
+    ("FY2", "RETURN date({date: date('2024-05-17'), day: 28}) AS d, toString(datetime({date: date('2024-05-17'), time: localtime('10:15')})) AS t", CYPHER),
+    ("FY3", "RETURN date('2015-W30-2') AS w, date('2015202') AS o, date('201507') AS m, toString(time('2140-02')) AS t", CYPHER),
+    ("FY4", "RETURN date('2015-W30-2') AS w, date('2015') AS y, time('2140') AS t, duration('P2.5W') AS d", GQL),
+    ("FY5", "RETURN toString(localdatetime('2024-03-15T00:30:00+01:00')) AS a, toString(localdatetime(zoned_datetime('2024-03-15T00:30:00+01:00'))) AS b", BOTH),
+    ("FY6", "RETURN datetime(zoned_datetime('2024-03-15T00:30:00+01:00')) = datetime('2024-03-14T23:30:00') AS i", GQL),
+    ("FY7", "RETURN toString(duration({days: 1.5})) AS a, toString(duration({months: 0.75})) AS b, toString(duration({seconds: 2, milliseconds: -1})) AS c", BOTH),
+    ("FY8", "RETURN date({year: 2024, week: 2, month: 3}) AS d", BOTH),
+    ("FY9", "RETURN toString(localtime(zoned_time('12:00:00+01:00'))) AS a, toString(localtime('12:00:00+01:00')) AS b", BOTH),
+    ("FY10", "RETURN CAST('Gavin' AS DATE) AS d", GQL),
+    ("FY11", "RETURN CAST('2024-13-01' AS DATE) AS d", GQL),
+    ("FY12", "RETURN CAST('12:34:56+02:05:59' AS TIME) AS t", GQL),
+    ("FY13", "RETURN CAST('soon' AS DURATION) AS d", GQL),
+    ("FY14", "RETURN CAST(CAST('12:34:56.123456789+02:05:59' AS TIME) AS STRING) AS t", GQL),
+    ("FY15", "RETURN toString(duration({months: 0.3333333333333333, hours: 3000})) AS a, toString(duration({hours: 1, seconds: 0.1 + 0.2 - 0.3})) AS b", BOTH),
+    ("FY16", "RETURN duration('P1D junk') AS a, duration('P1DT') AS b, duration('P+1D') AS c, date('2024-+3-+5') AS d, time('+12:05') AS e", BOTH),
+    ("FY17", "RETURN toString(time('21:40+19:00')) AS a, toString(time('21:40+02:60')) AS b, toString(time('21:40+18:00')) AS c", BOTH),
+    ("FY18", "RETURN toString(zoned_datetime({date: date('2024-03-15'), time: zoned_time('23:00:00+01:00'), timezone: '+05:00'})) AS a, toString(zoned_datetime({year: 2024, month: 3, day: 15, time: zoned_time('23:00:00+01:00'), timezone: '+05:00'})) AS b", BOTH),
+    ("FY19", "RETURN datetime({year: 2024, month: 3, day: 15, hour: 12, timezone: '+02:00'}) = datetime('2024-03-15T10:00:00') AS i, toString(time({hour: 12, timezone: '+02:00'})) AS t", GQL),
+    ("FY20", "RETURN DATE '2024-13-01' AS d", GQL),
+    ("FY21", "RETURN CASE WHEN false THEN DURATION '1 day' ELSE 1 END AS d", GQL),
+    ("FY22", "RETURN ZONED TIME '14:30:00' AS t", GQL),
+    ("FY23", "RETURN TIMESTAMP '2024-01-15T14:30:00' = DATETIME '2024-01-15t14:30:00' AS same", GQL),
+]:
+    case(case_id, query, languages, "empty")
+
+# GM: a name that UNWIND, FOR, LET or FOREACH gives again means the new value (0.6.5): writes,
+#     patterns, subqueries and CALL (m) took the variable that had the name before (GM3 to GM9,
+#     GM11 to GM18), and a star failed (GM10) or compared both (GM19); RETURN had the new value
+#     already (GM2). A LET after a WITH runs after its WHERE and DISTINCT (GM20 to GM22), an import
+#     ends when its name has a new value (GM23, GM24), and the position of a FOR takes another name
+#     than its item (GM25). A path may replace a node (GM26), and an ORDER BY after the LET reads the
+#     WITH's expressions (GM28) but those with a new value (GM27)
+for case_id, query, languages in [
+    ("GM1", "CREATE (:Gm {i: 1})-[:GM]->(:Gm {i: 2}), (:Gm {i: 3})", CYPHER),
+    ("GM2", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m RETURN m.i AS i", CYPHER),
+    ("GM3", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m SET m.unwound = true", CYPHER),
+    ("GM4", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) FOREACH (m IN [z] | SET m.each = true)", CYPHER),
+    ("GM5", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m MATCH (a)-[:GM]->(m) RETURN a.i AS i", CYPHER),
+    ("GM6", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m RETURN EXISTS { MATCH (a)-[:GM]->(m) WHERE a.i = 1 } AS e", CYPHER),
+    ("GM7", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) UNWIND [z] AS m CALL (m) { RETURN m.i AS j } RETURN j", CYPHER),
+    ("GM8", "MATCH (n:Gm) RETURN n.i AS i, n.unwound AS u, n.each AS e", CYPHER),
+    ("GM9", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) FOREACH (m IN [z] | DETACH DELETE m)", CYPHER),
+    ("GM10", "MATCH (m:Gm {i: 3}) UNWIND [7] AS m RETURN *", CYPHER),
+    ("GM11", "MATCH (n:Gm) RETURN n.i AS i", CYPHER),
+    ("GM12", "INSERT (:Gm {i: 1})-[:GM]->(:Gm {i: 2}), (:Gm {i: 3})", GQL),
+    ("GM13", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) LET m = z SET m.given = true", GQL),
+    ("GM14", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) FOR m IN [z] SET m.unwound = true", GQL),
+    ("GM15", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) LET m = z MATCH (a)-[:GM]->(m) RETURN a.i AS i", GQL),
+    ("GM16", "MATCH (n:Gm) RETURN n.i AS i, n.given AS g, n.unwound AS u", GQL),
+    ("GM17", "MATCH (z:Gm {i: 2}), (m:Gm {i: 3}) LET m = z DETACH DELETE m", GQL),
+    ("GM18", "MATCH (n:Gm) RETURN n.i AS i", GQL),
+]:
+    case(case_id, query, languages, "writes")
+case("GM19", "MATCH (m:Person) UNWIND [7] AS m WITH DISTINCT * RETURN m")
+case("GM20", "MATCH (m:Person) WITH m WHERE m.age = 30 LET m = 5 RETURN m", GQL)
+case("GM21", "MATCH (n:Person {name: 'Gus'}) WITH n LET a = 1, b = a RETURN b", GQL)
+case("GM22", "MATCH (n:Person) WITH DISTINCT n.age AS x LET x = 1 RETURN x", GQL)
+case("GM23", "MATCH (m:Person) CALL (m) { UNWIND [7] AS m WITH 1 AS x RETURN m AS j } RETURN j")
+case("GM24", "MATCH (m:Person) CALL (m) { UNWIND [7] AS m WITH count(*) AS x RETURN m AS j } RETURN j.age AS a")
+case("GM25", "FOR x IN [5, 6] WITH ORDINALITY x RETURN x", GQL)
+case(
+    "GM26",
+    "MATCH (m:Person {name: 'Gus'}) MATCH p = (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}) LET m = p RETURN path_length(m) AS l",
+    GQL,
+)
+case("GM27", "MATCH (n:Person)-[:KNOWS]-() WITH n.name AS x, count(*) AS c LET c = 0 - c ORDER BY count(*) DESC, x RETURN x", GQL)
+case("GM28", "MATCH (n:Person)-[:KNOWS]-() WITH n.name AS x, count(*) AS c LET y = 1 ORDER BY count(*) DESC, x RETURN x", GQL)
+# GA: the items of one SET apply in the order written (0.6.5): in GQL a property item after a map
+#     item on the same variable was lost (GA2, GA4, GA6), and a value read what the map item before
+#     it replaced (GA8) or a later item set (GA10). A value on another variable is still GQL's own,
+#     read before the map item (GA12: 1, where Cypher gives 7). A duplicate is found in that order
+#     too: GA16 ran before, GA18 was refused
+for case_id, query in [
+    ("GA1", "INSERT (:GaP {k: 1, n: 1})-[:GA {k: 1}]->(:GaQ {k: 2, n: 2})"),
+    ("GA2", "MATCH (p:GaP) SET p = {k: 1, n: 1}, p.name = 'x'"),
+    ("GA3", "MATCH (p:GaP) RETURN p.k AS k, p.n AS n, p.name AS name"),
+    ("GA4", "MATCH (p:GaP) SET p += {name: 'y'}, p.name = 'z'"),
+    ("GA5", "MATCH (p:GaP) RETURN p.k AS k, p.n AS n, p.name AS name"),
+    ("GA6", "MATCH (:GaP)-[r:GA]->() SET r = {k: 9}, r.w = 5"),
+    ("GA7", "MATCH (:GaP)-[r:GA]->() RETURN r.k AS k, r.w AS w"),
+    ("GA8", "MATCH (p:GaP) SET p += {n: 7}, p.y = p.n"),
+    ("GA9", "MATCH (p:GaP) RETURN p.n AS n, p.y AS y"),
+    ("GA10", "MATCH (p:GaP), (q:GaQ) SET p = properties(q), q.x = 5"),
+    ("GA11", "MATCH (p:GaP), (q:GaQ) RETURN p.n AS n, p.x AS x, q.x AS other"),
+    ("GA12", "MATCH (p:GaP), (q:GaQ) SET p = {n: 1} SET p = {n: 7}, q.prev = p.n"),
+    ("GA13", "MATCH (p:GaP), (q:GaQ) RETURN p.n AS n, q.prev AS prev"),
+    ("GA14", "CREATE CONSTRAINT ga_key FOR (n:GaU) ON (n.key) UNIQUE"),
+    ("GA15", "INSERT (:GaU {i: 1, key: 0}), (:GaU {i: 2, key: 1}), (:GaU {i: 3, key: 10}), "
+     "(:GaU {i: 4, key: 11})"),
+    ("GA16", "MATCH (a:GaU {i: 1}), (b:GaU {i: 2}) SET a = {i: 1, key: 1}, b.key = 2"),
+    ("GA17", "MATCH (n:GaU) RETURN n.i AS i, n.key AS key ORDER BY i"),
+    ("GA18", "MATCH (a:GaU {i: 3}), (b:GaU {i: 4}) SET a = {i: 3, key: 13}, b.key = 10"),
+    ("GA19", "MATCH (n:GaU) RETURN n.i AS i, n.key AS key ORDER BY i"),
+]:
+    case(case_id, query, GQL, "writes")
+
+# GD: a clause before a write reads the graph as it was before the write, for every row (0.6.5;
+#     from row 2,049 on, and from row 2 with MERGE, FOREACH and CALL, it read the new values).
+#     Each language has its own node
+for case_id, language, query in [
+    ("GD1", GQL, "INSERT (:GdOne {age: 7})"),
+    ("GD2", GQL, "MATCH (n:GdOne) UNWIND range(1, 5000) AS i WITH n, i, n.age AS p "
+                 "SET n.age = 100 WITH p, count(*) AS c RETURN p, c"),
+    ("GD3", GQL, "MATCH (n:GdOne) UNWIND range(1, 3) AS i WITH n, i, n.age AS p "
+                 "CALL (n) { SET n.age = 7 RETURN 1 AS one } WITH p, count(*) AS c RETURN p, c"),
+    ("GD4", GQL, "MATCH (n:GdOne) RETURN n.age AS age"),
+    ("GD5", CYPHER, "CREATE (:GdTwo {age: 7})"),
+    ("GD6", CYPHER, "MATCH (n:GdTwo) UNWIND range(1, 5000) AS i WITH n, i WHERE n.age = 7 "
+                    "SET n.age = 100 RETURN count(*) AS c"),
+    ("GD7", CYPHER, "MATCH (n:GdTwo) UNWIND range(1, 3) AS i WITH n, i, n.age AS p "
+                    "MERGE (m:GdTwo) ON MATCH SET m.age = 7 RETURN p, count(*) AS c"),
+    ("GD8", CYPHER, "MATCH (n:GdTwo) UNWIND range(1, 3) AS i WITH n, i, n.age AS p "
+                    "FOREACH (x IN [1] | SET n.age = 100) RETURN p, count(*) AS c"),
+    ("GD9", CYPHER, "MATCH (n:GdTwo) RETURN n.age AS age"),
+]:
+    case(case_id, query, language, "writes")
+# GD10 to GD25: writes right above each other: each row goes through all of them before the next
+#     one, also where a node has two names (GQL is GD10 to GD17, Cypher the same from GD18)
+for language, label, create, first in [(GQL, "GdThree", "INSERT", 10), (CYPHER, "GdFour", "CREATE", 18)]:
+    for number, query in enumerate(
+        [
+            f"{create} (:{label} {{n: 100, b: 0}})",
+            f"MATCH (n:{label}) UNWIND [10, 20, 30] AS x WITH n, x, n.n AS p {create} (:GdLog {{v: p}}) "
+            "SET n.n = n.n + x WITH p, count(*) AS c RETURN p, c",
+            f"MATCH (n:{label}) RETURN n.n AS n",
+            f"MATCH (n:{label}) UNWIND [1, 2, 3] AS x UNWIND [n] AS m SET n.n = n.n + x, m.b = m.b + n.n",
+            f"MATCH (n:{label}) RETURN n.n AS n, n.b AS b",
+            f"MATCH (n:{label}) UNWIND [1, 2, 3] AS x UNWIND [n] AS m SET n.n = n.n + x SET m.b = m.b + n.n",
+            f"MATCH (n:{label}) UNWIND range(1, 5000) AS x WITH n, x WHERE n.n > 0 {create} (:GdLog {{v: x}}) "
+            "SET n.n = n.n + 1",
+            f"MATCH (n:{label}) RETURN n.n AS n, n.b AS b",
+        ],
+        start=first,
+    ):
+        case(f"GD{number}", query, language, "writes")
+
+# GN: a file loaded after another clause (0.6.5): Cypher's LOAD CSV keeps the clauses before it, as
+#     GQL's LOAD DATA does (GQL is GN1 to GN8, Cypher the same from GN9). Each write case is
+#     followed by what it left.
+GN_FILE = os.path.join(SCRATCH.name, "gn.csv").replace("\\", "/")
+with open(GN_FILE, "w", encoding="utf-8") as file:
+    file.write("i\n1\n2\n")
+GN_LOAD = [
+    (GQL, "g", 1, f"LOAD DATA FROM '{GN_FILE}' FORMAT CSV WITH HEADERS AS row", "INSERT"),
+    (CYPHER, "c", 9, f"LOAD CSV WITH HEADERS FROM '{GN_FILE}' AS row", "CREATE"),
+]
+for language, letter, first, load, create in GN_LOAD:
+    for number, query in enumerate(
+        [
+            f"{load} RETURN toInteger(row.i) AS k",
+            f"UNWIND [1, 2, 3] AS x {load} RETURN toInteger(row.i) AS k",
+            f"UNWIND [1, 2, 3] AS x {load} RETURN x * 10 + toInteger(row.i) AS k",
+            f"{create} (:GnMade{letter}) WITH 1 AS one {load} RETURN toInteger(row.i) AS k",
+            f"MATCH (a:GnMade{letter}) RETURN count(a) AS c",
+            f"{create} (:GnGone{letter} {{i: 1}}), (:GnGone{letter} {{i: 2}})",
+            f"MATCH (n:GnGone{letter}) DETACH DELETE n {load} RETURN toInteger(row.i) AS k",
+            f"MATCH (n:GnGone{letter}) RETURN count(n) AS c",
+        ],
+        start=first,
+    ):
+        case(f"GN{number}", query, language, "writes")
+# GE: a stored procedure that writes runs for every row (0.6.5; a LIMIT stopped it after the
+#     first 1,024). Each language has its own counter
+for case_id, language, query in [
+    ("GE1", GQL, "INSERT (:GeOne {v: 0}), (:GeTwo {v: 0})"),
+    ("GE2", GQL, "CREATE PROCEDURE ge_one() RETURNS (done INTEGER) AS "
+                 "{ MATCH (h:GeOne) SET h.v = h.v + 1 RETURN 1 AS done }"),
+    ("GE3", GQL, "CREATE PROCEDURE ge_two() RETURNS (done INTEGER) AS "
+                 "{ MATCH (h:GeTwo) SET h.v = h.v + 1 RETURN 1 AS done }"),
+    ("GE4", GQL, "UNWIND range(1, 2100) AS i CALL ge_one() YIELD done RETURN done LIMIT 1"),
+    ("GE5", GQL, "MATCH (h:GeOne) RETURN h.v AS v"),
+    ("GE6", CYPHER, "UNWIND range(1, 2100) AS i CALL ge_two() YIELD done RETURN done LIMIT 1"),
+    ("GE7", CYPHER, "MATCH (h:GeTwo) RETURN h.v AS v"),
+]:
+    case(case_id, query, language, "writes")
+
+# GW: a subquery whose pattern ends at a node of the row (0.6.5; it matched any node there): an
+#     EXISTS that reads another name of the row in its WHERE (GW1 to GW3, wrong in GQL; GW4 was
+#     right), and one whose second pattern reaches the node (GW5 wrong in GQL, GW6 and GW7 in
+#     both). Writes and what they left are GW11 to GW27. From the node on (GW10) it was right already
+GW_ROWS = "RETURN n.name AS a, m.name AS b"
+for case_id, test in [
+    ("GW1", "EXISTS { MATCH (x)-[:KNOWS]->(m) WHERE x.age < n.age }"),
+    ("GW2", "NOT EXISTS { MATCH (x)-[:KNOWS]->(m) WHERE x.age < n.age }"),
+    ("GW3", "n.age > 100 OR EXISTS { MATCH (x)-[:KNOWS]->(m) WHERE x.age < n.age }"),
+    ("GW4", "EXISTS { MATCH (x:Person), (m:Person) WHERE x.age < n.age }"),
+    ("GW5", "EXISTS { MATCH (n)-[:LIVES_IN]->(c), (x)-[:KNOWS]->(m)-[:LIVES_IN]->(c) }"),
+    ("GW6", "COUNT { MATCH (x)-[:LIVES_IN]->(c), (x)-[:KNOWS]->(m) WHERE x.age < n.age } > 0"),
+    ("GW10", "EXISTS { MATCH (m)<-[:KNOWS]-(x) WHERE x.age < n.age }"),
+]:
+    case(case_id, f"MATCH (n:Person), (m:Person) WHERE {test} {GW_ROWS}")
+case("GW7", "MATCH (m:Person) RETURN m.name AS a, COUNT { MATCH (x)-[:LIVES_IN]->(c), (x)-[:KNOWS]->(m) } AS b")
+for language, letter, first, create in [(GQL, "g", 11, "INSERT"), (CYPHER, "c", 21, "CREATE")]:
+    for number, query in enumerate(
+        [
+            f"{create} (:GwUser{letter} {{k: 1}})-[:HAS]->(:GwTag{letter} {{k: 1}})-[:ON]->(:GwItem{letter} {{i: 1}})",
+            f"{create} (:GwTag{letter} {{k: 5}})-[:ON]->(:GwItem{letter} {{i: 2}}), (:GwItem{letter} {{i: 3}})",
+            f"MATCH (p:GwUser{letter}), (i:GwItem{letter}) WHERE EXISTS {{ MATCH (t)-[:ON]->(i) WHERE t.k = p.k }} SET i.a = 1",
+            f"MATCH (i:GwItem{letter}) WHERE COUNT {{ MATCH (u)-[:HAS]->(t), (t)-[:ON]->(i) }} = 0 SET i.b = 1",
+            f"MATCH (i:GwItem{letter}) RETURN i.i AS i, i.a AS a, i.b AS b",
+            f"MATCH (i:GwItem{letter}) WHERE COUNT {{ MATCH (u)-[:HAS]->(t), (t)-[:ON]->(i) }} > 0 DETACH DELETE i",
+            f"MATCH (i:GwItem{letter}) RETURN i.i AS i",
+        ],
+        start=first,
+    ):
+        case(f"GW{number}", query, language, "writes")
+# GZ: a path name is given once (0.6.5): two paths of one MATCH (GZ1), and in Cypher a path after a
+#     bound variable (GZ2 to GZ5), are errors; a later GQL MATCH joins on the path. A subquery (GZ6)
+#     and a clause after a WITH without the name (GZ7) have their own path. The MATCH clauses of a
+#     VALUE body share their variables (GZ8)
+GZ_FIRST = "MATCH p = (a:Person)-[:KNOWS]->(b)"
+GZ_AGAIN = "p = (c:Person {name: 'Alix'})-[:KNOWS]->(d)"
+GZ_END = "RETURN a.name AS a, b.name AS b, c.name AS c, d.name AS d ORDER BY a, b, c, d"
+case("GZ1", f"{GZ_FIRST}, {GZ_AGAIN} {GZ_END}")
+case("GZ2", f"{GZ_FIRST} MATCH {GZ_AGAIN} {GZ_END}")
+case("GZ3", f"{GZ_FIRST} WITH p, a, b MATCH {GZ_AGAIN} {GZ_END}")
+case("GZ4", f"{GZ_FIRST} OPTIONAL MATCH {GZ_AGAIN} {GZ_END}")
+case("GZ5", "MATCH (n:Person) WITH n, n.age AS m MATCH m = (n)-[:KNOWS]->(z) RETURN z.name AS z ORDER BY z")
+case("GZ6", f"{GZ_FIRST} WHERE EXISTS {{ MATCH p = (b)-[:KNOWS]->() }} RETURN a.name AS a ORDER BY a")
+case("GZ7", f"{GZ_FIRST} WITH a, b MATCH {GZ_AGAIN} {GZ_END}")
+case("GZ8", "RETURN VALUE { MATCH (a:Person {name: 'Gus'}) MATCH (a)-[:KNOWS]-(b) RETURN max(b.name) AS n } AS n", GQL)
+# GZ9 to GZ11: the path of a body with two edges is its own too; it asked for the path of the row
+case("GZ9", f"{GZ_FIRST} WHERE EXISTS {{ MATCH p = (b)-[:KNOWS]-()-[:KNOWS]-() }} RETURN a.name AS a ORDER BY a")
+case("GZ10", f"{GZ_FIRST} WHERE EXISTS {{ MATCH p = (b)-[:KNOWS]-()-[:KNOWS]-() WHERE length(p) = 2 }} RETURN a.name AS a ORDER BY a")
+case("GZ11", f"{GZ_FIRST} CALL {{ MATCH p = ((c)-[:KNOWS]-(m)-[:KNOWS]-(d)){{1}} RETURN max(length(p)) AS n }} RETURN a.name AS a, n ORDER BY a, n", GQL)
+
+# GI: ORDER BY of an alias that a variable another item reads has too (0.6.5; after DISTINCT or
+#     an aggregate it sorted by the other item)
+for number, query in enumerate(
+    [
+        "UNWIND [2, 1, 3] AS m RETURN DISTINCT -m AS m, m AS o ORDER BY m LIMIT 1",
+        "UNWIND [2, 1, 3] AS m RETURN m AS o, -m AS m, count(*) AS c ORDER BY m LIMIT 1",
+        "UNWIND [2, 1, 3] AS m WITH DISTINCT -m AS m, m AS o ORDER BY m + 0 LIMIT 1 RETURN m, o",
+        "UNWIND [2, 1, 3] AS m WITH -m AS m, m AS o, count(*) AS c ORDER BY m LIMIT 1 RETURN m, o",
+        "UNWIND [2, 1, 3] AS m RETURN -m AS m, m AS o ORDER BY m LIMIT 1",
+    ],
+    start=1,
+):
+    for language, first in [(GQL, 0), (CYPHER, 5)]:
+        ordered(f"GI{number + first}", query, language)
+
+# GF: clauses after a CALL ... YIELD in the middle of a statement (0.6.5; the yielded name was
+#     free for them, so a pattern or a new node replaced its value)
+for number, query in enumerate(
+    [
+        "MATCH (a:GfNode)-[:GF]->(b) RETURN m, b.i AS i",
+        "MATCH (a)-[:GF]->(m) RETURN m",
+        "MATCH (a)-[:GF*1..2]->(b) RETURN m, b.i AS i",
+        "OPTIONAL MATCH (a)-[:GF]->(b {i: m}) RETURN m, b.i AS i",
+        "MATCH (a)-[:GF]->(b) WHERE b.i = m RETURN m, b.i AS i",
+        "MATCH (a)-[:GF]->(b), (c:GfNode {i: m}) RETURN b.i AS b, c.i AS c",
+        "MATCH (a)-[:GF]->(b) WITH m, count(b) AS c RETURN m, c",
+        "RETURN m, COUNT { MATCH (a)-[:GF]->(b) WHERE b.i = m } AS c",
+        "CREATE (m:GfMade) RETURN 1 AS one",
+        "MERGE (m:GfMade) RETURN 1 AS one",
+    ],
+    start=1,
+):
+    if number == 1:
+        case("GF0", "INSERT (:GfNode {i: 1})-[:GF]->(:GfNode {i: 2})-[:GF]->(:GfNode {i: 3})", GQL, "writes")
+        case("GF00", "CREATE PROCEDURE gf_two() RETURNS (m INTEGER) AS "
+                     "{ UNWIND [2, 3] AS m RETURN m }", GQL, "writes")
+    for language, first in [(GQL, 0), (CYPHER, 20)]:
+        case(f"GF{number + first}", f"MATCH (a:GfNode) CALL gf_two() YIELD m {query}", language, "writes")
+for case_id, query in [
+    ("GF11", "MATCH (a:GfNode) CALL gf_two() YIELD m WITH *, count(*) AS c RETURN m, c"),
+    ("GF12", "MATCH (a:GfNode) WITH a.i AS i CALL gf_two() YIELD m RETURN *, count(*) AS c"),
+]:
+    case(case_id, query, CYPHER, "writes")
+for number, test in enumerate(["EXISTS", "NOT EXISTS"], start=13):
+    for language, first in [(GQL, 0), (CYPHER, 20)]:
+        case(f"GF{number + first}",
+             "MATCH (a:GfNode) CALL gf_two() YIELD m MATCH (a)-[:GF]->(b) "
+             f"WHERE {test} {{ MATCH (b)<-[:GF]-(c) WHERE m = 2 }} RETURN count(*) AS c", language, "writes")
+for case_id, query in [
+    ("GF15", "MATCH (a:GfNode) CALL gf_two() YIELD m RETURN m % 2 AS m, count(*) AS c GROUP BY m"),
+    ("GF16", "MATCH (a:GfNode) RETURN a.i % 2 AS a, count(*) AS c GROUP BY a"),
+    ("GF17", "MATCH (a:GfNode {i: 1}), (b:GfNode {i: 3}) MERGE (a)-[:GF]->(b:GfNode) RETURN b.i AS i"),
+]:
+    case(case_id, query, GQL, "writes")
+
+# GP: a condition on the outer node inside a NOT EXISTS stays there (0.6.5): it was also applied to an
+#     OPTIONAL MATCH after the filter, whose values came back null (GP1, GP2). Alone in the filter's
+#     EXISTS (GP3) or with a condition on both nodes (GP4) it was right already
+for case_id, test in [
+    ("GP1", "NOT EXISTS { MATCH (n)-[:KNOWS]->(m) WHERE n.age = 30 }"),
+    ("GP2", "NOT EXISTS { MATCH (n)-[:KNOWS]->(m)-[:KNOWS]->(o) WHERE n.age = 30 }"),
+    ("GP3", "EXISTS { MATCH (n)-[:KNOWS]->(m) WHERE n.age = 30 }"),
+    ("GP4", "NOT EXISTS { MATCH (n)-[:KNOWS]->(m) WHERE m.age > n.age }"),
+]:
+    case(case_id, f"MATCH (n:Person) WHERE {test} OPTIONAL MATCH (n)-[:KNOWS]->(k) RETURN n.name AS a, k.name AS b")
+
+# GX: what a subquery, a list pattern and an OPTIONAL MATCH read of their row (0.6.5): a filter
+#     before an OPTIONAL MATCH (GX1 to GX3), a list pattern (GX4, GX5), a cycle in an EXISTS (GX6,
+#     GX7) and after another OPTIONAL MATCH (GX8, GX9), a null or an offset as the value an EXISTS
+#     reads (GX10 to GX13), a null node (GX14 to GX17). Writes and what they left are GX21 to GX34
+GX_NULL = "MATCH (n:Person) OPTIONAL MATCH (n)-[:LIVES_IN]->(b:Nowhere)"
+GX_TIMES = "UNWIND [time('12:00:00+02:00'), time('10:00:00Z')] AS x WITH x"
+for case_id, query in [
+    ("GX1", "MATCH (n:Person) WHERE NOT EXISTS { MATCH (n)-[:KNOWS]->(m) WHERE n.age = 999 } OPTIONAL MATCH (n)-[:KNOWS]->(f) RETURN n.name AS a, f.name AS b"),
+    ("GX2", "MATCH (n:Person)-[:KNOWS]->(m) WHERE n.age > 0 AND NOT EXISTS { MATCH (m)-[:KNOWS]->() } OPTIONAL MATCH (n)-[:KNOWS]->(f) RETURN n.name AS a, m.name AS b, f.name AS c"),
+    ("GX3", "MATCH (n:Person)-[:KNOWS]->(m) WHERE n.age > 0 AND EXISTS { MATCH (m)-[:KNOWS]->() } OPTIONAL MATCH (n)-[:KNOWS]->(f) RETURN n.name AS a, m.name AS b, f.name AS c"),
+    ("GX6", "MATCH (n:Person) WHERE EXISTS { MATCH (x)<-[:LIVES_IN]-()-[:KNOWS]->(x) } RETURN n.name AS a"),
+    ("GX7", "MATCH (n:Person) WHERE NOT EXISTS { MATCH (x)<-[:LIVES_IN]-()-[:KNOWS]->(x) } RETURN n.name AS a"),
+    ("GX8", "MATCH (c:City), (n:Person) OPTIONAL MATCH (n)-[:LIVES_IN]->(c) OPTIONAL MATCH (n)-[:KNOWS]->(m)-[:KNOWS]->(n) RETURN c.name AS a, n.name AS b, m.name AS c"),
+    ("GX9", "MATCH (c:City), (n:Person) OPTIONAL MATCH (n)-[:KNOWS]->(m)-[:KNOWS]->(n) OPTIONAL MATCH (n)-[:LIVES_IN]->(c)<-[:LIVES_IN]-(o) RETURN c.name AS a, n.name AS b, m.name AS c, o.name AS d"),
+    ("GX10", "UNWIND [1, null] AS x WITH x WHERE EXISTS { MATCH (:Person) WHERE x IS NULL } RETURN x"),
+    ("GX11", "UNWIND [1, null] AS x WITH x WHERE NOT EXISTS { MATCH (:Person) WHERE x IS NULL } RETURN x"),
+    ("GX12", f"{GX_TIMES} WHERE EXISTS {{ MATCH (:Person) WHERE x.hour = 12 }} RETURN toString(x) AS x"),
+    ("GX13", f"{GX_TIMES} WHERE NOT EXISTS {{ MATCH (:Person) WHERE x.hour = 12 }} RETURN toString(x) AS x"),
+    ("GX14", f"{GX_NULL} MATCH (b) RETURN n.name AS a"),
+    ("GX15", f"{GX_NULL} OPTIONAL MATCH (b) RETURN n.name AS a"),
+    ("GX16", f"{GX_NULL} WITH n, b WHERE NOT EXISTS {{ MATCH (b) }} RETURN n.name AS a"),
+    ("GX17", f"{GX_NULL} RETURN n.name AS a, COUNT {{ MATCH (b) }} AS b"),
+]:
+    case(case_id, query)
+case("GX4", "MATCH (n:Person)-[:KNOWS]->(m) RETURN n.name AS a, m.name AS b, size([(m)<-[:KNOWS]-(x) WHERE (n)-[:LIVES_IN]->(:City {name: 'Amsterdam'}) | x.name]) AS c", CYPHER)
+case("GX5", "MATCH (n:Person)-[:KNOWS]->(m) RETURN n.name AS a, m.name AS b, size([(m)<-[:KNOWS]-(x) WHERE EXISTS { MATCH (y:Person) WHERE y.age > n.age } | x.name]) AS c", CYPHER)
+for language, letter, first, create, different in [(GQL, "g", 21, "INSERT", "DIFFERENT EDGES "), (CYPHER, "c", 31, "CREATE", "")]:
+    for number, query in enumerate(
+        [
+            f"{create} (a:GxOne{letter} {{i: 1}})-[:GX{letter}]->(:GxOne{letter} {{i: 2}}), (a)-[:GX{letter}]->(:GxOne{letter} {{i: 3}})",
+            f"MATCH (a:GxOne{letter} {{i: 1}}) WHERE NOT EXISTS {{ MATCH (a)-[:GX{letter}]->(b) WHERE a.i = 9 }} OPTIONAL MATCH (a)-[:GX{letter}]->(f) SET f.a = 1",
+            f"MATCH (a:GxOne{letter}) WHERE EXISTS {{ MATCH {different}(n)<-[:GX{letter}]-()-[:GX{letter}]->(n) }} OR EXISTS {{ MATCH (:GxOne{letter}) WHERE a.none IS NULL AND a.i = 2 }} DETACH DELETE a",
+            f"MATCH (a:GxOne{letter}) RETURN a.i AS i, a.a AS a",
+        ],
+        start=first,
+    ):
+        case(f"GX{number}", query, language, "writes")
+
+# GT: tests of an element that an expression gives, or of an edge or a null, under NOT (0.6.5): the
+#     label test was null and dropped every row, and property_exists of a null was false.
+case("GT1", "MATCH (a)-[e]->(b) WHERE NOT e:KNOWS RETURN a.name AS a, b.name AS b")
+case("GT2", "MATCH (p) WHERE NOT EXISTS { MATCH (p)-[e]->() WHERE startNode(e):Person } RETURN p.name AS a")
+case("GT3", "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b) WITH a, b WHERE NOT property_exists(b, 'w') RETURN a.name AS a, b.name AS b", CYPHER)
+case("GT4", "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b) FILTER NOT property_exists(b, 'w') RETURN a.name AS a, b.name AS b", GQL)
+# GG: a subquery after a union of path patterns whose first side does not bind the name it reads
+#     (0.6.5; it read the next side's nodes as numbers). GG3 and GG4 have the sides swapped
+GG_KNOWS, GG_LIVES = "(n:Person)-[:KNOWS]->(m)", "(n:Person)-[:LIVES_IN]->(c)"
+for case_id, sides, test in [
+    ("GG1", f"{GG_KNOWS} |+| {GG_LIVES}", "EXISTS { MATCH (c:City) }"),
+    ("GG2", f"{GG_KNOWS} | {GG_LIVES}", "NOT EXISTS { MATCH (c)<-[:LIVES_IN]-(n) }"),
+    ("GG3", f"{GG_LIVES} |+| {GG_KNOWS}", "EXISTS { MATCH (c:City) }"),
+    ("GG4", f"{GG_LIVES} | {GG_KNOWS}", "NOT EXISTS { MATCH (c)<-[:LIVES_IN]-(n) }"),
+]:
+    case(case_id, f"MATCH {sides} WHERE {test} RETURN n.name AS a, m.name AS b, c.name AS c", GQL)
+
+# GY: a condition in the pattern of a subquery that reads the row (0.6.5; it read null): beside a
+#     WHERE that reads it too (GY1 to GY5, wrong in GQL) and in a second pattern (GY6 to GY9, wrong
+#     in both). GY10 was right already. Writes and what they left are GY11 to GY26.
+#     Outside a subquery, in a pattern that comes to the row's node after the condition: GY27 to GY32
+#     (wrong in both but GY28), and the writes GY35 to GY46. GY33 and GY34, right already, hold a name that a
+#     subquery binds apart from the same name in a later MATCH.
+GY_NAMED = "MATCH (q:Person {name: n.name}) WHERE q.age > n.age - 1"
+GY_SECOND = "MATCH (q)-[:KNOWS]->(r), (r)-[:KNOWS]->(s {name: n.name})"
+for case_id, test in [
+    ("GY1", f"EXISTS {{ {GY_NAMED} }}"),
+    ("GY2", f"NOT EXISTS {{ {GY_NAMED} }}"),
+    ("GY3", f"n.age > 100 OR EXISTS {{ {GY_NAMED} }}"),
+    ("GY4", "EXISTS { MATCH (q:Person)-[:KNOWS]->(r {age: n.age}) WHERE q.age > n.age }"),
+    ("GY5", "EXISTS { MATCH (q:Person)-[:KNOWS]->(r) MATCH (r {name: n.name}) WHERE q.age > n.age }"),
+    ("GY6", f"EXISTS {{ {GY_SECOND} }}"),
+    ("GY7", f"COUNT {{ {GY_SECOND} }} = 0"),
+    ("GY8", "EXISTS { MATCH (q {age: n.age}), (n)-[:KNOWS]->(r) }"),
+    ("GY10", "EXISTS { MATCH (q:Person)-[:KNOWS]->(r {age: n.age}) }"),
+]:
+    case(case_id, f"MATCH (n:Person) WHERE {test} RETURN n.name AS a")
+case("GY9", f"MATCH (n:Person) RETURN n.name AS a, COUNT {{ {GY_SECOND} }} AS b")
+for language, letter, first, create in [(GQL, "g", 11, "INSERT"), (CYPHER, "c", 19, "CREATE")]:
+    named = f"MATCH (q:Gy{letter} {{k: n.k}}) WHERE q.v > n.v"
+    second = "MATCH (q)-[:GY]->(r), (r)-[:GY]->(s {v: n.v})"
+    for number, query in enumerate(
+        [
+            f"{create} (:Gy{letter} {{k: 1, v: 1}})-[:GY]->(:Gy{letter} {{k: 1, v: 2}})-[:GY]->(:Gy{letter} {{k: 2, v: 3}})",
+            f"MATCH (n:Gy{letter}) WHERE EXISTS {{ {named} }} SET n.a = 1",
+            f"MATCH (n:Gy{letter}) WHERE COUNT {{ {second} }} > 0 SET n.b = 1",
+            f"MATCH (n:Gy{letter}) RETURN n.v AS v, n.a AS a, n.b AS b",
+            f"MATCH (n:Gy{letter}) WHERE NOT EXISTS {{ {second} }} SET n.c = 1",
+            f"MATCH (n:Gy{letter}) RETURN n.v AS v, n.c AS c",
+            f"MATCH (n:Gy{letter}) WHERE NOT EXISTS {{ {named} }} DETACH DELETE n",
+            f"MATCH (n:Gy{letter}) RETURN n.v AS v",
+        ],
+        start=first,
+    ):
+        case(f"GY{number}", query, language, "writes")
+for case_id, query in [
+    ("GY27", "MATCH (n:Person) OPTIONAL MATCH (q {city: n.city})-[:KNOWS]->(n) RETURN n.name AS a, q.name AS b"),
+    ("GY28", "MATCH (n:Person) OPTIONAL MATCH (n)<-[:KNOWS]-(q {city: n.city}) RETURN n.name AS a, q.name AS b"),
+    ("GY29", "MATCH (n:Person) OPTIONAL MATCH (q {city: n.city})-[:KNOWS*1..2]->(n) RETURN n.name AS a, q.name AS b"),
+    ("GY30", "MATCH (n:Person) MATCH (q), (q)-[:KNOWS]->(r {city: n.city})<-[:KNOWS]-(n) RETURN n.name AS a, q.name AS b"),
+    ("GY31", "MATCH (n:Person) RETURN n.name AS a, COUNT { MATCH (q {city: n.city})-[:KNOWS]->(n) } AS b"),
+    ("GY32", "MATCH (n:Person) WHERE EXISTS { MATCH (q {city: n.city})-[:KNOWS]->(n) } RETURN n.name AS a"),
+    ("GY33", "MATCH (n:Person) WHERE EXISTS { MATCH (n)-[:KNOWS]->(q {city: n.city}) } MATCH (n)-[:KNOWS]->(q) RETURN n.name AS a, q.name AS b"),
+    ("GY34", "MATCH (n:Person) WHERE COUNT { MATCH (q:Person) } = 0 MATCH (q:Person) RETURN n.name AS a, q.name AS b"),
+]:
+    case(case_id, query)
+for language, letter, first, create in [(GQL, "h", 35, "INSERT"), (CYPHER, "d", 41, "CREATE")]:
+    found = f"MATCH (n:Gy{letter}) OPTIONAL MATCH (q {{k: n.k}})-[:GY]->(n)"
+    for number, query in enumerate(
+        [
+            f"{create} (:Gy{letter} {{k: 1, v: 1}})-[:GY]->(:Gy{letter} {{k: 1, v: 2}})-[:GY]->(:Gy{letter} {{k: 2, v: 3}})",
+            f"{found} RETURN n.v AS v, q.v AS q",
+            f"{found} SET n.a = q.v",
+            f"MATCH (n:Gy{letter}) RETURN n.v AS v, n.a AS a",
+            f"{found} WITH n, count(q) AS c WHERE c = 0 DETACH DELETE n",
+            f"MATCH (n:Gy{letter}) RETURN n.v AS v",
+        ],
+        start=first,
+    ):
+        case(f"GY{number}", query, language, "writes")
+#     A subquery in a pattern that names an element the same MATCH binds later: GY47 to GY56; DIFFERENT EDGES over a repeated pattern: GY57;
+#     what the nodes of a repeated pattern ask, for each step: GY58 to GY63
+#     (wrong but the creates: the subquery had an element of its own).
+for language, letter, first, create in [(GQL, "e", 47, "INSERT"), (CYPHER, "l", 51, "CREATE")]:
+    found = f"MATCH (q:Gy{letter} {{k: COUNT {{ MATCH (n)-[:GY]->() }}}})<-[:GY]-(n:Gy{letter})"
+    for number, query in enumerate(
+        [
+            f"{create} (:Gy{letter} {{k: 1, v: 1}})-[:GY]->(:Gy{letter} {{k: 1, v: 2}})-[:GY]->(:Gy{letter} {{k: 7, v: 3}})",
+            f"{found} RETURN n.v AS v, q.v AS q",
+            f"{found} DETACH DELETE q",
+            f"MATCH (n:Gy{letter}) RETURN n.v AS v",
+        ],
+        start=first,
+    ):
+        case(f"GY{number}", query, language, "writes")
+for case_id, query in [
+    ("GY55", "MATCH (q:Person WHERE EXISTS { MATCH (n {name: 'Alix'}) })<-[:KNOWS]-(n) RETURN n.name AS a, q.name AS b"),
+    ("GY56", "MATCH (q:Person WHERE NOT EXISTS { MATCH (n {name: 'Alix'}) }), (n)-[:KNOWS]->(q) RETURN n.name AS a, q.name AS b"),
+    ("GY57", "MATCH DIFFERENT EDGES ((a)-[e:KNOWS]->(b)-[f:KNOWS]->(c)){1,2} RETURN count(*) AS n"),
+    ("GY58", "MATCH (s)((a)-[e]->(b:City)){1,2}(t) RETURN s.name AS a, t.name AS b"),
+    ("GY59", "MATCH (s)((a)-[e:KNOWS]->(b {w: 101})){1,2}(t) RETURN s.name AS a, t.name AS b"),
+    ("GY60", "MATCH (s)((a)-[e:KNOWS]->(b WHERE b.w > 101)){1,2}(t) RETURN s.name AS a, t.name AS b"),
+]:
+    case(case_id, query, GQL)
+for number, query in enumerate(
+    [
+        "INSERT (:GyP {v: 1})-[:GYR]->(:GyQ {v: 2})-[:GYR]->(:GyP {v: 3})",
+        "MATCH (s)((a:GyP)-[:GYR]->(b)){2}(t) DETACH DELETE s",
+        "MATCH (n:GyP|GyQ) RETURN n.v AS v",
+    ],
+    start=61,
+):
+    case(f"GY{number}", query, GQL, "writes")
+# GL: a condition of the last node of a path search that reads the path (wrong in ANY, an
+#     error in the other searches, null in the body of a subquery).
+for case_id, query in [
+    ("GL1", "MATCH ANY (a)-[e:KNOWS]->(b WHERE e.w > 3) RETURN a.name AS a, b.name AS b"),
+    ("GL2", "MATCH ANY SHORTEST (a)-[e:KNOWS]->(b WHERE e.w > 3) RETURN a.name AS a, b.name AS b"),
+    ("GL3", "MATCH ANY (a)-[:KNOWS]->(m)-[:KNOWS]->(b WHERE m.w > 101) RETURN a.name AS a, b.name AS b"),
+    ("GL4", "MATCH ANY (a)-[e:KNOWS]->(b {w: e.w + 100}) RETURN a.name AS a, b.name AS b"),
+    ("GL5", "MATCH (a:Person) RETURN a.name AS a, COUNT { MATCH ANY (a)-[e:KNOWS]->(b WHERE e.w > 3) } AS b"),
+    ("GL6", "MATCH (a:Person) RETURN a.name AS a, COUNT { MATCH ANY (a WHERE b.w > 101)-[:KNOWS]->(b) } AS b"),
+    ("GL7", "MATCH ANY (a)-[e:KNOWS]->{1,2}(b WHERE size(e) = 2) RETURN a.name AS a, b.name AS b"),
+]:
+    case(case_id, query, GQL)
+for number, query in enumerate(
+    [
+        "INSERT (d:GlD {v: 1})-[:GLR {w: 1}]->(b:GlB {v: 2}), (d)-[:GLR {w: 4}]->(b), (:GlD {v: 3})-[:GLR {w: 1}]->(b)",
+        "MATCH (d:GlD) WHERE NOT EXISTS { MATCH ANY (d)-[e:GLR]->(b WHERE e.w = 4) } DETACH DELETE d",
+        "MATCH (n:GlD|GlB) RETURN n.v AS v",
+    ],
+    start=8,
+):
+    case(f"GL{number}", query, GQL, "writes")
+# HD: a variable, an alias or a column with the name of a property's variable and the
+#     property (`a_age` beside `a.age`), which a group key, a sum or a sort read in its place.
+for case_id, query in [
+    ("HD1", "MATCH (a:Person) WITH a, 0 - a.age AS a_age ORDER BY a.age, a.name LIMIT 1 RETURN a.name AS a"),
+    ("HD2", "MATCH (a:Person) WITH a, 0 - a.age AS a_age RETURN sum(a.age) AS s, sum(a_age) AS t"),
+    ("HD3", "MATCH (a:Person) WITH a, 1 AS a_age RETURN a.age AS k, a_age AS o, count(*) AS n"),
+    ("HD4", "MATCH (a:Person) RETURN a.name AS a, 0 - a.age AS a_age ORDER BY a.age, a.name LIMIT 2"),
+    ("HD5", "MATCH (a_age:Person)-[:KNOWS]->(a:Person) WITH a_age, a ORDER BY a.age, a.name, a_age.name LIMIT 1 RETURN a.name AS a"),
+]:
+    ordered(case_id, query)
+for case_id, query in [
+    ("HD6", "SELECT a_name, COUNT(*) AS n FROM GRAPH_TABLE (MATCH (a:Person) COLUMNS (a.name AS a_name)) AS t GROUP BY a_name ORDER BY a.name"),
+    ("HD7", "SELECT who, COUNT(*) AS n FROM GRAPH_TABLE (MATCH (a:Person) COLUMNS (a.name AS who)) AS t GROUP BY who ORDER BY a.name"),
+    ("HD8", "SELECT p.age AS x FROM GRAPH_TABLE (MATCH (p:Person) COLUMNS (p AS p, p.name AS p_age)) AS t GROUP BY p"),
+    ("HD9", "SELECT MIN(a.name) AS m, COUNT(DISTINCT a.age) AS n FROM GRAPH_TABLE (MATCH (a:Person) COLUMNS (a.name AS who, a.age AS a_name)) AS t"),
+]:
+    ordered(case_id, query, SQL)
+# HE: the discrete percentile is the first value whose share of the values reaches it in Cypher
+#     (`0.9` of five values is the fifth), where it was one below; GQL keeps position
+#     `1 + p * (n - 1)`, cut off.
+for number, percentile in enumerate(["0.0", "0.2", "0.21", "0.5", "0.9", "1.0"], start=1):
+    case(f"HE{number}", f"UNWIND [1, 2, 3, 4, 5] AS x RETURN percentileDisc(x, {percentile}) AS v")
+case("HE7", "MATCH (a:Person)-[:KNOWS]->(b) RETURN a.name AS a, percentileDisc(b.age, 0.75) AS v")
+case("HE8", "UNWIND [1, 2, 3, 4, 5] AS x WITH percentileDisc(x, 0.5) AS p RETURN p / 2 AS half, p / 2.0 AS exact")
+# HF: a path length in Cypher is an integer literal like any other; a lower bound past 32
+#     bits is an error, where it was read as 1, and an upper one is no limit.
+for number, length in enumerate(["0x2", "0o1..0x2", "4294967296", "4294967296..", "2..4294967296"], start=1):
+    case(f"HF{number}", f"MATCH (a:Person)-[:KNOWS*{length}]->(b) RETURN a.name AS a, b.name AS b", CYPHER)
+# HG: the alias of a pattern comprehension is no name for the items beside it, so a subquery
+#     there has it for an element of its own.
+for number, item in enumerate(
+    ["COUNT { (a)-[x*1..2]->() }", "COUNT { MATCH (a)-->(x) }", "EXISTS { MATCH (a)-->(x) }", "size([(a)-->(x) | x.name])"],
+    start=1,
+):
+    case(f"HG{number}", f"MATCH (a:Person) RETURN a.name AS a, {item} AS n, [(a)-->(b) | b.name] AS x", CYPHER)
+# HC: `inf`, `infinity` and `nan` are the variable of that name where the query has one, and the
+#     number where it has none.
+for number, query in enumerate(
+    [
+        "MATCH (inf:Person) RETURN inf.name AS name, inf",
+        "MATCH (p:Person) WITH p, p.age AS nan WHERE nan > 30 RETURN p.name AS name, nan AS age",
+        "MATCH (p:Person) RETURN p.age AS inf ORDER BY inf DESC",
+        "RETURN [infinity IN [1, 2] | infinity + 1] AS list, infinity AS number",
+        "MATCH (p:Person) WHERE p.age < inf RETURN count(*) AS n, inf AS inf",
+    ],
+    start=1,
+):
+    case(f"HC{number}", query)
+# HH: a name inside a repeated part of a pattern is the list of its elements, one per step (it was
+#     the first or the last element, and an undefined variable between two nodes); where one element
+#     is needed, or another clause binds the name, it is an error that says how to write it.
+HH_PART = "MATCH (a:Person) ((x)-[e:KNOWS]->(y)){1,2} (b)"
+for number, query in enumerate(
+    [
+        f"{HH_PART} RETURN a.name AS a, [n IN x | n.name] AS x, [n IN y | n.name] AS y, size(e) AS e",
+        "MATCH (a:Person) ((x)-[:KNOWS]->(y)){1} (b) RETURN a.name AS a, x[0].name AS x, y[0].name AS y",
+        "MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN x.name AS x, y.name AS y",
+        f"{HH_PART} RETURN x[0].name AS x",
+        "MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN count(x) AS n",
+        f"{HH_PART} RETURN size(x) AS n",
+        f"{HH_PART} RETURN count(e) AS n",
+        "MATCH (x:Person) MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN x.name AS x",
+        "MATCH (x:Person) MATCH (x) (()-[:KNOWS]->(y)){1,2} () RETURN x.name AS x, y[-1].name AS y",
+    ],
+    start=1,
+):
+    case(f"HH{number}", query, GQL)
+for number, columns in enumerate(["SIZE(x) AS x, SIZE(e) AS e", "x.name AS x"], start=10):
+    case(f"HH{number}", f"SELECT * FROM GRAPH_TABLE ({HH_PART} COLUMNS ({columns})) AS t", SQL)
+# HH12 on: a part of several edges repeated zero times is one node, which meets what the nodes
+#     beside the part ask (it was asked the labels and maps of the part's own ends too)
+HH_NONE = "((:Person {name: 'Alix'})-[:KNOWS]->()-[:KNOWS]->(:Person))"
+for number, query in enumerate(
+    [
+        f"MATCH (s:Person) {HH_NONE}{{0,1}} (t) RETURN s.name AS s, t.name AS t",
+        f"MATCH (s) {HH_NONE}{{0}} (t:Person) RETURN s.name AS s",
+        f"MATCH (s) {HH_NONE}{{0,1}} (t:Person WHERE t.age > 30) RETURN s.name AS s, t.name AS t",
+        f"MATCH (s:Person) OPTIONAL MATCH (s) {HH_NONE}{{0}} (t) RETURN s.name AS s, t IS NULL AS missing",
+    ],
+    start=12,
+):
+    case(f"HH{number}", query, GQL)
+case(
+    "HH16",
+    f"SELECT * FROM GRAPH_TABLE (MATCH (s:Person) {HH_NONE}{{0,1}} (t) COLUMNS (s.name AS s, t.name AS t)) AS g",
+    SQL,
+)
+# HH17: an aggregate over a property of the nodes is an error; HH18: its way out, as in 0.6.4
+case("HH17", "MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN count(DISTINCT y.name) AS n", GQL)
+case("HH18", "MATCH (s) ((x)-[:KNOWS]->(y)){1,2} (t) RETURN count(DISTINCT t.name) AS n", GQL)
+# HH19: an edge with {1} of its own is a list in the WHERE of its part; HH20 and HH21: its property
+#     there is that of the one edge, as in 0.6.4
+case("HH19", "MATCH ((x)-[e:KNOWS]->{1}(y) WHERE size(e) = 1){1,2} RETURN count(*) AS n", GQL)
+case("HH20", "MATCH ((x)-[e:KNOWS]->{1}(y) WHERE e.w > 1){1,2} RETURN count(*) AS n", GQL)
+case("HH21", "MATCH ((x)-[e:KNOWS]->{1}(y) WHERE e.w > 1) RETURN x.name AS x, y.name AS y", GQL)
+# HH22: the same edge under an index that is no literal and in a function over elements; HH23: such
+#     a function over what an expression yields
+case(
+    "HH22",
+    "MATCH ((x)-[e:KNOWS]->{1}(y) WHERE e['' || 'w'] > 1 AND SAME(e, e) AND ALL_DIFFERENT(x, y, e)) "
+    "RETURN x.name AS x, y.name AS y",
+    GQL,
+)
+case(
+    "HH23",
+    "MATCH (x)-[e:KNOWS]->(y) RETURN SAME(startNode(e), x) AS s, "
+    "ALL_DIFFERENT(startNode(e), endNode(e)) AS d, count(*) AS n",
+    GQL,
+)
+# HI: a node beside a repeated part that holds another one: without a condition it changes nothing
+#     (HI1), and its label, which was left out, is an error (HI2)
+for number, label in enumerate(["", ":City"], start=1):
+    case(f"HI{number}", f"MATCH (s{label}) ((()-[:KNOWS]->()){{2}}){{1}} (t) RETURN count(*) AS n", GQL)
+# GS: ORDER BY of a variable the RETURN renames (#857, 0.6.5; the rows stayed unsorted, or an
+#     internal error), and of a new column beside a variable of the input
+for number, query in enumerate(
+    [
+        "RETURN x AS y ORDER BY -x LIMIT 2",
+        "RETURN x AS y ORDER BY x",
+        "RETURN x AS y ORDER BY x + y",
+        "RETURN x AS y, x AS z ORDER BY x DESC",
+        "RETURN -x AS x, x AS o ORDER BY x",
+        "WITH x, -10 * x AS z RETURN x AS z, z AS x ORDER BY x",
+        "WITH x, -10 * x AS z RETURN x AS y ORDER BY y + z",
+        "WITH x, 0 AS z RETURN -x AS x ORDER BY x + z",
+        "RETURN DISTINCT x AS y ORDER BY -x",
+        "RETURN x AS y, count(*) AS c ORDER BY -x",
+        "WITH x AS y ORDER BY -x LIMIT 1 RETURN y",
+    ],
+    start=1,
+):
+    for language, first in [(GQL, 0), (CYPHER, 20)]:
+        ordered(f"GS{number + first}", f"UNWIND [2, 1, 3] AS x {query}", language)
+# GS41 on: a subquery as the key (#868 and #857, 0.6.5): under a LIMIT, and after a WITH that
+#     renames its variable or leaves it out, it was not this row's
+GS_OUT = "COUNT { MATCH (n)-[:KNOWS]->() }"
+for number, query in enumerate(
+    [
+        f"MATCH ()-[r:KNOWS]->(n) RETURN type(r) AS t, r.since AS s, n.name AS a ORDER BY {GS_OUT} DESC, a, s LIMIT 3",
+        f"MATCH (n:Person) RETURN n.name AS a, n.age AS b ORDER BY {GS_OUT} DESC, a LIMIT 2",
+        f"MATCH (n:Person) WITH n AS m ORDER BY {GS_OUT} DESC, m.name RETURN m.name AS a",
+        f"MATCH (n:Person) WITH n.name AS a ORDER BY {GS_OUT} DESC, a LIMIT 2 RETURN a",
+        f"MATCH (n:Person) WITH n.name AS a ORDER BY abs({GS_OUT} - 1), a RETURN a",
+        "MATCH (n:Person) WITH n.name AS a ORDER BY EXISTS { MATCH (x:Person) WHERE x.age > n.age }, a RETURN a",
+    ],
+    start=41,
+):
+    for language, first in [(GQL, 0), (CYPHER, 20)]:
+        ordered(f"GS{number + first}", query, language)
+
+# GS71 on: a subquery in a WHERE after the ORDER BY, SKIP or LIMIT of a WITH (0.6.5): GS71 to
+#     GS73 and GS78 name a variable the WITH drops, which was a new one and is now undefined
+GS_TO = "MATCH (n:Person)-[:KNOWS]->(m:Person)"
+GS_OF = "WHERE EXISTS { MATCH (n {name: 'Alix'})-[:KNOWS]->() } RETURN m.name AS a"
+for number, query in enumerate(
+    [
+        f"WITH m ORDER BY m.name {GS_OF}",
+        f"WITH m SKIP 0 {GS_OF}",
+        f"WITH m LIMIT 99 {GS_OF}",
+        f"WITH n, m ORDER BY m.name {GS_OF}",
+        f"WITH m {GS_OF}",
+        "WITH m ORDER BY m.name WHERE EXISTS { MATCH (m)-[:KNOWS]->(z) } RETURN m.name AS a",
+        "WITH m, count(*) AS c ORDER BY m.name WHERE EXISTS { MATCH (n)-[:KNOWS]->(m) } RETURN m.name AS a, c",
+        f"WITH DISTINCT m ORDER BY m.name {GS_OF}",
+    ],
+    start=71,
+):
+    case(f"GS{number}", f"{GS_TO} {query}", CYPHER)
+
+# GS79 on: a subquery in the ORDER BY of a RETURN DISTINCT that reads a variable it does not return
+#     (0.6.5; a result came once for each value of the key)
+for number, query in enumerate(
+    [
+        f"RETURN DISTINCT m.city AS a ORDER BY {GS_OUT}, a",
+        f"RETURN DISTINCT m.city AS a ORDER BY {GS_OUT}, a LIMIT 2",
+        f"RETURN DISTINCT m.name AS a ORDER BY {GS_OUT} DESC, a",
+    ],
+    start=79,
+):
+    for language, first in [(GQL, 0), (CYPHER, 20)]:
+        ordered(f"GS{number + first}", f"{GS_TO} {query}", language)
+
+# GR: an item that reads an alias of its own clause (#859, 0.6.5; null, or an internal error; now
+#     an undefined variable), and what does read the aliases
+for number, query in enumerate(
+    [
+        "RETURN 1 AS a, a + 1 AS b",
+        "RETURN 1 AS a, a AS b",
+        "RETURN 1 AS a, [x IN [1] | x + a] AS b",
+        "WITH 1 AS a, a > 0 AS b WHERE b RETURN count(*) AS c",
+        "RETURN count(*) AS n, sum(n) AS s",
+        "WITH 5 AS a RETURN 1 AS a, a + 1 AS b",
+        "WITH 1 AS a, 2 AS b RETURN b AS a, a AS b",
+        "UNWIND [1, 2] AS x WITH x AS a WHERE a > 1 AND x > 1 RETURN a",
+    ],
+    start=1,
+):
+    for language, first in [(GQL, 0), (CYPHER, 20)]:
+        case(f"GR{number + first}", query, language)
+case("GR9", "LET a = 1, b = a + 1 RETURN b", GQL)
+case("GR10", "UNWIND [1, 1, 2] AS x RETURN x AS k, count(*) AS c, c + 1 AS d GROUP BY k", GQL)
+case("GR29", "UNWIND [1] AS x WITH *, x AS y, y + 1 AS z RETURN z", CYPHER)
+
+# HA: a misspelled variable in a subquery (0.6.5; null in Cypher, so every row stayed, and an
+#     internal error in GQL; now an undefined variable), and the same with the right name
+for number, name in enumerate(["persn", "person"], start=1):
+    ordered(
+        f"HA{number}",
+        "MATCH (person:Person) WHERE NOT EXISTS { MATCH (q:Person) "
+        f"WHERE q.age > {name}.age }} RETURN person.name AS name ORDER BY name",
+    )
+
+# GQ: a map projection of null is null (0.6.5, #861), not a map of nulls (GQ1 to GQ4). A property the
+#     node lacks is a null entry, as before (GQ5)
+for case_id, items in [
+    ("GQ1", "k {.name} AS f"),
+    ("GQ2", "k {.*, x: 1} AS f"),
+    ("GQ3", "size(collect(k {.name})) AS f"),
+    ("GQ4", "n {.name, friend: k {.name}} AS f"),
+    ("GQ5", "n {.name, .missing} AS f"),
+]:
+    case(case_id, f"MATCH (n:Person) OPTIONAL MATCH (n)-[:KNOWS]->(k) RETURN {items}", CYPHER)
+
+# HB: a list of numbers equals the vector it would be stored as (0.6.5), where the two never met (HB1
+#     to HB4). A list of another length or with another number still differs (HB5)
+for case_id, query in [
+    ("HB1", "RETURN [0.1, 0.6] = vector([0.1, 0.6]) AS a, [0.1, 0.6] <> vector([0.1, 0.6]) AS b"),
+    ("HB2", "RETURN vector([1.0, 2.0]) IN [[1, 2]] AS a, [1, 2] IN [vector([1.0, 2.0])] AS b"),
+    ("HB3", "MATCH (d:Doc) WHERE d.emb = [0.8, 0.6] RETURN d.name AS name"),
+    ("HB4", "MATCH (d:Doc {emb: [0.8, 0.6]}) RETURN d.name AS name"),
+    ("HB5", "RETURN [0.1, 0.5] = vector([0.1, 0.6]) AS a, [0.1, 0.6, 1.0] = vector([0.1, 0.6]) AS b"),
+]:
+    case(case_id, query, BOTH, "search")
+
+# HC: a node or an edge that a CALL body returns under an ORDER BY of something it does not return
+#     (#886, 0.6.5; it was its record, equal to no node)
+HC_IN = "MATCH (n:Person)-[r:KNOWS]->(m:Person)"
+for number, query in enumerate(
+    [
+        f"CALL {{ {HC_IN} RETURN m ORDER BY n.name, m.name LIMIT 1 }} RETURN labels(m) AS l, m.name AS a",
+        f"CALL {{ {HC_IN} RETURN m ORDER BY n.name, m.name LIMIT 2 }} MATCH (m)-[:KNOWS]->(x) RETURN x.name AS a",
+        f"CALL {{ {HC_IN} RETURN m ORDER BY n.name, m.name LIMIT 1 }} MATCH (z:Person) WHERE z <> m RETURN z.name AS a",
+        f"CALL {{ {HC_IN} RETURN DISTINCT m ORDER BY {GS_OUT} DESC }} RETURN labels(m) AS l, m.name AS a",
+        f"CALL {{ {HC_IN} RETURN [m] AS ms ORDER BY n.name, m.name LIMIT 1 }} MATCH (z:Person) RETURN z.name AS a, z IN ms AS b",
+        f"CALL {{ {HC_IN} RETURN r ORDER BY n.name, m.name LIMIT 1 }} RETURN type(r) AS t, r.since AS s",
+        f"CALL {{ {HC_IN} RETURN m ORDER BY m.name LIMIT 1 }} RETURN labels(m) AS l, m.name AS a",
+    ],
+    start=1,
+):
+    for language, first in [(GQL, 0), (CYPHER, 20)]:
+        case(f"HJ{number + first}", query, language)
+# HJ31 on: a UNION in a Cypher CALL body whose sides do not all have a RETURN (0.6.5; it passed on
+# the variables of the side without one)
+case("HJ31", "CALL { MATCH (m:Person {name: 'Alix'}) RETURN m UNION ALL MATCH (m:Person) } RETURN m.name AS a", CYPHER)
+case("HJ32", "CALL { RETURN 'Q' AS label UNION ALL CALL grafeo.labels() YIELD label } RETURN label", CYPHER)
+case("HJ35", "CALL { CALL grafeo.labels() YIELD label UNION ALL RETURN 'Q' AS label } RETURN label", CYPHER)
+case("HJ36", "MATCH (a:Person {name: 'Alix'}) CALL (a) { RETURN a.name AS label UNION ALL CALL grafeo.labels() YIELD label } RETURN label", CYPHER)
+# HJ33 on: such an ORDER BY reads the id that only the record has (#882, 0.6.5)
+for number, language in [(33, GQL), (34, CYPHER)]:
+    case(f"HJ{number}", "CALL { MATCH (n:Person) RETURN n AS m ORDER BY m._id DESC LIMIT 1 } RETURN m.name AS a", language)
+# HJ8 on: the same for a node or an edge that a VALUE subquery gives, with or without an ORDER BY
+HC_FIRST = "RETURN m ORDER BY m.name LIMIT 1"
+for number, query in enumerate(
+    [
+        "LET m = VALUE { MATCH (x:Person {name: 'Gus'}) RETURN x } RETURN labels(m) AS l, m.name AS a",
+        "LET m = VALUE { MATCH (x:Person {name: 'Gus'}) RETURN x } MATCH (z:Person) WHERE z <> m RETURN z.name AS a",
+        f"MATCH (n:Person) LET v = VALUE {{ MATCH (n)-[:KNOWS]->(m) {HC_FIRST} }} RETURN n.name AS a, labels(v) AS l, v.name AS b",
+        f"MATCH (n:Person) RETURN n.name AS a, VALUE {{ MATCH (n)-[:KNOWS]->(m) {HC_FIRST} }} AS v",
+        "LET e = VALUE { MATCH ()-[r:KNOWS]->() RETURN r ORDER BY r.since LIMIT 1 } RETURN type(e) AS t, e.since AS s",
+    ],
+    start=8,
+):
+    case(f"HJ{number}", query, GQL)
+# HJ28 on: a pattern comprehension in a WHERE (0.6.5; its nodes and edges were records)
+case("HJ28", "MATCH (n:Person {name: 'Alix'}) MATCH (z:Person) WHERE z IN [(n)-[:KNOWS]->(x) | x] RETURN z.name AS a", CYPHER)
+case("HJ29", "MATCH (n:Person {name: 'Alix'}) MATCH (z:Person) WHERE NOT z IN [(n)-[:KNOWS]->(x) | x] RETURN z.name AS a", CYPHER)
+case("HJ30", "MATCH (n:Person {name: 'Alix'}) MATCH ()-[z:KNOWS]->() WHERE z IN [(n)-[r]->() | r] RETURN z.since AS s", CYPHER)
+# HJ37 on: a node a stored procedure yields is that node, also in a list (0.6.5)
+for number, query in enumerate(
+    [
+        "CALL gus() YIELD q MATCH (z:Person) WHERE z <> q RETURN z.name AS a",
+        "CALL gus_list() YIELD q MATCH (z:Person) WHERE NOT z IN q RETURN z.name AS a",
+        "CALL gus() YIELD q RETURN q",
+        "CALL gus()",
+    ]
+):
+    case(f"HJ{37 + 2 * number}", query, GQL, "procedures")
+    case(f"HJ{38 + 2 * number}", query, CYPHER, "procedures")
+case("HJ45", "MATCH (q:Person) RETURN q EXCEPT CALL gus()", GQL, "procedures")
+case("HJ46", "MATCH (q:Person) RETURN q UNION CALL gus() YIELD q", CYPHER, "procedures")
+# GU: two \u escapes that hold a surrogate pair are one character (0.6.5, #858; they stayed text), half
+#     a pair and a sign stay text, and Gremlin reads \u at all
+for number, text in enumerate(
+    [r"\ud83d\ude00", r"\ud83d", r"\ud83d\n", r"\ud83d\ud83d\ude00", r"\ude00\ud83d", r"\u+041", r"C:\usr\tmp"], start=1
+):
+    case(f"GU{number}", f"RETURN '{text}' AS t, size('{text}') AS n")
+case("GU8", r"SELECT * FROM GRAPH_TABLE (MATCH (n:Person {name: 'Gus'}) COLUMNS ('\ud83d\ude00' AS t))", SQL)
+case("GU9", r"g.addV('GuText').property('t', 'caf\u00e9 \ud83d\ude00 \u00').values('t')", GREMLIN, "writes")
+case("GU10", "g.V().hasLabel('GuText').values('t')", GREMLIN, "writes")
+
+# HN: a comment without its end hid the rest of the query, and Cypher read a relationship without the
+#     end of its arrow as either direction; both are syntax errors (0.6.5, #881). HN4 and HN5 are right
+case("HN1", "MATCH (n:Person) RETURN n.name AS n ORDER BY n /* LIMIT 1")
+case("HN2", "SELECT * FROM GRAPH_TABLE (MATCH (n:Person) COLUMNS (n.name AS n)) /* LIMIT 1", SQL)
+case("HN3", "MATCH (a:Person)-[r:KNOWS](b) RETURN a.name AS a, b.name AS b", CYPHER)
+case("HN4", "MATCH (n:Person) RETURN n.name AS n ORDER BY n /* LIMIT 1 */")
+case("HN5", "MATCH (a:Person)-[r:KNOWS]-(b) RETURN a.name AS a, b.name AS b", CYPHER)
+
+# HP: an EXISTS whose body names the row's variable in its OPTIONAL MATCH or on one side of a union
+#     only holds for every row the body gives (0.6.5, #870). HP3, HP4 and HP9 are right
+HP_BODY = "MATCH (b:Person) OPTIONAL MATCH (b)-[:KNOWS]->(a)"
+HP_UNION = "MATCH ((b:Person)-[:KNOWS]->(a) | (b:Person {name: 'Gus'}))"
+case("HP1", f"MATCH (a:Person) WHERE EXISTS {{ {HP_BODY} }} RETURN a.name AS a ORDER BY a")
+case("HP2", f"MATCH (a:Person) WHERE NOT EXISTS {{ {HP_BODY} }} RETURN a.name AS a ORDER BY a")
+case("HP3", f"MATCH (a:Person) RETURN a.name AS a, COUNT {{ {HP_BODY} }} AS n ORDER BY a")
+case("HP4", "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(b) OPTIONAL MATCH (b)-[:LIVES_IN]->(c) } RETURN a.name AS a ORDER BY a")
+case("HP5", f"MATCH (a:Person) WHERE EXISTS {{ {HP_UNION} }} RETURN a.name AS a ORDER BY a", GQL)
+case("HP6", f"MATCH (a:Person) WHERE NOT EXISTS {{ {HP_UNION} }} RETURN a.name AS a ORDER BY a", GQL)
+case("HP7", f"MATCH (a:Person) RETURN a.name AS a, COUNT {{ {HP_UNION} }} AS n ORDER BY a", GQL)
+case("HP8", "MATCH (a:Person) WHERE EXISTS { MATCH (x:Person) ((y)-[:KNOWS]->()-[:KNOWS]->(z)){1,1} (c) WHERE c.name = a.name } RETURN a.name AS a ORDER BY a", GQL)
+case("HP9", "MATCH (a:Person) WHERE EXISTS { MATCH ((b:Person)-[:KNOWS]->(a) | (a)-[:KNOWS]->(b:Person)) } RETURN a.name AS a ORDER BY a", GQL)
+
+# GO: the WHERE after the last MATCH of a subquery, an OPTIONAL one, decides which matches count and
+#     keeps every row of the body (0.6.5; in GQL it filtered them). GO4 ends with a plain MATCH
+GO_BODY = "MATCH (n) OPTIONAL MATCH (n)-[:KNOWS]->(b)"
+case("GO1", f"MATCH (n:Person) RETURN n.name AS n, COUNT {{ {GO_BODY} WHERE b.age > 30 }} AS m ORDER BY n")
+case("GO2", f"MATCH (n:Person) RETURN n.name AS n, COUNT {{ {GO_BODY} WHERE b.age > n.age }} AS m ORDER BY n")
+case("GO3", f"MATCH (n:Person) WHERE NOT EXISTS {{ {GO_BODY} WHERE b.age > 30 }} RETURN n.name AS n ORDER BY n")
+case("GO4", f"MATCH (n:Person) WHERE EXISTS {{ {GO_BODY} MATCH (n)-[:KNOWS]->(c) WHERE c.age > 30 }} RETURN n.name AS n ORDER BY n")
+
+# HJ47 on: `WITH DISTINCT *` compares the variables of the statement, not the columns of its unnamed
+# nodes and edges (#873, 0.6.5)
+for number, query in enumerate(
+    [
+        "MATCH (a:Person)-[:KNOWS]->() WITH DISTINCT * RETURN a.name AS name",
+        "MATCH (a:Person)-[:KNOWS]->(b) WITH DISTINCT * RETURN a.name AS a, b.name AS b",
+        "MATCH p = (a:Person)-[:KNOWS]->() WITH DISTINCT * RETURN a.name AS name, length(p) AS l",
+        "MATCH (:Person)-[:KNOWS]->() WITH DISTINCT * RETURN count(*) AS c",
+        "MATCH (_a:Person)-[:KNOWS]->() WITH DISTINCT * RETURN _a.name AS name",
+        "UNWIND [1, 2, 2] AS _x WITH DISTINCT * RETURN _x AS x",
+    ],
+    start=47,
+):
+    case(f"HJ{number}", query)
+case("HJ53", "MATCH (a:Person)-[:KNOWS]->() RETURN DISTINCT * NEXT RETURN a.name AS name", GQL)
+case("HJ54", "MATCH (a:Person)-[:KNOWS*1..2]-() WITH DISTINCT * RETURN a.name AS name", CYPHER)
+# HJ60 on: no name in a repeated pattern tells its rows apart, and a body gives its columns
+# whether they have an alias or not
+case("HJ60", "MATCH (a:Person) (()-[:KNOWS]->()){2} (b) WITH DISTINCT * RETURN a.name AS a, b.name AS b", GQL)
+case("HJ61", "CALL { MATCH (n:Person) RETURN [(n)-[:KNOWS]->(m) | m.name] } WITH DISTINCT * RETURN count(*) AS c", CYPHER)
+case("HJ62", "CALL { MATCH (n:Person) RETURN n.name } WITH DISTINCT * RETURN count(*) AS c", CYPHER)
+
+# HJ55 on: a `*` gives a variable whose name starts with `_` (0.6.5)
+case("HJ55", "MATCH (_a:Person)-[:KNOWS]->() RETURN *")
+case("HJ56", "UNWIND [1, 2, 2] AS _x RETURN DISTINCT *")
+case("HJ57", "CALL { UNWIND [1, 2, 2] AS _x RETURN DISTINCT * } RETURN count(*) AS c")
+case("HJ58", "UNWIND [1, 2, 2] AS _x WITH *, count(*) AS c RETURN _x AS x, c", CYPHER)
+case("HJ59", "MATCH p = (a:Person)-[:KNOWS]->() RETURN * // _path_length_p _anon_0 _anon_edge_0")
+# HJ63 on: a `*` gives a column a body returns without an alias (0.6.5)
+case("HJ63", "CALL { CALL { MATCH (n:Person) RETURN n.age + 1 } RETURN DISTINCT * } RETURN *")
+case("HJ64", "CALL { CALL { MATCH (n:Person) RETURN n.age } RETURN * } RETURN count(*) AS c")
+case("HJ65", "CALL { MATCH (n:Person) RETURN n.age } RETURN *, count(*) AS c", CYPHER)
+case("HJ66", "CALL { MATCH (n:Person) RETURN [(n)-[:KNOWS]->(m) | m.name][0] } RETURN *", CYPHER)
+case("HJ67", "CALL { MATCH (:Person) RETURN * } CALL { MATCH (c:City) RETURN c.name AS v } RETURN count(*) AS c")
+case("HJ68", "CALL { MATCH (:Person) RETURN * } CALL (*) { MATCH (c:City) RETURN c.name AS v } RETURN count(*) AS c", CYPHER)
+case("HJ69", "CALL { MATCH (:Person) RETURN * } OPTIONAL CALL { MATCH (c:City) RETURN c.name AS v } RETURN count(v) AS c", GQL)
+case("HJ70", "CALL { MATCH (:Person) RETURN * } WITH * CALL { MATCH (c:City) RETURN count(c) AS v } RETURN v")
+# HJ71 on: a sort key `p.age` beside a new column `p` reads the column, and one that repeats an item
+# that item (0.6.5; a column without properties left the rows unsorted or to the variable)
+for number, query in enumerate(
+    [
+        "MATCH (p:Person) WITH p.name AS p ORDER BY p.age RETURN p",
+        "MATCH (p:Person) WITH p.name AS p, p.age AS age ORDER BY p.age + 0, p RETURN p",
+        "MATCH (p:Person) WITH p.name AS p, p.age AS age ORDER BY p.age, p LIMIT 1 RETURN p",
+        "MATCH (p:Person) WITH p.name AS n, {age: -p.age} AS p ORDER BY p.age, n RETURN n",
+        "MATCH (p:Person) WITH p.name AS n, {x: 1} AS p ORDER BY p.age, n RETURN n",
+        "MATCH (p:Person) RETURN p.name AS p ORDER BY p.age + 0",
+        "MATCH (p:Person) RETURN p.name AS p, count(*) AS c ORDER BY p.age",
+        "MATCH (p:Person) RETURN {x: 1} AS p, p.name AS n ORDER BY p.age, n",
+        "CALL { MATCH (p:Person) RETURN p.name AS p ORDER BY p.name LIMIT 1 } RETURN p",
+        "CALL { MATCH (p:Person) RETURN p.name AS p ORDER BY p.age LIMIT 1 } RETURN p",
+    ],
+    start=71,
+):
+    case(f"HJ{number}", query)
+case("HJ81", "MATCH (p:Person) LET p = p.name ORDER BY p.age RETURN p", GQL)
+case("HJ82", "MATCH (p:Person) WITH p.name AS p ORDER BY p {.age} RETURN p", CYPHER)
+case("HJ83", "MATCH (p:Person) RETURN p.name AS n, count(*) AS p ORDER BY p.age")
+case("HJ84", "MATCH (p:Person) RETURN p.name AS n, p.age AS a, count(*) AS p ORDER BY p.age, n")
+case("HJ85", "MATCH (q:Person)-[:KNOWS]->(p:Person) RETURN q.name AS p, q.age AS a ORDER BY p.age, a LIMIT 1")
+case("HJ86", "MATCH (p:Person) WITH p, 0 - p.age AS `p.age` WITH p.name AS p, `p.age` AS z ORDER BY p.age RETURN p")
+case("HJ87", "MATCH (p:Person) WITH p, 0 - p.age AS `p.age` WITH p.name AS p, `p.age` AS z, p.age AS a ORDER BY p.age, p LIMIT 1 RETURN p")
+# A sort before NEXT reads its keys as at the end of a statement; HJ90 and HJ91 are an error now
+case("HJ88", "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN q AS p ORDER BY p.age + 0, p.name LIMIT 1 NEXT RETURN p.name AS n", GQL)
+case("HJ89", "MATCH (p:Person)-[:KNOWS]->(q:Person) RETURN coalesce(q, null) AS p ORDER BY p.age, p.name LIMIT 1 NEXT RETURN p.name AS n", GQL)
+case("HJ90", "MATCH (p:Person) RETURN p.name AS p ORDER BY p.age + 0 LIMIT 1 NEXT RETURN p", GQL)
+case("HJ91", "MATCH (p:Person) RETURN p.name AS p ORDER BY p.age LIMIT 1 NEXT RETURN p", GQL)
+case("HJ92", "UNWIND [1] AS z CALL (z) { MATCH (p:Person) WITH p.name AS p, count(*) AS c ORDER BY p.age LIMIT 1 RETURN p } RETURN p")
+case("HJ139", "MATCH (p:Person) RETURN p.age AS p ORDER BY COUNT { (p)-[:KNOWS]->() }, p")
+case("HJ140", "SELECT p FROM GRAPH_TABLE (MATCH (p:Person) COLUMNS (p.name AS p)) ORDER BY p.age LIMIT 1", SQL)
+# The WHERE of an aggregating WITH reads the WITH's columns; HJ97 and HJ98 are right in 0.6.4
+case("HJ93", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p.name AS name, p.age - 28 AS k, count(*) AS c WHERE k < c RETURN name, k, c")
+case("HJ94", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p AS q, q AS p, count(*) AS c WHERE p.age > c + 27 RETURN p.name AS p, q.name AS q")
+case("HJ95", "MATCH (p:Person) WITH p.age AS age, count(*) AS c WHERE p.age > c RETURN age, c")
+case("HJ96", "MATCH (p:Person) WITH p.age AS age, count(*) AS c WHERE age = 25 OR c > age RETURN age, c")
+case("HJ97", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p AS q, count(*) AS c WHERE p.age > c + 27 RETURN q.name AS q, c")
+case("HJ98", "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p, count(*) AS c WHERE c > 1 AND p.age > c RETURN p.name AS p, c")
+# A condition behind a comma that reads the row around it, where the name was null (0.6.5)
+case("HJ99", "MATCH (d:Person) RETURN d.name AS n, COUNT { MATCH (c), () (()-[k WHERE d.name = 'Alix']->()-[]->()){2} (c) } AS m ORDER BY n", GQL)
+case("HJ100", "MATCH (d:Person) OPTIONAL MATCH (c), () (()-[k WHERE d.name = 'Alix']->()-[]->()){1,2} (c) RETURN d.name AS n, count(c) AS m ORDER BY n", GQL)
+case("HJ101", "MATCH (d:Person) RETURN d.name AS n, COUNT { MATCH (c), ((x WHERE d.name = 'Alix')-[]->(c) | (x WHERE d.name = 'Alix')<-[]-(c)) } AS m ORDER BY n", GQL)
+# The WHERE of a CALL ... YIELD reads the row before the CALL (0.6.5)
+case("HJ141", "MATCH (n:Person) CALL grafeo.labels() YIELD label WHERE label = 'City' AND EXISTS { MATCH (n)-[:LIVES_IN]->(y) } RETURN n.name AS n, label", GQL)
+case("HJ142", "MATCH (n:Person) CALL grafeo.labels() YIELD label WHERE label = 'City' AND n.age > 30 RETURN n.name AS n, label", GQL)
+case("HJ143", "MATCH (n:Person) OPTIONAL CALL grafeo.labels() YIELD label WHERE label = 'City' AND EXISTS { MATCH (n)-[:LIVES_IN]->(y) } RETURN n.name AS n, label", GQL)
+# A sort key that is not returned, with a LIMIT, is read before the items (#890); the rows are those of 0.6.4
+case("HJ102", "MATCH (p:Person) RETURN p.name AS name ORDER BY p.age, p.name LIMIT 2")
+case("HJ103", "MATCH (p:Person) RETURN p.name ORDER BY p.age DESC, p.name SKIP 1 LIMIT 2")
+# A name of the row that holds no node where a subquery's pattern uses it as one: an error (0.6.5;
+#     it matched nothing). A plain MATCH of it (HJ109) finds nothing (it kept the row). HJ107 and
+#     HJ108 are what to write for a list of nodes and other items, right before too
+case("HJ104", "MATCH (p:Person) LET d = p.age RETURN p.name AS n, EXISTS { MATCH (d:Person) } AS e ORDER BY n", GQL)
+case("HJ105", "MATCH (p:Person) WITH p, p.age AS d WHERE NOT EXISTS { MATCH (d)-[]->() WHERE d.name = 'Gus' } RETURN p.name AS n ORDER BY n")
+case("HJ106", "MATCH (p:Person) UNWIND [p, 5] AS x WITH x WHERE EXISTS { MATCH (x:Person) } RETURN x.name AS n ORDER BY n")
+case("HJ107", "MATCH (p:Person) UNWIND [p, 5] AS x WITH x WHERE x:Person RETURN x.name AS n ORDER BY n")
+case("HJ108", "MATCH (p:Person) UNWIND [p, 5] AS x WITH x WHERE x IS TYPED INTEGER OR (NOT x IS TYPED INTEGER AND EXISTS { MATCH (x)-[]->()-[]->() }) RETURN count(*) AS n", GQL)
+case("HJ109", "MATCH (p:Person) WITH p, p.age AS d MATCH (d) RETURN p.name AS n ORDER BY n")
+# The same names where a condition or an import keeps the value from the pattern: right before too
+case("HJ110", "MATCH (p:Person) UNWIND [p, 5] AS x MATCH (x {name: 'Alix'}) RETURN x.name AS n")
+case("HJ111", "MATCH (p:Person) UNWIND [p, 5] AS x CALL { WITH x WITH x WHERE x:Person MATCH (x)-[]->(y) RETURN y.name AS m } RETURN x.name AS n, m ORDER BY n, m", CYPHER)
+case("HJ112", "MATCH (p:Person) FOR x IN [p, 5] CALL (x) { FILTER NOT x IS TYPED INTEGER MATCH (x)-[]->(y) RETURN y.name AS m } RETURN x.name AS n, m ORDER BY n, m", GQL)
+case("HJ113", "WITH 2 AS d CALL { WITH d RETURN 'two' AS n UNION ALL MATCH (d:Person) RETURN d.name AS n } RETURN n ORDER BY n", CYPHER)
+# A condition on another name of the row lets the value come to the pattern: an error too
+case("HJ114", "MATCH (p:Person) FOR x IN [p, 5] CALL (x, p) { FILTER p.age > 0 MATCH (x:Person) RETURN count(*) AS c } RETURN p.name AS n, c ORDER BY n, c", GQL)
+# After a call without YIELD a name used again is the same edge, and a column of the call with the name of a variable is not
+# read for it (0.6.5; every pair of edges was counted, and the label was read)
+case("HJ129", "CALL grafeo.labels() MATCH (a:Person)-[e:KNOWS]->(b) MATCH (c)-[e:KNOWS]->(d) RETURN count(*) AS c")
+case("HJ130", "MATCH (label:Person {name: 'Alix'}) CALL grafeo.labels() RETURN DISTINCT label.name AS name")
+case("HJ131", "CALL grafeo.labels() MATCH (label:Person {name: 'Alix'}) RETURN DISTINCT label.name AS name")
+# One name for two of a node, an edge and a path in a subquery's pattern, and a name of the row
+#     that holds no edges as a longer edge: an error, as in a plain MATCH (0.6.5; it ran, and a
+#     longer edge matched nothing). HJ121 to HJ123 are right. HJ171 to HJ174: the same in a CALL
+#     body, a path search and beside a repeated part
+case("HJ115", "MATCH (p:Person) WHERE NOT EXISTS { MATCH (k)-[k:KNOWS]->{1,2}(b) } RETURN p.name AS n ORDER BY n", GQL)
+case("HJ116", "MATCH (p:Person) WHERE NOT EXISTS { (k)-[k:KNOWS*1..2]->(b) } RETURN p.name AS n ORDER BY n", CYPHER)
+case("HJ117", "MATCH (p:Person) RETURN p.name AS n, COUNT { MATCH ()-[p:KNOWS]->(b) } AS m ORDER BY n")
+case("HJ118", "MATCH (p:Person) RETURN p.name AS n, size([(p)-[p:KNOWS*1..2]->(b) | b.name]) AS m ORDER BY n", CYPHER)
+case("HJ119", "MATCH (p:Person) WHERE EXISTS { MATCH q = (q)-[:KNOWS]->(b) } RETURN p.name AS n ORDER BY n")
+case("HJ120", "MATCH (p:Person) WHERE EXISTS { MATCH p = (p)-[:KNOWS]->(b) } RETURN p.name AS n ORDER BY n")
+case("HJ121", "MATCH (p:Person) RETURN p.name AS n, COUNT { MATCH p = (a)-[:KNOWS]->(b) } AS m ORDER BY n")
+case("HJ122", "MATCH (a)-[d:KNOWS]->{2}(b) RETURN a.name AS n, b.name AS o, COUNT { MATCH (a)-[d:KNOWS]->{1,2}(c) } AS m ORDER BY n, o, m", GQL)
+case("HJ123", "MATCH (p:Person)-[r:KNOWS]->(q) WITH p, [r] AS d RETURN p.name AS n, COUNT { MATCH (p)-[d:KNOWS*1..2]->(c) } AS m ORDER BY n, m", CYPHER)
+case("HJ171", "MATCH (p:Person) LET d = p.age CALL (d) { FILTER d > 0 MATCH ()-[d:KNOWS]->{1,2}() RETURN count(*) AS c } RETURN p.name AS n, c ORDER BY n", GQL)
+case("HJ172", "MATCH (a:Person)-[r:KNOWS]->(b) WITH a, b, [r] AS d MATCH p = shortestPath((a)-[d:KNOWS*]->(b)) RETURN count(*) AS c", CYPHER)
+case("HJ173", "MATCH p = (a:Person) ((x)-[:KNOWS]->(p)){1,2} (b) RETURN a.name AS n, length(p) AS m ORDER BY n, m", GQL)
+case("HJ174", "MATCH (v:Person) WHERE NOT EXISTS { MATCH (c) ((x)-[:KNOWS]->(p)){1,2} (d) MATCH p = (v)-[:KNOWS]->(b) } RETURN v.name AS n ORDER BY n", GQL)
+
+# HS: an aggregate with the name of a grouped variable, and a quoted alias that reads like the key
+#     (0.6.5, #877; both columns had the aggregate's value). HS5 is right
+case("HS1", "MATCH (n:Person) RETURN n.age AS a, count(*) AS `n.age` ORDER BY a")
+case("HS2", "UNWIND [5, 5, 7] AS x RETURN x AS y, count(*) AS x ORDER BY y")
+case("HS3", "MATCH (n:Person) WITH n AS a, count(*) AS n RETURN a.name AS name, n ORDER BY name")
+case("HS4", "MATCH (n:Person) WITH n, null AS `*` RETURN count(`*`) AS c")
+case("HS5", "UNWIND [5, 5, 7] AS x RETURN x + 1 AS y, count(*) AS x ORDER BY y")
+case("HS6", "WITH 1 AS a, 2 AS `*` RETURN `*`")
+
+# HT: the types Cypher's ALTER CURRENT GRAPH TYPE writes with properties are rules (0.6.5): those
+#     of an edge pattern's ends (HT1, HT2) and of ADD (HT4), which 0.6.4 did not keep. An ADD that states
+#     other properties is refused (HT6), and an edge written without a direction runs both ways (HT7).
+#     An edge against its direction (HT3) and a write that follows the rules (HT5) are as in 0.6.4
+case("HT1", "CREATE (s:Stop {name: 5}) RETURN s.name AS name", CYPHER, "altered_type")
+case("HT2", "SHOW NODE TYPES", GQL, "altered_type")
+case("HT3", "CREATE (:Halt)-[r:LEG]->(:Stop) RETURN type(r) AS type", CYPHER, "altered_type")
+case("HT4", "CREATE (l:Line {number: 'one'}) RETURN l.number AS number", CYPHER, "altered_type")
+case("HT5", "CREATE (s:Stop {name: 'Zuid'})-[r:LEG]->(:Halt) RETURN s.name AS name, type(r) AS type", CYPHER, "altered_type")
+case("HT6", "ALTER CURRENT GRAPH TYPE ADD { (:Stop {name INT64}) }", CYPHER, "altered_type")
+case("HT7", "CREATE (:Stop)-[r:NEAR]->(:Halt) RETURN type(r) AS type", CYPHER, "altered_type")
+
+# HW: two spellings of one relationship type in a MATCH are one type (0.6.5; one relationship matched
+#     both hops). HW4 is right, as GQL lets an edge repeat without DIFFERENT EDGES
+case("HW1", "MATCH (a:Person)-[:KNOWS]->(b)<-[:knows]-(c) RETURN a.name AS a, b.name AS b, c.name AS c", CYPHER)
+case("HW2", "MATCH (b:Person) RETURN b.name AS b, COUNT { MATCH (a)-[:KNOWS]->(b)<-[:knows]-(c) } AS c", CYPHER)
+case("HW3", "MATCH DIFFERENT EDGES (a:Person)-[:KNOWS]->(b), (c)-[:knows]->(b) RETURN a.name AS a, b.name AS b, c.name AS c", GQL)
+case("HW4", "MATCH (a:Person)-[:KNOWS]->(b)<-[:knows]-(c) RETURN a.name AS a, b.name AS b, c.name AS c", GQL)
+
+# HX: a SPARQL FILTER over the join of a sub-SELECT, VALUES or a UNION reads the joined row, not one side of
+#     the join (0.6.5; HX1 gave a row per person, HX2 and HX3 kept or lost rows by the order of the rows and
+#     branches). HX4 is right
+case("HX1", RDF_PREFIXES + "SELECT ?s WHERE { { SELECT ?s WHERE { ?s ex:age ?a } } FILTER(?a > 0) }", SPARQL, "rdf")
+case("HX2", "SELECT ?z WHERE { VALUES ?z { 2 UNDEF } FILTER(?z > 1) VALUES ?z { UNDEF 2 } }", SPARQL, "rdf")
+case("HX3", "SELECT ?y ?z WHERE { VALUES ?z { 2 UNDEF } FILTER(!BOUND(?z)) { BIND(1 AS ?y) } UNION { BIND(2 AS ?z) } }", SPARQL, "rdf")
+case("HX4", "SELECT ?z WHERE { VALUES ?z { 1 2 } FILTER(?z > 1) VALUES ?z { 2 3 } }", SPARQL, "rdf")
+
+# A sum or a difference of dates, datetimes and durations that does not fit (0.6.5; a wrong value
+#     without an error), and a time that goes round the clock. HJ127 is right. HJ175: the longest
+#     negative duration, which has no opposite, taken from a datetime
+case("HJ124", "RETURN toString(localdatetime('2400-01-01T00:00') - localdatetime('2000-01-01T00:00')) AS d")
+case("HJ125", "RETURN toString(localdatetime('2024-01-01T00:00') + duration({days: 200000000})) AS a")
+case("HJ126", "RETURN toString(duration({hours: 2000000}) + duration({hours: 2000000})) AS d, toString(date('2024-01-01') + duration({years: 9000000})) AS a")
+case("HJ127", "RETURN toString(localdatetime('2292-01-01T00:00') - localdatetime('2000-01-01T00:00')) AS d, toString(date('2400-01-01') - date('2000-01-01')) AS e")
+case("HJ128", "RETURN toString(localtime('23:59') + duration({hours: 2562047})) AS a, toString(localtime('00:01') - duration({hours: 2562047})) AS b")
+case("HJ175", "RETURN toString(localdatetime('1970-01-01T00:00:00') - duration({nanoseconds: -9223372036854775807 - 1})) AS a, toString(datetime('2024-01-01T00:00:00+02:00') - duration({nanoseconds: -9223372036854775807 - 1})) AS b")
+case("HJ132", "RETURN CAST([1, null] AS LIST<INT64>) AS a, CAST(['2.5', ' 4 '] AS LIST<INT64>) AS b, CAST(['2024-03-15'] AS LIST<DATE>) AS c", GQL)
+case("HJ133", "RETURN CAST([1, 'Alix'] AS LIST<INT64>) AS a", GQL)
+case("HJ134", "RETURN CAST([1e300] AS LIST<INT64>) AS a", GQL)
+case("HJ135", "RETURN datetime({year: 2024, timezone: 'Europe/Amsterdam'}) AS a")
+case("HJ136", "RETURN toString(datetime({year: 2024, timezone: '+02:00'})) AS a, datetime({year: 2024, timezone: null}) AS b, time('12:00+19:00') AS c")
+case("HJ137", "RETURN CAST([1] AS LIST<INT32>) AS a", GQL)
+case("HJ138", "RETURN CAST([1] AS LIST<LIST>) AS a, CAST([{a: 1}] AS LIST<MAP>) AS b, CAST([] AS LIST<INT32>) AS c", GQL)
+
+# HZ: a value that counts what its own clause writes reads the graph before the clause, for every row (0.6.5;
+#     each row read what the rows before it wrote: HZ4 gave 0, 1, 2 per node, HZ5 was refused). In
+#     order on the `writes` fixture; HZ7 is right: a clause reads what the one before it wrote
+count_t = "COUNT { (a)-[:TALLIES]->() }"
+case("HZ1", "INSERT (:Tally {k: 1}), (:Tally {k: 2})", GQL, "writes")
+case("HZ2", "MATCH (a:Tally {k: 1}) FOR i IN [1, 2, 3] INSERT (a)-[:TALLIES {n: " + count_t + "}]->(:Slip)", GQL, "writes")
+case("HZ3", "MATCH (a:Tally {k: 2}) UNWIND [1, 2, 3] AS i CREATE (a)-[:TALLIES {n: [x IN [1] | " + count_t + "][0]}]->(:Slip)", CYPHER, "writes")
+case("HZ4", "MATCH (a:Tally)-[t:TALLIES]->() RETURN a.k AS k, t.n AS n", BOTH, "writes")
+case("HZ5", "MATCH (a:Tally) SET a.c = COUNT { MATCH (d:Tallied) }, a:Tallied", CYPHER, "writes")
+case("HZ6", "MATCH (a:Tally) RETURN a.k AS k, a.c AS c", BOTH, "writes")
+case("HZ7", "MATCH (a:Tally {k: 1}) CREATE (a)-[:TALLIES {n: 9}]->(:Slip) SET a.c = " + count_t + " RETURN a.c AS c", CYPHER, "writes")
+
+# A name that a WITH dropped, read in a later clause: by a subquery, and in a bare pattern. HJ152
+# passes it on.
+case("HJ150", "MATCH (p:Person), (q:Person {name: 'Gus'}) WITH p MATCH (p) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(r) WHERE r.name = q.name } RETURN p.name AS n")
+case("HJ151", "MATCH (p:Person), (q:Person {name: 'Gus'}) WITH p WITH p LIMIT 9 WHERE (p)-[:KNOWS]->(q) RETURN p.name AS n", CYPHER)
+case("HJ152", "MATCH (p:Person), (q:Person {name: 'Gus'}) WITH p, q MATCH (p) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(r) WHERE r.name = q.name } RETURN p.name AS n")
+# The same in a sort key, and one that names what its own WITH drops
+case("HJ153", "MATCH (p:Person), (q:Person {name: 'Gus'}) WITH p WITH p ORDER BY exists((p)-[:KNOWS]->(q)) DESC, p.name LIMIT 1 RETURN p.name AS n", CYPHER)
+case("HJ154", "MATCH (p:Person), (q:Person {name: 'Gus'}) WITH p ORDER BY exists((p)-[:KNOWS]->(q)) DESC, p.name LIMIT 1 RETURN p.name AS n", CYPHER)
+
+# The body of a list expression reads a column of a CALL without YIELD, as in 0.6.4; HJ157 and HJ158
+# read a name that nothing gives
+case("HJ155", "CALL grafeo.labels() MATCH (p:Person) WHERE any(i IN ['City'] WHERE label = i) RETURN p.name AS n")
+ordered("HJ156", "CALL grafeo.labels() MATCH (p:Person {name: 'Alix'}) RETURN count(*) AS c, [i IN ['City'] | label = i] AS l ORDER BY c, l[0]")
+case("HJ157", "CALL grafeo.labels() MATCH (p:Person) WHERE none(i IN ['City'] WHERE labl = i) RETURN p.name AS n")
+case("HJ158", "CALL grafeo.labels() MATCH (p:Person) RETURN count([i IN ['City'] | labl = i][0]) AS c")
+
+# The condition of an OPTIONAL MATCH behind a CALL without YIELD and another clause: the p in its
+# subquery is the row's
+case("HJ159", "CALL grafeo.labels() MATCH (p:Person) CALL grafeo.labels() OPTIONAL MATCH (m:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.name = m.name } RETURN DISTINCT p.name AS n, m.name AS m")
+case("HJ160", "CALL grafeo.labels() MATCH (p:Person) MATCH s = shortestPath((p)-[:KNOWS*0..3]->(z:Person)) OPTIONAL MATCH (m:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.name = m.name } RETURN DISTINCT p.name AS n, m.name AS m")
+
+# A WHERE after the ORDER BY or LIMIT of a WITH, or a second WHERE, whose subquery names what the
+# WITH leaves out; for a FILTER (HJ165) it is a new variable
+case("HJ161", "MATCH (p:Person) WITH p AS x LIMIT 99 WHERE EXISTS { MATCH (p)-[:KNOWS]->() } RETURN x.name AS n")
+case("HJ162", "MATCH (p:Person) WITH DISTINCT p AS x ORDER BY x.name WHERE COUNT { MATCH (p)-[:KNOWS]->() } > 0 RETURN x.name AS n")
+case("HJ163", "MATCH (p:Person) WITH p AS x WHERE p.age > 0 WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->() } RETURN x.name AS n")
+case("HJ164", "CALL grafeo.labels() MATCH (p:Person) WITH p AS x LIMIT 99 WHERE EXISTS { MATCH (p)-[:KNOWS]->() } RETURN DISTINCT x.name AS n")
+case("HJ165", "MATCH (p:Person) WITH p AS x LIMIT 99 FILTER EXISTS { MATCH (p)-[:KNOWS]->() } RETURN x.name AS n", GQL)
+
+# A subquery in one side of a union whose pattern uses a name of the other side: its own variable
+case("HJ166", "MATCH (d WHERE EXISTS { MATCH (d)-[:KNOWS]->(a:Person) })-[:KNOWS]->(b) | (d)-[:LIVES_IN]->(a) RETURN d.name AS d, b.name AS b, a.name AS a", GQL)
+
+# The pattern of a subquery that names a column of a CALL without YIELD (0.6.5; a new variable
+# matched any node). HJ169 and HJ170 name the column apart
+case("HJ167", "CALL grafeo.labels() MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(label) } RETURN DISTINCT p.name AS n")
+case("HJ168", "MATCH (p:Person) CALL grafeo.labels() WITH DISTINCT p WHERE COUNT { MATCH (p)-[label:KNOWS]->() } > 0 RETURN p.name AS n")
+case("HJ169", "CALL grafeo.labels() YIELD label AS l MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(label) } RETURN DISTINCT p.name AS n")
+case("HJ170", "CALL grafeo.labels() MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) } RETURN DISTINCT p.name AS n")
+
+# Two conditions on the edges of one path, one of which calls its edge as the row calls a node
+# (0.6.5; the other one read the edge for the node). HJ178 names the edges apart
+case("HJ176", "MATCH (f:Person) MATCH p = (f)-[:KNOWS*1..2]->(t) WHERE all(e IN edges(p) WHERE e.since > f.age) AND all(f IN edges(p) WHERE f.w > 0) RETURN f.name AS n, count(*) AS c ORDER BY n")
+case("HJ177", "MATCH (f:Person) MATCH p = (f)-[:KNOWS*1..2]->(t) WHERE all(f IN edges(p) WHERE f.w > 0) AND all(e IN edges(p) WHERE f.age IS NULL) RETURN f.name AS n, count(*) AS c ORDER BY n")
+case("HJ178", "MATCH (f:Person) MATCH p = (f)-[:KNOWS*1..2]->(t) WHERE all(e IN edges(p) WHERE e.since > f.age) AND all(g IN edges(p) WHERE g.w > 0) RETURN f.name AS n, count(*) AS c ORDER BY n")
 
 # fmt: on

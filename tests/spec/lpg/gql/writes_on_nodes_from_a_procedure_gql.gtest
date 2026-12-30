@@ -1,0 +1,58 @@
+# DELETE and SET on and beside the nodes a stored procedure yields.
+
+meta:
+  language: gql
+  model: lpg
+  title: Writes on nodes from a procedure
+  dataset: pied_piper
+
+tests:
+
+  - name: delete_of_the_node
+    setup_gql:
+      - "CREATE PROCEDURE colleagues() RETURNS (n NODE) AS { MATCH (n:Person)-[:WORKS_AT]->() RETURN n }"
+    statements:
+      - "MATCH (c:Company) CALL colleagues() YIELD n DETACH DELETE n"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: delete_of_the_nodes_not_in_a_list
+    setup_gql:
+      - "CREATE PROCEDURE colleagues() RETURNS (n NODE) AS { MATCH (n:Person)-[:WORKS_AT]->() RETURN n }"
+    statements:
+      - "MATCH (c:Company) CALL colleagues() YIELD n WITH collect(n) AS kept MATCH (z:Person) WHERE NOT z IN kept DETACH DELETE z"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+
+  - name: set_on_the_node
+    setup_gql:
+      - "CREATE PROCEDURE colleagues() RETURNS (n NODE) AS { MATCH (n:Person)-[:WORKS_AT]->() RETURN n }"
+    statements:
+      - "MATCH (c:Company) CALL colleagues() YIELD n SET n.seen = 1"
+      - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, null]
+        - [Richard, 1]
+
+  - name: delete_of_the_nodes_not_in_a_union_with_a_procedure
+    setup_gql:
+      - "CREATE PROCEDURE colleagues() RETURNS (n NODE) AS { MATCH (n:Person)-[:WORKS_AT]->() RETURN n }"
+    statements:
+      - "CALL { MATCH (n:Person {name: 'Erlich'}) RETURN n UNION ALL CALL colleagues() YIELD n RETURN * } WITH collect(n) AS kept MATCH (z:Person) WHERE NOT z IN kept DETACH DELETE z"
+      - "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Richard]

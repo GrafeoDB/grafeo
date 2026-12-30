@@ -203,14 +203,11 @@ hnsw_result = db.execute("MATCH (d:Document) RETURN d.id ORDER BY cosine_similar
 
 ## Combining with Quantization
 
-For memory-constrained environments, combine HNSW with quantization:
-
-See the [Quantization](quantization.md) page for how to use scalar, binary and product quantization
-to reduce memory usage while maintaining search quality.
-
-See [Quantization](quantization.md) for details.
+`create_vector_index` takes a `quantization`: `scalar`, `binary` or `product`. An index reads the
+vectors from the nodes and holds no copy of them, so quantization does not make it smaller. See
+[In a Vector Index](quantization.md#in-a-vector-index) for what each one keeps and how it searches.
 
 ## Next Steps
 
-- [**Quantization**](quantization.md) - Reduce memory with vector compression
+- [**Quantization**](quantization.md) - Compress vectors into codes
 - [**Python API**](../../languages/python/vector-search.md) - Low-level Python bindings

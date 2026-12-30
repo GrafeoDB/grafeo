@@ -11,6 +11,7 @@
 //! | [`factorized_chunk`] | Multi-level factorized chunks |
 //! | [`selection`] | Bitmap for filtering without copying |
 //! | [`operators`] | Physical operators (scan, filter, join, etc.) |
+//! | [`packer`] | Packs the sparse chunks an operator keeps |
 //! | [`pipeline`] | Push-based execution (data flows through operators) |
 //! | [`parallel`] | Morsel-driven parallelism |
 //! | [`spill`] | Disk spilling when memory is tight |
@@ -31,6 +32,7 @@ pub mod factorized_vector;
 mod large_chunk_tests;
 pub mod memory;
 pub mod operators;
+pub mod packer;
 #[cfg(feature = "parallel")]
 pub mod parallel;
 pub(crate) mod path_budget;
@@ -67,6 +69,7 @@ pub use operators::PATH_RESTRICTIVE_QUEUE_ENTRY_BYTES;
 /// The bytes one segment of a followed path holds, for capacity accounting
 /// and tests.
 pub use operators::PATH_SEGMENT_BYTES;
+pub use packer::ChunkPacker;
 #[cfg(feature = "parallel")]
 pub use parallel::{
     CloneableOperatorFactory, MorselScheduler, ParallelPipeline, ParallelPipelineConfig,

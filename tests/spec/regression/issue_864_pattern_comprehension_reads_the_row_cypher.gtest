@@ -1,0 +1,53 @@
+# A pattern in the WHERE of a pattern comprehension was asked of any node, not of
+# the row's (#864).
+# Reported by weeksie in #864.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: A pattern comprehension whose WHERE has a pattern of the row
+  dataset: empty
+
+tests:
+
+  - name: pattern_comprehension_whose_where_has_a_pattern_of_the_row
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Vincent'}), (:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person)-[:KNOWS]->(q) RETURN p.name, [(q)<-[:KNOWS]-(r) WHERE (p)-[:LIVES_IN]->(:City) | r.name]"
+    expect:
+      rows:
+        - [Alix, [Alix]]
+        - [Gus, []]
+
+  - name: optional_match_whose_where_has_a_pattern_of_the_row
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Vincent'}), (:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    query: "MATCH (p:Person)-[:KNOWS]->(q) OPTIONAL MATCH (q)<-[:KNOWS]-(r) WHERE (p)-[:LIVES_IN]->(:City) RETURN p.name, collect(r.name)"
+    expect:
+      rows:
+        - [Alix, [Alix]]
+        - [Gus, []]
+
+  - name: set_of_a_pattern_comprehension_whose_where_has_a_pattern_of_the_row
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Vincent'}), (:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q) WITH p, [(q)<-[:KNOWS]-(r) WHERE (p)-[:LIVES_IN]->(:City) | r.name] AS l SET p.l = l"
+      - "MATCH (p:Person)-[:KNOWS]->() RETURN p.name, p.l"
+    expect:
+      rows:
+        - [Alix, [Alix]]
+        - [Gus, []]
+
+  - name: delete_by_the_size_of_such_a_pattern_comprehension
+    setup:
+      - "CREATE (:City {name: 'Oslo'})<-[:LIVES_IN]-(:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Vincent'}), (:Person {name: 'Gus'})-[:KNOWS]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q) WITH p, [(q)<-[:KNOWS]-(r) WHERE (p)-[:LIVES_IN]->(:City) | r.name] AS l WHERE size(l) = 0 DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+        - [Vincent]
+        - [Mia]

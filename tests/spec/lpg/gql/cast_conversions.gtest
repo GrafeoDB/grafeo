@@ -272,10 +272,28 @@ tests:
   # ---------------------------------------------------------------------------
 
   - name: cast_text_to_a_date
-    query: "RETURN CAST('2024-03-15' AS DATE) = DATE '2024-03-15' AS valid, CAST('2024-13-01' AS DATE) AS invalid, CAST('Alix' AS DATE) AS text"
+    query: "RETURN CAST('2024-03-15' AS DATE) = DATE '2024-03-15' AS valid"
     expect:
       rows:
-        - [true, null, null]
+        - [true]
+
+  - name: cast_text_that_is_no_date_is_an_error
+    query: "RETURN CAST('Alix' AS DATE) AS d"
+    expect:
+      error: "CAST('Alix' AS DATE)"
+      gql_status: "22007"
+
+  - name: cast_text_with_a_month_out_of_range_is_an_error
+    query: "RETURN CAST('2024-13-01' AS DATE) AS d"
+    expect:
+      error: "CAST('2024-13-01' AS DATE)"
+      gql_status: "22007"
+
+  - name: the_function_gives_null_for_text_that_is_no_date
+    query: "RETURN toDate('Alix') AS text, toDate('2024-13-01') AS month"
+    expect:
+      rows:
+        - [null, null]
 
   - name: cast_a_datetime_to_its_local_date
     query: "RETURN CAST(DATETIME '2024-03-15T23:30:00+01:00' AS DATE) = DATE '2024-03-15' AS zoned, CAST(datetime('2024-03-15T10:00:00') AS DATE) = DATE '2024-03-15' AS local"
@@ -284,10 +302,22 @@ tests:
         - [true, true]
 
   - name: cast_text_and_datetimes_to_a_time
-    query: "RETURN CAST('13:45:00' AS TIME) = TIME '13:45:00' AS text, CAST(datetime('2024-03-15T13:45:00') AS TIME) = TIME '13:45:00' AS local, CAST('25:00:00' AS TIME) AS invalid"
+    query: "RETURN CAST('13:45:00' AS TIME) = TIME '13:45:00' AS text, CAST(datetime('2024-03-15T13:45:00') AS TIME) = TIME '13:45:00' AS local"
     expect:
       rows:
-        - [true, true, null]
+        - [true, true]
+
+  - name: cast_text_with_an_hour_out_of_range_is_an_error
+    query: "RETURN CAST('25:00:00' AS TIME) AS t"
+    expect:
+      error: "CAST('25:00:00' AS TIME)"
+      gql_status: "22007"
+
+  - name: cast_text_with_seconds_in_the_offset_is_an_error
+    query: "RETURN CAST('12:34:56+02:05:59' AS TIME) AS t"
+    expect:
+      error: "CAST('12:34:56+02:05:59' AS TIME)"
+      gql_status: "22007"
 
   - name: cast_text_to_datetimes
     query: "RETURN CAST('2024-03-15T10:00:00' AS DATETIME) = datetime('2024-03-15T10:00:00') AS local, CAST('2024-03-15T10:00:00+01:00' AS ZONED DATETIME) = DATETIME '2024-03-15T09:00:00Z' AS zoned"
@@ -296,10 +326,22 @@ tests:
         - [true, true]
 
   - name: cast_text_to_a_duration
-    query: "RETURN CAST('P1D' AS DURATION) = DURATION 'P1D' AS day, CAST('PT90M' AS DURATION) = DURATION 'PT1H30M' AS minutes, CAST('Alix' AS DURATION) AS text"
+    query: "RETURN CAST('P1D' AS DURATION) = DURATION 'P1D' AS day, CAST('PT90M' AS DURATION) = DURATION 'PT1H30M' AS minutes"
     expect:
       rows:
-        - [true, true, null]
+        - [true, true]
+
+  - name: cast_text_that_is_no_duration_is_an_error
+    query: "RETURN CAST('Alix' AS DURATION) AS d"
+    expect:
+      error: "CAST('Alix' AS DURATION)"
+      gql_status: "22G0H"
+
+  - name: cast_text_past_the_longest_duration_is_an_error
+    query: "RETURN CAST('P999999999999999999999999Y' AS DURATION) AS d"
+    expect:
+      error: "CAST('P999999999999999999999999Y' AS DURATION)"
+      gql_status: "22G0H"
 
   # ---------------------------------------------------------------------------
   # Lists
@@ -310,6 +352,19 @@ tests:
     expect:
       rows:
         - [[1, 2], true, true]
+
+  # The scalar CAST takes no INT32 and no MAP: items of the type stay, any other fails.
+  - name: cast_to_a_list_of_a_type_no_value_converts_to_fails
+    query: "RETURN CAST([1] AS LIST<INT32>) AS a"
+    expect:
+      error: "CAST to LIST<INT32> is not supported"
+      gql_status: "42000"
+
+  - name: cast_to_a_list_of_maps_or_lists_keeps_them
+    query: "RETURN CAST([{a: 1}] AS LIST<MAP>)[0]['a'] AS a, CAST([1, [2]] AS LIST<LIST>) AS lists, CAST([] AS LIST<INT32>) AS none"
+    expect:
+      rows:
+        - [1, [[1], [2]], []]
 
   # ---------------------------------------------------------------------------
   # Synonyms, null, unknown types
@@ -350,3 +405,9 @@ tests:
     expect:
       error: "Unsupported CAST type: NOSUCHTYPE"
       gql_status: "42001"
+
+  - name: cast_a_list_of_maps_converts_each_map_as_a_cast_of_it
+    query: "LET t = CAST([{hour: 10, minute: 5}, '11:30'] AS LIST<TIME>) RETURN t[0].hour AS a, t[0].minute AS b, t[1].hour AS c, CAST([{year: 2024, month: 5, day: 1}] AS LIST<DATE>) = [CAST({year: 2024, month: 5, day: 1} AS DATE)] AS d, CAST([{days: 2}] AS LIST<DURATION>) = [CAST({days: 2} AS DURATION)] AS e"
+    expect:
+      rows:
+        - [10, 5, 11, true, true]

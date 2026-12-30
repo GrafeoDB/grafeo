@@ -6,7 +6,7 @@
 use super::selection::SelectionVector;
 use super::vector::ValueVector;
 use crate::index::ZoneMapEntry;
-use grafeo_common::types::LogicalType;
+use grafeo_common::types::{LogicalType, Value};
 use grafeo_common::utils::hash::FxHashMap;
 
 /// Default chunk size (number of tuples).
@@ -407,6 +407,38 @@ impl DataChunk {
             capacity: total_rows,
             zone_hints: None,
         }
+    }
+
+    /// Adds the selected rows of `other`, whose columns have the types of this
+    /// chunk's; this chunk has no selection.
+    pub(crate) fn append(&mut self, other: &DataChunk) {
+        for (column, more) in self.columns.iter_mut().zip(&other.columns) {
+            for row in other.selected_indices() {
+                more.copy_row_to(row, column);
+            }
+        }
+        self.count += other.row_count();
+        self.capacity = self.capacity.max(self.count);
+        self.zone_hints = None;
+    }
+
+    /// Whether the columns of `other` have the types of this chunk's.
+    pub(crate) fn same_column_types(&self, other: &DataChunk) -> bool {
+        (self.columns.iter().map(ValueVector::data_type))
+            .eq(other.columns.iter().map(ValueVector::data_type))
+    }
+
+    /// This chunk with no more room for values than
+    /// [`chunk_bytes`](super::memory::chunk_bytes) counts for its rows.
+    pub(crate) fn fitted(mut self) -> Self {
+        let counted = self.count * size_of::<Value>();
+        for column in &mut self.columns {
+            if column.slot_bytes() > counted {
+                column.shrink_to_fit();
+                self.capacity = self.count;
+            }
+        }
+        self
     }
 
     /// Applies a filter predicate and returns a new chunk with selected rows.

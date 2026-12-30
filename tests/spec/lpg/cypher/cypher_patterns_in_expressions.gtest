@@ -1,0 +1,486 @@
+# A pattern as a condition, pattern comprehensions, map projections and list
+# expressions, over renamed and missing nodes.
+
+meta:
+  language: cypher
+  model: lpg
+  title: Patterns in Cypher's expressions
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: a_pattern_in_a_where
+    query: "MATCH (p:Person) WHERE (p)-[:WORKS_AT]->() RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+
+  - name: a_pattern_under_a_not
+    query: "MATCH (p:Person) WHERE NOT (p)-[:WORKS_AT]->() RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: a_pattern_under_an_or
+    query: "MATCH (p:Person) WHERE p.name = 'Erlich' OR (p)-[:KNOWS]->(p) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Jared]
+
+  - name: a_pattern_of_a_missing_node
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT (c)<-[:WORKS_AT]-() RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: a_pattern_between_two_nodes_of_the_row
+    query: "MATCH (p:Person), (q:Person) WHERE (p)-[:KNOWS]->(q) AND NOT (q)-[:KNOWS]->(p) RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle]
+        - [Gilfoyle, Richard]
+        - [Jared, Dinesh]
+        - [Richard, Dinesh]
+
+  - name: a_pattern_of_a_renamed_node
+    query: "MATCH (x:Person) WITH x AS p WHERE (p)-[:WORKS_AT]->() RETURN p.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+
+  - name: the_size_of_a_pattern_comprehension
+    query: "MATCH (p:Person) RETURN p.name AS name, size([(p)-[:KNOWS]->(q) | q.name]) AS c"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 2]
+        - [Richard, 2]
+
+  - name: a_pattern_comprehension_with_a_condition_on_the_row
+    query: "MATCH (p:Person) RETURN p.name AS name, size([(p)-[:KNOWS]->(q) WHERE q.age < p.age | q]) AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: a_pattern_comprehension_of_a_renamed_node
+    query: "MATCH (x:Person) WITH x AS p RETURN p.name AS name, size([(p)-[:KNOWS]->(q) | q]) AS c"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 2]
+        - [Richard, 2]
+
+  - name: a_pattern_comprehension_of_a_missing_node
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) RETURN p.name AS name, size([(c)<-[:WORKS_AT]-(q) | q]) AS c"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 0]
+        - [Richard, 2]
+
+  - name: a_pattern_comprehension_that_reads_the_row
+    query: "MATCH (p:Person {name: 'Jared'}) RETURN [(p)-[k:KNOWS {since: 2016}]->(q) | p.age - q.age][0] AS years"
+    expect:
+      rows:
+        - [13]
+
+  - name: a_pattern_comprehension_after_a_with_that_counts
+    query: "MATCH (p:Person)-[k:KNOWS]->() WITH p, count(k) AS known RETURN p.name AS name, known, size([(p)-[:WORKS_AT]->(c) | c]) AS firms"
+    expect:
+      rows:
+        - [Dinesh, 1, 1]
+        - [Gilfoyle, 1, 0]
+        - [Jared, 2, 0]
+        - [Richard, 2, 1]
+
+  - name: a_pattern_comprehension_that_names_a_result_in_a_count
+    query: "MATCH (p:Person) RETURN p.name AS b, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE size([(q)-[:WORKS_AT]->(b) | b.name]) > 0 } AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: a_pattern_comprehension_that_names_a_result_in_an_exists
+    query: "MATCH (p:Person) RETURN p.name AS b, EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE size([(q)-[:WORKS_AT]->(b) | b.name]) > 0 } AS c"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, false]
+        - [Gilfoyle, true]
+        - [Jared, true]
+        - [Richard, true]
+
+  - name: a_pattern_comprehension_that_names_a_with_item_in_a_count
+    query: "MATCH (p:Person) WITH p.name AS b, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE size([(q)-[:WORKS_AT]->(b) | b.name]) > 0 } AS c RETURN b, c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: a_pattern_comprehension_that_names_a_result_in_a_sort_key
+    query: "MATCH (p:Person) RETURN p.name AS b ORDER BY COUNT { MATCH (p)-[:KNOWS]->(q) WHERE size([(q)-[:WORKS_AT]->(b) | b.name]) > 0 } DESC, p.name"
+    expect:
+      ordered: true
+      rows:
+        - [Richard]
+        - [Gilfoyle]
+        - [Jared]
+        - [Dinesh]
+        - [Erlich]
+
+  - name: a_pattern_comprehension_that_names_a_result_in_a_sort_key_under_a_limit
+    query: "MATCH (p:Person) RETURN p.name AS b ORDER BY COUNT { MATCH (p)-[:KNOWS]->(q) WHERE size([(q)-[:WORKS_AT]->(b) | b.name]) > 0 } DESC, p.name LIMIT 1"
+    expect:
+      rows:
+        - [Richard]
+
+  - name: a_list_filter_with_a_name_of_the_row
+    query: "MATCH (p:Person) WITH p, [28, 41, 50] AS ages RETURN p.name AS name, size([a IN ages WHERE a > p.age | a]) AS older"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Erlich, 1]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: a_list_filter_that_hides_a_name
+    query: "MATCH (p:Person {name: 'Richard'}) RETURN [p IN [1, 2] | p + 1][1] AS second, p.name AS name"
+    expect:
+      rows:
+        - [3, Richard]
+
+  - name: a_quantifier_over_a_list_of_the_row
+    query: "MATCH (p:Person) WHERE any(a IN [28, 41] WHERE a = p.age) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Jared]
+
+  - name: a_map_projection_of_a_renamed_node
+    query: "MATCH (x:Person) WITH x AS p WITH p {.name, .age} AS m RETURN m.name AS name, m.age AS age"
+    expect:
+      rows:
+        - [Dinesh, 28]
+        - [Erlich, 45]
+        - [Gilfoyle, null]
+        - [Jared, 41]
+        - [Richard, 30]
+
+  - name: a_map_projection_of_a_missing_node
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c {.name} AS m RETURN p.name AS name, m IS NULL AS missing"
+    expect:
+      rows:
+        - [Dinesh, false]
+        - [Erlich, true]
+        - [Gilfoyle, true]
+        - [Jared, true]
+        - [Richard, false]
+
+  - name: a_map_projection_of_all_and_a_count
+    query: "MATCH (p:Person) WITH p {.*, known: COUNT { MATCH (p)-[:KNOWS]->() }} AS m RETURN m.name AS name, m.age AS age, m.known AS known"
+    expect:
+      rows:
+        - [Dinesh, 28, 1]
+        - [Erlich, 45, 0]
+        - [Gilfoyle, null, 1]
+        - [Jared, 41, 2]
+        - [Richard, 30, 2]
+
+  - name: a_pattern_in_a_distinct_item
+    query: "MATCH (p:Person) RETURN DISTINCT (p)-[:WORKS_AT]->() AS v"
+    expect:
+      rows:
+        - [false]
+        - [true]
+
+  - name: a_pattern_as_a_grouping_key
+    query: "MATCH (p:Person) RETURN (p)-[:WORKS_AT]->() AS v, count(*) AS people"
+    expect:
+      rows:
+        - [false, 3]
+        - [true, 2]
+
+  - name: a_pattern_inside_an_aggregate
+    query: "MATCH (p:Person) RETURN sum(CASE WHEN (p)-[:WORKS_AT]->() THEN 1 ELSE 0 END) AS total"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_pattern_in_a_case
+    query: "MATCH (p:Person) RETURN p.name AS name, CASE WHEN (p)-[:WORKS_AT]->() THEN 'some' ELSE 'none' END AS v"
+    expect:
+      rows:
+        - [Dinesh, some]
+        - [Erlich, none]
+        - [Gilfoyle, none]
+        - [Jared, none]
+        - [Richard, some]
+
+  - name: a_pattern_as_a_sort_key_under_a_limit
+    query: "MATCH (p:Person) RETURN p.name AS name ORDER BY (p)-[:WORKS_AT]->() DESC, name LIMIT 2"
+    expect:
+      ordered: true
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: a_pattern_as_a_sort_key_of_a_with_under_a_limit
+    query: "MATCH (p:Person) WITH p.name AS name, p ORDER BY (p)-[:WORKS_AT]->() DESC, name LIMIT 2 RETURN name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: a_pattern_in_a_call_body
+    query: "MATCH (p:Person) CALL { WITH p RETURN (p)-[:WORKS_AT]->() AS v } RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, true]
+        - [Erlich, false]
+        - [Gilfoyle, false]
+        - [Jared, false]
+        - [Richard, true]
+
+  - name: a_pattern_inside_an_exists
+    query: "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(p) WHERE (p)-[:WORKS_AT]->() } RETURN a.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: a_pattern_in_the_where_of_an_optional_match
+    query: "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS {since: 2016}]->(p) WHERE (p)-[:WORKS_AT]->() RETURN a.name AS a, p.name AS p"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, Dinesh]
+        - [Richard, Dinesh]
+
+  - name: a_pattern_in_a_where_of_a_with
+    query: "MATCH (x:Person) WITH x AS p WHERE (p)-[:WORKS_AT]->() RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: a_pattern_comprehension_in_a_distinct_item
+    query: "MATCH (p:Person) RETURN DISTINCT size([(p)-[:KNOWS]->(q) | q.name]) AS v"
+    expect:
+      rows:
+        - [0]
+        - [1]
+        - [2]
+
+  - name: a_pattern_comprehension_as_a_grouping_key
+    query: "MATCH (p:Person) RETURN size([(p)-[:KNOWS]->(q) | q.name]) AS v, count(*) AS people"
+    expect:
+      rows:
+        - [0, 1]
+        - [1, 2]
+        - [2, 2]
+
+  - name: a_pattern_comprehension_inside_an_aggregate
+    query: "MATCH (p:Person) RETURN sum(size([(p)-[:KNOWS]->(q) | q.name])) AS total"
+    expect:
+      rows:
+        - [6]
+
+  - name: a_pattern_comprehension_in_a_case
+    query: "MATCH (p:Person) RETURN p.name AS name, CASE WHEN size([(p)-[:KNOWS]->(q) | q.name]) > 1 THEN 'some' ELSE 'none' END AS v"
+    expect:
+      rows:
+        - [Dinesh, none]
+        - [Erlich, none]
+        - [Gilfoyle, none]
+        - [Jared, some]
+        - [Richard, some]
+
+  - name: a_pattern_comprehension_in_a_call_body
+    query: "MATCH (p:Person) CALL { WITH p RETURN size([(p)-[:KNOWS]->(q) | q.name]) AS v } RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 2]
+        - [Richard, 2]
+
+  - name: a_pattern_comprehension_inside_an_exists
+    query: "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(p) WHERE size([(p)-[:KNOWS]->(q) | q.name]) > 1 } RETURN a.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: a_pattern_comprehension_in_the_where_of_an_optional_match
+    query: "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS {since: 2016}]->(p) WHERE size([(p)-[:KNOWS]->(q) | q.name]) > 1 RETURN a.name AS a, p.name AS p"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, null]
+        - [Richard, null]
+
+  - name: a_pattern_comprehension_in_a_where_of_a_with
+    query: "MATCH (x:Person) WITH x AS p WHERE size([(p)-[:KNOWS]->(q) | q.name]) > 1 RETURN p.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: a_list_expression_in_a_distinct_item
+    query: "MATCH (p:Person) RETURN DISTINCT size([a IN [28, 41, 50] WHERE a > p.age | a]) AS v"
+    expect:
+      rows:
+        - [0]
+        - [1]
+        - [2]
+
+  - name: a_list_expression_as_a_grouping_key
+    query: "MATCH (p:Person) RETURN size([a IN [28, 41, 50] WHERE a > p.age | a]) AS v, count(*) AS people"
+    expect:
+      rows:
+        - [0, 1]
+        - [1, 2]
+        - [2, 2]
+
+  - name: a_list_expression_inside_an_aggregate
+    query: "MATCH (p:Person) RETURN sum(size([a IN [28, 41, 50] WHERE a > p.age | a])) AS total"
+    expect:
+      rows:
+        - [6]
+
+  - name: a_list_expression_in_a_case
+    query: "MATCH (p:Person) RETURN p.name AS name, CASE WHEN size([a IN [28, 41, 50] WHERE a > p.age | a]) > 1 THEN 'some' ELSE 'none' END AS v"
+    expect:
+      rows:
+        - [Dinesh, some]
+        - [Erlich, none]
+        - [Gilfoyle, none]
+        - [Jared, none]
+        - [Richard, some]
+
+  - name: a_list_expression_as_a_sort_key_under_a_limit
+    query: "MATCH (p:Person) RETURN p.name AS name ORDER BY size([a IN [28, 41, 50] WHERE a > p.age | a]) DESC, name LIMIT 2"
+    expect:
+      ordered: true
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: a_list_expression_as_a_sort_key_of_a_with_under_a_limit
+    query: "MATCH (p:Person) WITH p.name AS name, p ORDER BY size([a IN [28, 41, 50] WHERE a > p.age | a]) DESC, name LIMIT 2 RETURN name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: a_list_expression_in_a_call_body
+    query: "MATCH (p:Person) CALL { WITH p RETURN size([a IN [28, 41, 50] WHERE a > p.age | a]) AS v } RETURN p.name AS name, v"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Erlich, 1]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: a_list_expression_inside_an_exists
+    query: "MATCH (a:Person) WHERE EXISTS { MATCH (a)-[:KNOWS]->(p) WHERE size([a IN [28, 41, 50] WHERE a > p.age | a]) > 1 } RETURN a.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: a_list_expression_in_the_where_of_an_optional_match
+    query: "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS {since: 2016}]->(p) WHERE size([a IN [28, 41, 50] WHERE a > p.age | a]) > 1 RETURN a.name AS a, p.name AS p"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, Dinesh]
+        - [Richard, Dinesh]
+
+  - name: a_list_expression_in_a_where_of_a_with
+    query: "MATCH (x:Person) WITH x AS p WHERE size([a IN [28, 41, 50] WHERE a > p.age | a]) > 1 RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: a_pattern_comprehension_in_a_set_is_refused
+    query: "MATCH (p:Person) SET p.known = [(p)-[:KNOWS]->(q) | q.name]"
+    expect:
+      error: "comprehension"
+
+  - name: a_pattern_comprehension_in_a_sort_key_is_refused
+    query: "MATCH (p:Person) RETURN p.name AS name ORDER BY [(p)-[:KNOWS]->(q) | q.name]"
+    expect:
+      error: "comprehension"
+
+  - name: a_pattern_comprehension_in_a_new_node_is_refused
+    query: "MATCH (p:Person) CREATE (:Note {known: [(p)-[:KNOWS]->(q) | q.name]})"
+    expect:
+      error: "comprehension"
+
+  - name: a_node_in_a_pattern_comprehension
+    query: "MATCH (p:Person), (z:Person) WHERE z IN [(p)-[:KNOWS]->(q) | q] RETURN p.name AS p, z.name AS z"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle]
+        - [Gilfoyle, Richard]
+        - [Jared, Dinesh]
+        - [Jared, Jared]
+        - [Richard, Dinesh]
+
+  - name: a_node_not_in_a_pattern_comprehension
+    query: "MATCH (p:Person {name: 'Jared'}), (z:Person) WHERE NOT z IN [(p)-[:KNOWS]->(q) | q] RETURN z.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Richard]
+
+  - name: a_node_compared_with_one_of_a_pattern_comprehension
+    query: "MATCH (p:Person {name: 'Dinesh'}), (z:Person) WHERE z = [(p)-[:KNOWS]->(q) | q][0] RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: an_edge_in_a_pattern_comprehension
+    query: "MATCH (p:Person {name: 'Jared'}), (a:Person)-[k:KNOWS]->(b) WHERE k IN [(p)-[r:KNOWS]->() | r] RETURN a.name AS a, b.name AS b, k.since AS since"
+    expect:
+      rows:
+        - [Jared, Jared, 2014]
+        - [Jared, Dinesh, 2016]

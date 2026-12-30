@@ -76,6 +76,47 @@ fn a_sort_that_spills_in_the_run_spills_under_profile() {
     assert!(sort.detail.contains("spilled"), "{plan:#?}");
 }
 
+/// The same with the RETURN's properties read after the limit (#890): the sort below that
+/// projection spills under `PROFILE` as in the run, and the projection has its own line and rows.
+#[cfg(feature = "spill")]
+#[test]
+fn a_sort_below_a_later_projection_spills_under_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let db = GrafeoDB::with_config(
+        Config::in_memory()
+            .with_query_memory_limit(MIB)
+            .with_spill_path(root.path().join("spill"))
+            .without_query_timeout(),
+    )
+    .unwrap();
+    db.execute(
+        "UNWIND range(1, 30000) AS i INSERT (:Person {name: 'Mia ' || toString(i), age: i})",
+    )
+    .unwrap();
+    let query = "MATCH (n:Person) RETURN n.name AS name ORDER BY n.age SKIP 29990 LIMIT 10";
+    assert_eq!(db.execute(query).unwrap().rows().len(), 10);
+    let plan = profile(&db, query);
+    assert_eq!(plan.rows, 10, "{plan:#?}");
+    let spilled = operators(&plan)
+        .into_iter()
+        .any(|operator| operator.detail.contains("spilled"));
+    assert!(spilled, "{plan:#?}");
+    // The steps and their rows are those of a run with room for the whole sort.
+    let roomy = GrafeoDB::new_in_memory();
+    roomy
+        .execute(
+            "UNWIND range(1, 30000) AS i INSERT (:Person {name: 'Mia ' || toString(i), age: i})",
+        )
+        .unwrap();
+    let in_memory = profile(&roomy, query);
+    let steps = |plan: &OperatorProfile| -> Vec<(String, u64)> {
+        (operators(plan).into_iter())
+            .map(|step| (step.operator.clone(), step.rows))
+            .collect()
+    };
+    assert_eq!(steps(&plan), steps(&in_memory));
+}
+
 /// Without a spill path the same sort is refused at the query memory limit, by the run and by
 /// `PROFILE` alike.
 #[test]

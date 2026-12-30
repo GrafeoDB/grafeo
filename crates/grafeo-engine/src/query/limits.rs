@@ -17,6 +17,8 @@
 //! entries of a property map) is a balanced tree
 //! ([`LogicalExpression::balanced`]).
 
+use std::collections::HashSet;
+
 use grafeo_common::types::Value;
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 
@@ -43,7 +45,7 @@ pub const MAX_PLAN_DEPTH: usize = 128;
 /// deeper. The plan is then taken apart without recursion: dropping it the
 /// usual way would recurse as deep as it nests.
 pub fn check_plan_depth(plan: LogicalPlan) -> Result<LogicalPlan> {
-    if plan_depth(&plan.root, MAX_PLAN_DEPTH + 1) <= MAX_PLAN_DEPTH {
+    if plan_depth(&plan.root, MAX_PLAN_DEPTH + 1, true) <= MAX_PLAN_DEPTH {
         return Ok(plan);
     }
     dismantle(plan.root);
@@ -58,14 +60,95 @@ pub fn check_plan_depth(plan: LogicalPlan) -> Result<LogicalPlan> {
     feature = "gql",
     feature = "cypher",
     feature = "sparql",
-    feature = "gremlin"
+    feature = "gremlin",
+    feature = "graphql",
+    test
 ))]
-pub(crate) fn check_partial_plan_depth(plan: &mut LogicalOperator) -> Result<()> {
-    if plan_depth(plan, MAX_PLAN_DEPTH + 1) <= MAX_PLAN_DEPTH {
-        return Ok(());
+pub(crate) fn check_partial_plan_depth(plan: &mut LogicalOperator) -> Result<usize> {
+    let depth = plan_depth(plan, MAX_PLAN_DEPTH + 1, true);
+    if depth <= MAX_PLAN_DEPTH {
+        return Ok(depth);
     }
     dismantle(std::mem::replace(plan, LogicalOperator::Empty));
     Err(plan_depth_error())
+}
+
+/// [`check_partial_plan_depth`] for the patterns of an `OPTIONAL MATCH`,
+/// before their filters move to the condition of its join: a filter there is
+/// no level, as one that moves leaves none. A pattern has a few filters for
+/// each of its nodes and edges, so this bounds the walk as well.
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+pub(crate) fn check_optional_patterns_depth(patterns: &mut LogicalOperator) -> Result<()> {
+    if plan_depth(patterns, MAX_PLAN_DEPTH + 1, false) <= MAX_PLAN_DEPTH {
+        return Ok(());
+    }
+    dismantle(std::mem::replace(patterns, LogicalOperator::Empty));
+    Err(plan_depth_error())
+}
+
+/// Fails for a path of `edges` edges to match when its plan would nest deeper
+/// than [`MAX_PLAN_DEPTH`]: each edge is a level at least. A translator checks
+/// it before it builds the path, which it would have to walk, or to drop on an
+/// error, by recursion.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn check_path_length(edges: usize) -> Result<()> {
+    if edges > MAX_PLAN_DEPTH {
+        return Err(plan_depth_error());
+    }
+    Ok(())
+}
+
+/// At most how many levels a partial plan nests, kept by a translator that adds
+/// up what its clauses add, so that it measures the plan only when the sum
+/// passes [`MAX_PLAN_DEPTH`]: a measure per clause would take time that grows
+/// with the square of their number.
+#[cfg(any(feature = "cypher", test))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DepthBound {
+    /// The levels of operators, one below the other.
+    pub operators: usize,
+    /// The levels of the deepest expression, which hangs below one of them.
+    pub expression: usize,
+}
+
+#[cfg(any(feature = "cypher", test))]
+impl DepthBound {
+    /// The bound of a plan nothing is known of: it is measured.
+    pub(crate) const UNKNOWN: Self = Self {
+        operators: usize::MAX,
+        expression: 0,
+    };
+
+    fn levels(self) -> usize {
+        self.operators.saturating_add(self.expression)
+    }
+
+    /// The bound after a clause that adds at most `added` (`None`: not known).
+    pub(crate) fn after(self, added: Option<Self>) -> Self {
+        added.map_or(Self::UNKNOWN, |added| Self {
+            operators: self.operators.saturating_add(added.operators),
+            expression: self.expression.max(added.expression),
+        })
+    }
+
+    /// [`check_partial_plan_depth`] of `plan`, which this bounds, without
+    /// measuring a plan that fits by its bound. Returns the bound to go on with.
+    pub(crate) fn check(self, plan: &mut LogicalOperator) -> Result<Self> {
+        if self.levels() <= MAX_PLAN_DEPTH {
+            return Ok(self);
+        }
+        Ok(Self {
+            operators: check_partial_plan_depth(plan)?,
+            expression: 0,
+        })
+    }
+
+    /// Whether `plan` nests no deeper than this says, for a bound that would
+    /// spare a measure.
+    pub(crate) fn holds(self, plan: &LogicalOperator) -> bool {
+        self.levels() > MAX_PLAN_DEPTH
+            || plan_depth(plan, MAX_PLAN_DEPTH + 1, true) <= self.levels()
+    }
 }
 
 /// The error of a statement whose plan nests deeper than
@@ -88,7 +171,9 @@ fn dismantle(root: LogicalOperator) {
     let mut expressions = Vec::new();
     while !operators.is_empty() || !expressions.is_empty() {
         if let Some(mut op) = operators.pop() {
-            take_operator_expressions(&mut op, &mut expressions);
+            operator_expressions_mut(&mut op, &mut |expression| {
+                expressions.push(std::mem::replace(expression, hole()));
+            });
             let shell = op.map_children(|child| {
                 operators.push(child);
                 LogicalOperator::Empty
@@ -96,7 +181,11 @@ fn dismantle(root: LogicalOperator) {
             drop(shell);
         }
         if let Some(mut expression) = expressions.pop() {
-            take_expression_children(&mut expression, &mut expressions, &mut operators);
+            expression_children_mut(
+                &mut expression,
+                &mut |child| expressions.push(std::mem::replace(child, hole())),
+                &mut |body| operators.push(std::mem::replace(body, LogicalOperator::Empty)),
+            );
             drop(expression);
         }
     }
@@ -108,15 +197,17 @@ fn hole() -> LogicalExpression {
 }
 
 /// A node of a plan: an operator or an expression inside one.
-enum Node<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum Node<'a> {
     Operator(&'a LogicalOperator),
     Expression(&'a LogicalExpression),
 }
 
 /// How many levels the plan below `root` nests, counting each operator and
-/// each level of an expression, up to `cap`. Walks the plan without
-/// recursion, so a plan of any depth is measured on a small stack.
-fn plan_depth(root: &LogicalOperator, cap: usize) -> usize {
+/// each level of an expression, up to `cap`. Without `count_filters` a filter
+/// is no level, and its predicate is measured on its own. Walks the plan
+/// without recursion, so a plan of any depth is measured on a small stack.
+pub(crate) fn plan_depth(root: &LogicalOperator, cap: usize, count_filters: bool) -> usize {
     let mut deepest = 0;
     let mut pending = vec![(Node::Operator(root), 1)];
     while let Some((node, depth)) = pending.pop() {
@@ -126,6 +217,10 @@ fn plan_depth(root: &LogicalOperator, cap: usize) -> usize {
         }
         let below = depth + 1;
         match node {
+            Node::Operator(LogicalOperator::Filter(filter)) if !count_filters => {
+                pending.push((Node::Operator(&filter.input), depth));
+                pending.push((Node::Expression(&filter.predicate), 1));
+            }
             Node::Operator(op) => {
                 pending.extend(
                     op.children()
@@ -144,9 +239,43 @@ fn plan_depth(root: &LogicalOperator, cap: usize) -> usize {
     deepest
 }
 
+/// Adds the names that `expression` binds inside it: those of its subqueries, also of one inside
+/// another, and the variables of its list expressions.
+pub(crate) fn names_bound_inside(expression: &LogicalExpression, names: &mut HashSet<String>) {
+    let mut pending = vec![Node::Expression(expression)];
+    while let Some(node) = pending.pop() {
+        match node {
+            Node::Operator(op) => {
+                pending.extend(op.children().into_iter().map(Node::Operator));
+                operator_expressions(op, &mut |inner| pending.push(Node::Expression(inner)));
+            }
+            Node::Expression(inner) => {
+                match inner {
+                    LogicalExpression::ListComprehension { variable, .. }
+                    | LogicalExpression::ListPredicate { variable, .. } => {
+                        names.insert(variable.clone());
+                    }
+                    LogicalExpression::Reduce {
+                        accumulator,
+                        variable,
+                        ..
+                    } => names.extend([accumulator.clone(), variable.clone()]),
+                    _ => {}
+                }
+                expression_children(inner, &mut |child| {
+                    if let Node::Operator(body) = child {
+                        super::planner::lpg::subquery::bound_names(body, names);
+                    }
+                    pending.push(child);
+                });
+            }
+        }
+    }
+}
+
 /// Calls `visit` with each expression `op` holds itself (not those of its
 /// input operators).
-fn operator_expressions<'a>(
+pub(crate) fn operator_expressions<'a>(
     op: &'a LogicalOperator,
     visit: &mut impl FnMut(&'a LogicalExpression),
 ) {
@@ -228,7 +357,7 @@ fn operator_expressions<'a>(
         | LogicalOperator::RowValues(_)
         | LogicalOperator::Union(_)
         | LogicalOperator::AntiJoin(_)
-        | LogicalOperator::MarkJoin(_)
+        | LogicalOperator::SubqueryJoin(_)
         | LogicalOperator::Construct(_)
         | LogicalOperator::MapCollect(_)
         | LogicalOperator::InsertTriple(_)
@@ -256,7 +385,10 @@ fn operator_expressions<'a>(
 
 /// Calls `visit` with each expression and subquery operator directly inside
 /// `expression`.
-fn expression_children<'a>(expression: &'a LogicalExpression, visit: &mut impl FnMut(Node<'a>)) {
+pub(crate) fn expression_children<'a>(
+    expression: &'a LogicalExpression,
+    visit: &mut dyn FnMut(Node<'a>),
+) {
     let mut expressions = |expressions: &mut dyn Iterator<Item = &'a LogicalExpression>| {
         for child in expressions {
             visit(Node::Expression(child));
@@ -340,12 +472,12 @@ fn expression_children<'a>(expression: &'a LogicalExpression, visit: &mut impl F
     }
 }
 
-/// Moves the expressions `op` holds itself into `out` (see
-/// [`operator_expressions`]), leaving placeholders.
-fn take_operator_expressions(op: &mut LogicalOperator, out: &mut Vec<LogicalExpression>) {
-    let mut take = |expression: &mut LogicalExpression| {
-        out.push(std::mem::replace(expression, hole()));
-    };
+/// Calls `take` with each expression `op` holds itself, to change or replace
+/// (see [`operator_expressions`]).
+pub(crate) fn operator_expressions_mut(
+    op: &mut LogicalOperator,
+    mut take: &mut dyn FnMut(&mut LogicalExpression),
+) {
     match op {
         LogicalOperator::Filter(op) => take(&mut op.predicate),
         LogicalOperator::Project(op) => {
@@ -427,7 +559,7 @@ fn take_operator_expressions(op: &mut LogicalOperator, out: &mut Vec<LogicalExpr
         | LogicalOperator::RowValues(_)
         | LogicalOperator::Union(_)
         | LogicalOperator::AntiJoin(_)
-        | LogicalOperator::MarkJoin(_)
+        | LogicalOperator::SubqueryJoin(_)
         | LogicalOperator::Construct(_)
         | LogicalOperator::MapCollect(_)
         | LogicalOperator::InsertTriple(_)
@@ -453,20 +585,14 @@ fn take_operator_expressions(op: &mut LogicalOperator, out: &mut Vec<LogicalExpr
     }
 }
 
-/// Moves the expressions and subquery operators directly inside
-/// `expression` into `expressions` and `operators` (see
-/// [`expression_children`]), leaving placeholders.
-fn take_expression_children(
+/// Calls `take` with each expression directly inside `expression`, and
+/// `take_operator` with each subquery operator, to change or replace (see
+/// [`expression_children`]).
+pub(crate) fn expression_children_mut(
     expression: &mut LogicalExpression,
-    expressions: &mut Vec<LogicalExpression>,
-    operators: &mut Vec<LogicalOperator>,
+    mut take: &mut dyn FnMut(&mut LogicalExpression),
+    take_operator: &mut dyn FnMut(&mut LogicalOperator),
 ) {
-    let mut take = |child: &mut LogicalExpression| {
-        expressions.push(std::mem::replace(child, hole()));
-    };
-    let mut take_operator = |subplan: &mut LogicalOperator| {
-        operators.push(std::mem::replace(subplan, LogicalOperator::Empty));
-    };
     match expression {
         LogicalExpression::Binary { left, right, .. } => {
             take(left);
@@ -592,14 +718,27 @@ mod tests {
     #[test]
     fn operators_and_expressions_each_nest_one_level() {
         // `size` creations over the empty leaf: size + 1 operators.
-        assert_eq!(plan_depth(&creations(3), usize::MAX), 4);
+        assert_eq!(plan_depth(&creations(3), usize::MAX, true), 4);
         let filter = LogicalOperator::Filter(FilterOp {
             predicate: negations(19),
             input: Box::new(creations(3)),
             pushdown_hint: None,
         });
         // The filter, then the deeper of its input (4) and its predicate (19).
-        assert_eq!(plan_depth(&filter, usize::MAX), 20);
+        assert_eq!(plan_depth(&filter, usize::MAX, true), 20);
+        // Without the filter: its predicate, then its input, on their own.
+        assert_eq!(plan_depth(&filter, usize::MAX, false), 19);
+        let above = LogicalOperator::Filter(FilterOp {
+            predicate: negations(2),
+            input: Box::new(LogicalOperator::Filter(FilterOp {
+                predicate: negations(3),
+                input: Box::new(creations(3)),
+                pushdown_hint: None,
+            })),
+            pushdown_hint: None,
+        });
+        assert_eq!(plan_depth(&above, usize::MAX, true), 6);
+        assert_eq!(plan_depth(&above, usize::MAX, false), 4);
     }
 
     #[test]
@@ -610,7 +749,48 @@ mod tests {
             pushdown_hint: None,
         });
         // The filter, its predicate, then 89 operators of the subquery.
-        assert_eq!(plan_depth(&filter, usize::MAX), 91);
+        assert_eq!(plan_depth(&filter, usize::MAX, true), 91);
+    }
+
+    /// A plan that fits by its bound is not measured (this bound is wrong, so
+    /// the plan would not pass), and one level more is.
+    #[test]
+    fn a_bounded_plan_is_measured_once_its_bound_passes_the_limit() {
+        let bound = |operators, expression| DepthBound {
+            operators,
+            expression,
+        };
+        let mut deep = creations(MAX_PLAN_DEPTH);
+        let kept = bound(MAX_PLAN_DEPTH - 3, 3).check(&mut deep).unwrap();
+        assert_eq!((kept.operators, kept.expression), (MAX_PLAN_DEPTH - 3, 3));
+        assert!(!kept.holds(&deep));
+        assert!(bound(MAX_PLAN_DEPTH - 3, 4).check(&mut deep).is_err());
+
+        let mut shallow = creations(19);
+        for passed in [bound(MAX_PLAN_DEPTH - 3, 4), DepthBound::UNKNOWN] {
+            let measured = passed.check(&mut shallow).unwrap();
+            assert_eq!((measured.operators, measured.expression), (20, 0));
+            assert!(measured.holds(&shallow));
+            assert!(!bound(19, 0).holds(&shallow));
+        }
+    }
+
+    /// Operators nest one below the other, an expression below one of them.
+    #[test]
+    fn a_bound_adds_operators_and_keeps_the_deepest_expression() {
+        let bound = |operators, expression| {
+            Some(DepthBound {
+                operators,
+                expression,
+            })
+        };
+        let sum = DepthBound::default()
+            .after(bound(5, 8))
+            .after(bound(1, 9))
+            .after(bound(2, 3));
+        assert_eq!((sum.operators, sum.expression), (8, 9));
+        let unknown = sum.after(None).after(bound(1, usize::MAX));
+        assert!(unknown.check(&mut creations(MAX_PLAN_DEPTH)).is_err());
     }
 
     #[test]
@@ -618,7 +798,7 @@ mod tests {
         // MAX_PLAN_DEPTH levels: MAX_PLAN_DEPTH - 1 creations over the leaf.
         let at_limit = LogicalPlan::new(creations(MAX_PLAN_DEPTH - 1));
         let kept = check_plan_depth(at_limit).expect("a plan at the limit is kept");
-        assert_eq!(plan_depth(&kept.root, usize::MAX), MAX_PLAN_DEPTH);
+        assert_eq!(plan_depth(&kept.root, usize::MAX, true), MAX_PLAN_DEPTH);
         let beyond = LogicalPlan::new(creations(MAX_PLAN_DEPTH));
         let error = check_plan_depth(beyond).unwrap_err().to_string();
         assert!(

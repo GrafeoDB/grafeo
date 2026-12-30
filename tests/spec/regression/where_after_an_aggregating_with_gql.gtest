@@ -1,0 +1,216 @@
+# The WHERE of an aggregating WITH reads the WITH's columns
+#
+# In GQL a condition over a column and an aggregate (`WHERE level < people`) gave
+# no rows, and one over swapped names read the old ones, so a DELETE after it took
+# nothing or the wrong node. Cypher was right.
+# A GQL condition may still read a renamed variable by its old name beside an
+# aggregate, as in 0.6.4.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: WHERE after an aggregating WITH
+  tags: [with, where, aggregation, scope]
+  dataset: empty
+
+tests:
+  - name: a_column_less_than_the_count
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE level < people RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: the_count_more_than_a_column
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE people > level RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: the_count_more_than_an_expression_over_a_column
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE people > level + 0 RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: a_difference_of_both
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE people - level > 0 RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: a_column_equal_to_the_count
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE level = people RETURN level, people"
+    expect:
+      rows:
+        - [2, 2]
+
+  - name: beside_a_condition_on_one_of_them
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE level <= people AND level > 1 RETURN level, people"
+    expect:
+      rows:
+        - [2, 2]
+
+  - name: either_of_two_conditions
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE level < people OR level = 4 RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+        - [4, 1]
+
+  - name: a_case_over_both
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE CASE WHEN level = 4 THEN true ELSE people > 2 END RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+        - [4, 1]
+
+  - name: a_function_of_both
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE abs(level - people) = 2 RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: a_list_of_both
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE people IN [level, level + 2] RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+        - [2, 2]
+
+  - name: a_subquery_over_both
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE COUNT { MATCH (q:Person) WHERE q.level > level AND q.level <= people } > 0 RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: in_a_call_body
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "CALL { MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE level < people RETURN level, people } RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: a_delete_takes_the_groups_that_hold
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+      - "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE level < people MATCH (q:Person {level: level}) DETACH DELETE q"
+    query: "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Monica]
+        - [Laurie]
+        - [Richard]
+
+  - name: a_delete_after_swapped_names
+    setup:
+      - "INSERT (r:Person {name: 'Richard', level: 3})-[:KNOWS]->(b:Person {name: 'Bighead', level: 1}), (b)-[:KNOWS]->(r)"
+      - "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a AS b, b AS a, count(*) AS c WHERE a.level > c DETACH DELETE a"
+    query: "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Bighead]
+
+  - name: a_set_after_swapped_names
+    setup:
+      - "INSERT (r:Person {name: 'Richard', level: 3})-[:KNOWS]->(b:Person {name: 'Bighead', level: 1}), (b)-[:KNOWS]->(r)"
+      - "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a AS b, b AS a, count(*) AS c WHERE a.level > c SET a.level = 9"
+    query: "MATCH (p:Person) RETURN p.name AS name, p.level AS level"
+    expect:
+      rows:
+        - [Bighead, 1]
+        - [Richard, 9]
+
+  - name: a_null_column_is_not_less_than_the_count
+    setup:
+      - "INSERT (:Person {name: 'Jared', level: 1}), (:Person {name: 'Dinesh', level: 1}), (:Person {name: 'Bighead'}), (:Person {name: 'Gavin'})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE level < people RETURN level, people"
+    expect:
+      rows:
+        - [1, 2]
+
+  - name: a_null_column_or_less_than_the_count
+    setup:
+      - "INSERT (:Person {name: 'Jared', level: 1}), (:Person {name: 'Dinesh', level: 1}), (:Person {name: 'Bighead'}), (:Person {name: 'Gavin'})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE level IS NULL OR level < people RETURN level, people"
+    expect:
+      rows:
+        - [1, 2]
+        - [null, 2]
+
+  - name: the_grouped_property_is_out_of_scope
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE p.level < people RETURN level, people"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: the_grouped_property_beside_the_count_is_out_of_scope
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) WITH p.level AS level, count(*) AS people WHERE p.level = 4 OR people > 2 RETURN level, people"
+    expect:
+      error: "Undefined variable 'p'"
+
+  - name: a_filter_after_return_next
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) RETURN p.level AS level, count(*) AS people NEXT FILTER level < people RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: a_filter_after_group_by_and_next
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) RETURN p.level AS level, count(*) AS people GROUP BY p.level NEXT FILTER level < people RETURN level, people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: having_over_both
+    setup:
+      - "UNWIND [['Jared', 1], ['Dinesh', 1], ['Gilfoyle', 1], ['Monica', 2], ['Laurie', 2], ['Richard', 4]] AS p INSERT (:Person {name: p[0], level: p[1]})"
+    query: "MATCH (p:Person) RETURN p.level AS level, count(*) AS people GROUP BY p.level HAVING level < people"
+    expect:
+      rows:
+        - [1, 3]
+
+  - name: the_old_name_of_a_renamed_variable_beside_the_count
+    setup:
+      - "INSERT (r:Person {name: 'Richard', level: 3})-[:KNOWS]->(b:Person {name: 'Bighead', level: 1}), (b)-[:KNOWS]->(r)"
+    query: "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p AS q, count(*) AS c WHERE p.level > c RETURN q.name AS name"
+    expect:
+      rows:
+        - [Richard]
+
+  - name: the_old_name_of_a_renamed_variable_or_the_count
+    setup:
+      - "INSERT (r:Person {name: 'Richard', level: 3})-[:KNOWS]->(b:Person {name: 'Bighead', level: 1}), (b)-[:KNOWS]->(r)"
+    query: "MATCH (p:Person)-[:KNOWS]->(q:Person) WITH p AS q, count(*) AS c WHERE p.level = 1 OR c > 1 RETURN q.name AS name"
+    expect:
+      rows:
+        - [Bighead]

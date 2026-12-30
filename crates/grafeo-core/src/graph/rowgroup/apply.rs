@@ -328,7 +328,9 @@ impl Inner {
         group.versions_mut()?.set_created(row, mode.stamp);
         // Stamped at once, readers see it now: the next checkpoint writes
         // it (a transaction's write is marked when `stamp` commits it).
-        group.marks.rows |= mode.stamped();
+        if mode.stamped() {
+            group.marks.rows.mark(row);
+        }
         group.set_labels(row, &label_ids)?;
         for (key, value) in values {
             if group.columns.set(key, row, value)? {
@@ -390,7 +392,9 @@ impl Inner {
         let values = key_ids_in(keys, account, properties);
         let group = entry.or_insert_with(|| EdgeGroup::new(index));
         group.versions_mut()?.set_created(row, mode.stamp);
-        group.marks.rows |= mode.stamped();
+        if mode.stamped() {
+            group.marks.rows.mark(row);
+        }
         group.set_ends(row, src.as_u64(), dst.as_u64(), type_id)?;
         for (key, value) in values {
             if group.columns.set(key, row, value)? {
@@ -450,7 +454,9 @@ impl Inner {
             return Err(ApplyError::Missing(Entity::Node(id)));
         };
         group.versions_mut()?.set_deleted(row, mode.stamp);
-        group.marks.rows |= mode.stamped();
+        if mode.stamped() {
+            group.marks.rows.mark(row);
+        }
         if mode.stamped() {
             self.counts.nodes -= 1;
             for label in labels {
@@ -1375,7 +1381,7 @@ impl Inner {
             },
         };
         if mode.stamped() {
-            marks.keys.mark(key, row);
+            marks.mark_key(key, row);
         }
         let old = if mode.images || value.is_none() || indexed {
             columns.get(key, row)?
@@ -1458,7 +1464,7 @@ impl Inner {
         };
         group.put_label(label_id, row, add)?;
         if mode.stamped() {
-            group.marks.labels.mark(label_id, row);
+            group.marks.mark_label(label_id, row);
             self.count_label(label_id, if add { 1 } else { -1 });
         }
         if !self.indexes.is_empty() {

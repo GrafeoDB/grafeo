@@ -83,7 +83,7 @@ pub type SpillSort =
 
 /// Whether `error` refuses at the query memory limit or the memory limit (`GRAFEO-S001`), which
 /// a spilling sort answers by spilling.
-fn is_memory_refusal(error: &super::OperatorError) -> bool {
+pub(super) fn is_memory_refusal(error: &super::OperatorError) -> bool {
     use grafeo_common::utils::error::LimitBound;
     matches!(error, super::OperatorError::Wrapped(inner)
     if inner.limit_refusal().is_some_and(|refusal| {
@@ -300,7 +300,7 @@ impl TopKOperator {
         }
         // The rows are the sort's now: the heap's grant goes.
         drop(kept);
-        self.memory.clear();
+        self.memory.release();
         while let Some(chunk) = self.child.next()? {
             crate::execution::deadline::check()?;
             sort.push(chunk, &mut first)?;
@@ -880,6 +880,45 @@ mod tests {
         ]);
         let mut top_k = TopKOperator::new(Box::new(mock), vec![SortKey::descending(0)], 3);
         assert_eq!(collect_int64_col(&mut top_k), vec![319, 88, 40]);
+    }
+
+    /// Past the statement's memory it goes on in a spilling sort, which needs the room its heap
+    /// held: with that grant kept, the sort could be refused with nothing left to spill.
+    #[cfg(feature = "spill")]
+    #[test]
+    fn going_on_in_the_spilling_sort_gives_the_heaps_grant_back() {
+        use crate::execution::memory::{self, OperatorMemoryContext, StatementMemory};
+        use crate::execution::operators::push::{
+            SortKey as PushSortKey, SpillableSortPushOperator,
+        };
+        use crate::execution::spill::SpillManager;
+        use grafeo_common::memory::buffer::BufferManager;
+
+        let chunks = (0..20).map(|chunk| {
+            let keys = (0..1000).map(|row| (chunk * 1000 + row) * 7919 % 20_000);
+            chunk_int64(&keys.collect::<Vec<_>>())
+        });
+        let input = Box::new(MockOperator::new(chunks.collect()));
+        let dir = tempfile::TempDir::new().unwrap();
+        let spill = SpillManager::new(dir.path()).unwrap();
+        let ctx = OperatorMemoryContext::new(BufferManager::with_budget(256 << 20))
+            .with_query_limit(1 << 20)
+            .with_spill_manager(Some(std::sync::Arc::new(spill)));
+        let mut top_k = {
+            let _scope = memory::enter(StatementMemory::Budgeted(ctx.clone()));
+            TopKOperator::new(input, vec![SortKey::ascending(0)], 19_000)
+        }
+        .with_spill_fallback(Box::new(move || {
+            let keys = vec![PushSortKey::ascending(0)];
+            Box::new(SpillableSortPushOperator::with_memory_context(keys, ctx))
+        }));
+
+        assert_eq!(
+            collect_int64_col(&mut top_k),
+            (0..19_000).collect::<Vec<i64>>()
+        );
+        assert!(top_k.spill.is_none(), "it went on in the spilling sort");
+        assert_eq!(top_k.memory.granted(), 0);
     }
 
     #[test]

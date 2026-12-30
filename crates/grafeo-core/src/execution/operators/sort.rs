@@ -107,9 +107,16 @@ pub struct SortOperator {
     temporal: TemporalComparison,
     /// What it holds under the statement's memory, captured at construction
     /// (see [`capture`](crate::execution::memory::capture)); it counts nothing
-    /// outside a budgeted statement. The in-memory sort does not spill: past the query
-    /// memory limit or the memory limit it fails with `GRAFEO-S001`.
+    /// outside a budgeted statement. Past the query memory limit or the memory limit it goes on
+    /// in the spilling sort of [`with_spill_fallback`](Self::with_spill_fallback), or without one
+    /// fails with `GRAFEO-S001`.
     memory: crate::execution::memory::OperatorMemory,
+    /// The statement's memory, for the spilling sort it goes on in; `None` fails instead.
+    #[cfg(feature = "spill")]
+    spill: Option<crate::execution::memory::OperatorMemoryContext>,
+    /// The rows of that sort, once it went on in one.
+    #[cfg(feature = "spill")]
+    spilled: Option<super::push::SpilledRows>,
 }
 
 impl SortOperator {
@@ -126,7 +133,25 @@ impl SortOperator {
             output_position: 0,
             temporal: TemporalComparison::TypesApart,
             memory: crate::execution::memory::capture(),
+            #[cfg(feature = "spill")]
+            spill: None,
+            #[cfg(feature = "spill")]
+            spilled: None,
         }
+    }
+
+    /// The operator going on in a spilling sort under `ctx` once the statement's memory refuses
+    /// its rows: those it holds, in the order they came, then the rest of its input. Without a
+    /// spill manager in `ctx` it fails there, as without this. A run after
+    /// [`reset`](Operator::reset) starts in memory again and can go on in a new spilling sort.
+    #[cfg(feature = "spill")]
+    #[must_use]
+    pub fn with_spill_fallback(
+        mut self,
+        ctx: crate::execution::memory::OperatorMemoryContext,
+    ) -> Self {
+        self.spill = ctx.spill_manager().is_some().then_some(ctx);
+        self
     }
 
     /// The operator with `temporal` as the reading of its sort keys (the
@@ -170,6 +195,17 @@ impl SortOperator {
         // Materialize all input
         while let Some(chunk) = self.child.next()? {
             crate::execution::deadline::check()?;
+            // The chunk and its row references, against the statement's
+            // memory: a chunk at a time, a compare within the grant.
+            let counted = self.memory.add_with(|| held_bytes(&chunk));
+            #[cfg(feature = "spill")]
+            if let Err(error) = &counted
+                && super::top_k::is_memory_refusal(error)
+                && let Some(ctx) = self.spill.clone()
+            {
+                return self.spill_the_rest(chunk, ctx);
+            }
+            counted?;
             let chunk_idx = self.chunks.len();
             for row_idx in chunk.selected_indices() {
                 self.sorted_rows.push(SortRow {
@@ -177,12 +213,6 @@ impl SortOperator {
                     row_index: row_idx,
                 });
             }
-            // The chunk and its row references, against the statement's
-            // memory: a chunk at a time, a compare within the grant.
-            self.memory.add_with(|| {
-                crate::execution::memory::chunk_bytes(&chunk)
-                    + chunk.row_count() * std::mem::size_of::<SortRow>()
-            })?;
             self.column_types.add(&chunk);
             self.chunks.push(chunk);
         }
@@ -222,12 +252,61 @@ impl SortOperator {
         self.sort_complete = true;
         Ok(())
     }
+
+    /// Goes on in the spilling sort: the chunks it holds, in the order they came, then `refused`,
+    /// which the statement's memory had no room for, and the rest of the input.
+    #[cfg(feature = "spill")]
+    fn spill_the_rest(
+        &mut self,
+        refused: DataChunk,
+        ctx: crate::execution::memory::OperatorMemoryContext,
+    ) -> Result<(), OperatorError> {
+        let keys = (self.sort_keys.iter())
+            .map(crate::execution::pipeline_convert::convert_sort_key)
+            .collect();
+        let mut sort = super::push::SpillableSortPushOperator::with_memory_context(keys, ctx)
+            .with_temporal(self.temporal);
+        if let Some(width) = self.output_width {
+            sort = sort.with_output_width(width);
+        }
+        self.sorted_rows = Vec::new();
+        let chunks = std::mem::take(&mut self.chunks);
+        let mut held: usize = chunks.iter().map(held_bytes).sum();
+        for chunk in chunks {
+            crate::execution::deadline::check()?;
+            // The room of each chunk goes to the rows the sort makes of it: with all of it kept,
+            // the sort would write every chunk as a run of its own.
+            held -= held_bytes(&chunk);
+            self.memory.lower(held);
+            self.memory.trim_to(held);
+            sort.add(chunk)?;
+        }
+        self.memory.release();
+        sort.add(refused)?;
+        while let Some(chunk) = self.child.next()? {
+            crate::execution::deadline::check()?;
+            sort.add(chunk)?;
+        }
+        self.spilled = sort.into_rows()?;
+        self.sort_complete = true;
+        Ok(())
+    }
+}
+
+/// What the sort holds of `chunk`: the chunk and its row references.
+fn held_bytes(chunk: &DataChunk) -> usize {
+    crate::execution::memory::chunk_bytes(chunk)
+        + chunk.row_count() * std::mem::size_of::<SortRow>()
 }
 
 impl Operator for SortOperator {
     fn next(&mut self) -> OperatorResult {
         if !self.sort_complete {
             self.sort()?;
+        }
+        #[cfg(feature = "spill")]
+        if let Some(spilled) = &mut self.spilled {
+            return spilled.next();
         }
 
         if self.output_position >= self.sorted_rows.len() {
@@ -271,6 +350,10 @@ impl Operator for SortOperator {
         self.chunks.clear();
         self.sorted_rows.clear();
         self.sort_complete = false;
+        #[cfg(feature = "spill")]
+        {
+            self.spilled = None;
+        }
         self.output_position = 0;
         // The materialized chunks went; the grant goes with them.
         self.memory.clear();
@@ -278,6 +361,11 @@ impl Operator for SortOperator {
 
     fn name(&self) -> &'static str {
         "Sort"
+    }
+
+    #[cfg(feature = "spill")]
+    fn profile_note(&self) -> Option<String> {
+        self.spilled.as_ref()?.note()
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {

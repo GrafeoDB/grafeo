@@ -60,7 +60,7 @@ tests:
       count: 5
 
   # ---------------------------------------------------------------------------
-  # Multiple root fields (only first root field processed)
+  # Multiple root fields
   # ---------------------------------------------------------------------------
 
   - name: multiple_root_fields

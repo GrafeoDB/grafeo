@@ -21,6 +21,13 @@
 use grafeo_common::types::{EpochId, Timestamp, Value, ZonedDatetime};
 use grafeo_engine::{Config, GrafeoDB, HistoryRetention, TimePoint};
 
+/// The rows are what this test reads, not the query timeout: a slow coverage
+/// build over the many-row case must not turn it into a test of the 30s
+/// default, while a far slower plan still fails the test by name well inside
+/// the job's own limit. Gated to its one user, the reopen test.
+#[cfg(all(feature = "grafeo-file", feature = "wal"))]
+const SLOW_BUILD: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Inserts a person named `name` in a statement of its own (one commit),
 /// then waits a few milliseconds so the next commit takes a later time.
 fn insert(db: &GrafeoDB, name: &str) -> (EpochId, Timestamp) {
@@ -720,6 +727,310 @@ fn a_reopen_keeps_the_history() {
     }
     let (next, _) = insert(&db, "Mia");
     assert!(next > times[2].0, "the epochs continue");
+    db.close().unwrap();
+}
+
+/// The `n` nodes `P` and the edge `R` from each to itself: each query with
+/// its answer as of the epoch before every value changed (one node also
+/// lost its label and one was deleted), and its answer now.
+#[cfg(all(feature = "grafeo-file", feature = "wal"))]
+fn older_and_newest(n: i64) -> Vec<(String, Value, Value)> {
+    // A filter, whether it met every row then, and whether it does now.
+    let filters = [
+        ("p.n = 100", true, false),
+        ("p.n + 0 = 100", true, false),
+        ("p.n IN [100, 101]", true, false),
+        ("p.n > 50", true, false),
+        ("p.n < 50", false, true),
+        ("p.n <> 1", true, false),
+        ("p.s = 'zz'", true, false),
+        ("p.s IN ['zz', 'zy']", true, false),
+        ("p.s STARTS WITH 'z'", true, false),
+        ("p.s <> 'a'", true, false),
+        ("p.s IS NULL", false, false),
+        ("p.b = true", true, false),
+        ("p.f = 1.5", true, false),
+        // Removed since, added since, a text since then a number.
+        ("p.x = 5", true, false),
+        ("p.x IS NULL", false, true),
+        ("p.y = 7", false, true),
+        ("p.y IS NULL", true, false),
+        ("p.m = 'text'", true, false),
+        ("p.m > 5", false, true),
+        // A float since then an integer.
+        ("p.w = 1.5", true, false),
+        ("p.w IN [1.5, 7]", true, false),
+        ("p.w = 1", false, true),
+    ];
+    let count = |all: bool, rows: i64| Value::Int64(if all { rows } else { 0 });
+    let mut cases = Vec::new();
+    for (filter, then, now) in filters {
+        for (pattern, rows_now) in [("(p:P)", n - 2), ("()-[p:R]->()", n - 1)] {
+            cases.push((
+                format!("MATCH {pattern} WHERE {filter} RETURN count(*)"),
+                count(then, n),
+                count(now, rows_now),
+            ));
+        }
+    }
+    for (query, then, now) in [
+        (
+            "MATCH (p:P) RETURN min(p.n)",
+            Value::Int64(100),
+            Value::Int64(1),
+        ),
+        (
+            "MATCH (p:P) RETURN max(p.s)",
+            Value::from("zz"),
+            Value::from("a"),
+        ),
+        (
+            "MATCH (p:P) RETURN p.n ORDER BY p.n DESC LIMIT 1",
+            Value::Int64(100),
+            Value::Int64(1),
+        ),
+        (
+            "MATCH (p:P), (q:P {i: 3}) WHERE p.s = q.s AND p.n = q.n RETURN count(*)",
+            Value::Int64(n),
+            Value::Int64(n - 2),
+        ),
+    ] {
+        cases.push((query.to_string(), then, now));
+    }
+    cases
+}
+
+/// A filter as of an older version finds the rows of then after a reopen,
+/// too: on nodes and edges, with a few rows and with more than one vector,
+/// with and without a property index, on a property since removed or of
+/// another type, and again after a write, a second reopen and a compact.
+#[cfg(all(feature = "grafeo-file", feature = "wal"))]
+#[test]
+fn filters_of_an_older_version_read_alike_after_a_reopen() {
+    for (n, indexed) in [(3, false), (3, true), (2_100, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filters.grafeo");
+        let mut db = GrafeoDB::with_config(
+            Config::persistent(&path)
+                .with_history_retention(HistoryRetention::Forever)
+                .with_query_timeout(SLOW_BUILD),
+        )
+        .unwrap();
+        if indexed {
+            db.create_property_index("n").unwrap();
+        }
+        let values = "n: 100, s: 'zz', b: true, f: 1.5, x: 5, m: 'text', w: 1.5";
+        db.execute(&format!(
+            "UNWIND range(1, {n}) AS i INSERT (p:P {{i: i, {values}}})"
+        ))
+        .unwrap();
+        db.execute(&format!("MATCH (p:P) INSERT (p)-[:R {{{values}}}]->(p)"))
+            .unwrap();
+        let then = db.current_epoch();
+        for pattern in ["(p:P)", "()-[p:R]->()"] {
+            db.execute(&format!(
+                "MATCH {pattern} SET p.n = 1, p.s = 'a', p.b = false, p.f = 0.5, p.y = 7, p.m = 9, p.w = 1 REMOVE p.x"
+            ))
+            .unwrap();
+        }
+        db.execute("MATCH (p:P {i: 1}) REMOVE p:P").unwrap();
+        db.execute("MATCH (p:P {i: 2}) DETACH DELETE p").unwrap();
+
+        let cases = older_and_newest(n);
+        let check = |db: &GrafeoDB, stage: &str| {
+            // Once with many rows: a debug build takes long over them.
+            if n > 3 && stage != "reopened" {
+                return;
+            }
+            let wrong: Vec<String> = cases
+                .iter()
+                .flat_map(|(query, older, newest)| {
+                    let then = db.execute_at_epoch(query, then).unwrap().rows()[0][0].clone();
+                    let now = db.execute(query).unwrap().rows()[0][0].clone();
+                    [("then", then, older), ("now", now, newest)]
+                        .into_iter()
+                        .filter(|(_, found, expected)| found != *expected)
+                        .map(|(when, found, expected)| {
+                            format!("{when}: {query}: {found:?}, not {expected:?}")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{n} nodes, index {indexed}, {stage}:\n{}",
+                wrong.join("\n")
+            );
+        };
+        check(&db, "before the reopen");
+        db.close().unwrap();
+        // The many-row queries run only at this stage (check returns early for
+        // the others), on a reopened database, so the timeout has to be set on
+        // this open: it is not stored in the file. Retention still comes from
+        // the file, as it would with GrafeoDB::open.
+        db = GrafeoDB::with_config(Config::persistent(&path).with_query_timeout(SLOW_BUILD))
+            .unwrap();
+        check(&db, "reopened");
+        // Writes to both columns' groups, of no row the queries count.
+        db.execute("INSERT (:Q {n: 1, s: 'a', x: 6, m: 9})-[:S {n: 1, s: 'a'}]->(:Q)")
+            .unwrap();
+        check(&db, "reopened, then written");
+        db.close().unwrap();
+        db = GrafeoDB::open(&path).unwrap();
+        check(&db, "reopened twice");
+        db.compact().unwrap();
+        check(&db, "compacted");
+        db.close().unwrap();
+        db = GrafeoDB::open(&path).unwrap();
+        check(&db, "compacted, then reopened");
+        db.close().unwrap();
+    }
+}
+
+/// Values that all went and came back as another type: a lookup of an old
+/// one finds it, as of the older version and in a transaction that began
+/// before, without a reopen too.
+#[test]
+fn an_older_value_of_another_type_is_found_after_every_row_lost_its_value() {
+    let cases: [(&str, &str, &[&str]); 4] = [
+        (
+            "'text'",
+            "9",
+            &[
+                "p.m = 'text'",
+                "p.m IN ['text', 'b']",
+                "p.m STARTS WITH 't'",
+            ],
+        ),
+        ("1.5", "1", &["p.m = 1.5", "p.m IN [1.5, 7]"]),
+        ("9", "'a'", &["p.m = 9", "p.m IN [9, 10]"]),
+        ("true", "1", &["p.m = true"]),
+    ];
+    // Alone, and beside a list, which orders against none of the values.
+    for ((older, newer, filters), beside_a_list) in cases
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+    {
+        let db = keeping(HistoryRetention::Forever);
+        db.execute(&format!(
+            "UNWIND range(1, 5) AS i INSERT (:P {{i: i, m: {older}}})"
+        ))
+        .unwrap();
+        if beside_a_list {
+            db.execute("INSERT (:Other {m: [1]})").unwrap();
+        }
+        let then = db.current_epoch();
+        let mut reader = db.session();
+        reader.begin_transaction().unwrap();
+        db.execute("MATCH (p) REMOVE p.m").unwrap();
+        db.execute(&format!("MATCH (p:P) SET p.m = {newer}"))
+            .unwrap();
+        for filter in filters {
+            let query = format!("MATCH (p:P) WHERE {filter} RETURN count(*)");
+            assert_eq!(count(&db.execute(&query).unwrap()), 0, "now: {query}");
+            assert_eq!(
+                count(&db.execute_at_epoch(&query, then).unwrap()),
+                5,
+                "{older}, then {newer}, as of then: {query}"
+            );
+            assert_eq!(
+                count(&reader.execute(&query).unwrap()),
+                5,
+                "{older}, then {newer}, in the older transaction: {query}"
+            );
+        }
+        reader.rollback().unwrap();
+    }
+}
+
+/// A transaction reads the values of its snapshot when another one removes
+/// them all and sets another type, without history kept: a delete behind a
+/// `NOT EXISTS` over them deletes nothing. With and without a property index,
+/// from texts to numbers and back, and when the other change is rolled back.
+#[test]
+fn a_change_of_type_elsewhere_deletes_nothing_in_an_open_transaction() {
+    for (older, newer) in [("'text'", "7"), ("7", "'text'"), ("1.5", "1")] {
+        for indexed in [false, true] {
+            for commits in [true, false] {
+                let what = format!("{older}, then {newer}, index {indexed}, commit {commits}");
+                let db = GrafeoDB::new_in_memory();
+                if indexed {
+                    db.create_property_index("m").unwrap();
+                }
+                db.execute(&format!(
+                    "UNWIND range(1, 5) AS i INSERT (:P {{i: i, m: {older}}}), (:Q {{i: i}})"
+                ))
+                .unwrap();
+                let mut reader = db.session();
+                reader.begin_transaction().unwrap();
+                let mut writer = db.session();
+                writer.begin_transaction().unwrap();
+                writer.execute("MATCH (p:P) REMOVE p.m").unwrap();
+                writer
+                    .execute(&format!("MATCH (p:P) SET p.m = {newer}"))
+                    .unwrap();
+                if commits {
+                    writer.commit().unwrap();
+                } else {
+                    writer.rollback().unwrap();
+                }
+
+                let find = format!("MATCH (p:P) WHERE p.m = {older} RETURN count(*)");
+                assert_eq!(count(&reader.execute(&find).unwrap()), 5, "{what}");
+                reader
+                    .execute(&format!(
+                        "MATCH (q:Q) WHERE NOT EXISTS {{ MATCH (p:P) WHERE p.m = {older} }} DELETE q"
+                    ))
+                    .unwrap();
+                reader.commit().unwrap();
+                let left = db.execute("MATCH (q:Q) RETURN count(*)").unwrap();
+                assert_eq!(count(&left), 5, "{what}: no node is deleted");
+                let now = count(&db.execute(&find).unwrap());
+                assert_eq!(now, if commits { 0 } else { 5 }, "{what}: now");
+            }
+        }
+    }
+}
+
+/// SQL/PGQ's `=` raises across kinds, so a lookup may stand in for the
+/// comparison only where every value is of one kind: as of a version whose
+/// values were texts it raises after a reopen as before, and now it answers.
+#[cfg(all(feature = "grafeo-file", feature = "wal", feature = "sql-pgq"))]
+#[test]
+fn an_older_value_of_another_kind_raises_in_sql_after_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kinds.grafeo");
+    let db = GrafeoDB::with_config(
+        Config::persistent(&path).with_history_retention(HistoryRetention::Forever),
+    )
+    .unwrap();
+    db.execute("UNWIND range(1, 5) AS i INSERT (:P {i: i, m: 'text'})")
+        .unwrap();
+    db.execute("MATCH (a:P), (b:P) INSERT (a)-[:R]->(b)")
+        .unwrap();
+    let then = db.current_epoch();
+    db.execute("MATCH (p:P) SET p.m = 9").unwrap();
+    let check = |db: &GrafeoDB, stage: &str| {
+        for pattern in ["(b:P)", "(a:P {i: 1})-[:R]->(b)", "(a:P)-[:R]->(b:P)"] {
+            let query = format!(
+                "SELECT * FROM GRAPH_TABLE (MATCH {pattern} WHERE b.m = 9 COLUMNS (b.i AS i))"
+            );
+            let session = db.session();
+            assert!(session.execute_sql(&query).is_ok(), "{stage}, now: {query}");
+            session.set_viewing_epoch(then);
+            let error = session
+                .execute_sql(&query)
+                .expect_err(&format!("{stage}, then: {query}"));
+            assert!(
+                error.to_string().contains("not comparable"),
+                "{stage}: {error}"
+            );
+        }
+    };
+    check(&db, "before the reopen");
+    db.close().unwrap();
+    let db = GrafeoDB::open(&path).unwrap();
+    check(&db, "reopened");
     db.close().unwrap();
 }
 

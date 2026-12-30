@@ -1,0 +1,82 @@
+# inf, infinity and nan are names like any other (#879).
+# Reported by weeksie in #879.
+
+meta:
+  language: cypher
+  model: lpg
+  requires: [cypher]
+  section: regression
+  title: "Names that read as a number"
+  dataset: empty
+
+tests:
+
+  - name: nodes_under_the_name_inf
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (inf:Person) RETURN inf AS node"
+    expect:
+      values: |
+        | node |
+        | (:Person {name: 'Alix', age: 30}) |
+        | (:Person {name: 'Gus', age: 40}) |
+
+  - name: nodes_under_the_name_infinity
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (infinity:Person) RETURN infinity AS node"
+    expect:
+      values: |
+        | node |
+        | (:Person {name: 'Alix', age: 30}) |
+        | (:Person {name: 'Gus', age: 40}) |
+
+  - name: nodes_under_the_name_nan
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (nan:Person) RETURN nan AS node"
+    expect:
+      values: |
+        | node |
+        | (:Person {name: 'Alix', age: 30}) |
+        | (:Person {name: 'Gus', age: 40}) |
+
+  - name: property_of_a_node_of_that_name
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    query: "MATCH (inf:Person) RETURN inf.name AS name"
+    expect:
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: delete_of_a_node_of_that_name
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (nan:Person) WHERE nan.age > 30 DETACH DELETE nan"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Alix]
+
+  - name: delete_after_a_condition_on_a_value_of_that_name
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (p:Person) WITH p, p.age AS inf WHERE inf < 35 DETACH DELETE p"
+      - "MATCH (z:Person) RETURN z.name AS name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: set_to_a_value_of_that_name
+    setup_gql:
+      - "INSERT (:Person {name: 'Alix', age: 30})-[:KNOWS]->(:Person {name: 'Gus', age: 40})"
+    statements:
+      - "MATCH (p:Person) WITH p, p.age AS inf SET p.seen = inf"
+      - "MATCH (z:Person) RETURN z.name AS name, z.seen AS seen"
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Gus, 40]

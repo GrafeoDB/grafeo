@@ -291,9 +291,6 @@ tests:
   # [17] Fail on merging node with null property
   # TCK: SemanticError at runtime: MergeReadOwnWrites
   - name: s17_fail_on_merging_node_with_null_property
-    xfail:
-      spec: "openCypher TCK 2024.3 Merge1: [17] Fail on merging node with null property"
-      issue: "#797"
     query: |
       MERGE ({num: null})
     expect:

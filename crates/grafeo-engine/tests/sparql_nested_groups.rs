@@ -269,3 +269,89 @@ fn an_update_reads_a_nested_group_as_a_query_does() {
         assert_eq!(rows_of(&session, query).unwrap(), want, "{name}");
     }
 }
+
+/// A value bound from outside changes nothing in which group a FILTER reads.
+#[test]
+fn a_filter_reads_its_own_group_with_parameters() {
+    let db = holding(DATA);
+    let query = "SELECT ?x ?y WHERE { { VALUES ?y { 1 } FILTER(!BOUND(?x)) } VALUES ?x { 2 3 } FILTER(?x = ?k) }";
+    let given = [("k".to_string(), Value::from(2))].into();
+    let result = db
+        .session()
+        .execute_sparql_with_params(query, given)
+        .unwrap();
+    let rows: Vec<Vec<String>> = result
+        .rows()
+        .iter()
+        .map(|row| row.iter().map(cell).collect())
+        .collect();
+    assert_eq!(rows, [["2", "1"]]);
+}
+
+/// Chains and chains with an OPTIONAL in the middle, from one pattern to more than a small plan
+/// has: the join planning asks what a subtree binds, or reads it from sets it built.
+#[test]
+fn a_chain_of_any_length_joins_on_what_both_sides_bind() {
+    let data: Vec<String> = (0..14).map(|i| format!(":n{i} :r :n{}", i + 1)).collect();
+    let db = holding(&format!(
+        "PREFIX : <urn:> INSERT DATA {{ {} }}",
+        data.join(" . ")
+    ));
+    for length in 1..=12 {
+        let hops: Vec<String> = (0..length)
+            .map(|i| format!("?v{i} :r ?v{}", i + 1))
+            .collect();
+        let rows = |pattern: &str| {
+            let query = format!("PREFIX : <urn:> SELECT ?v0 ?v{length} WHERE {{ {pattern} }}");
+            rows_of(&db.session(), &query).unwrap().len()
+        };
+        assert_eq!(rows(&hops.join(" . ")), 15 - length, "{length} patterns");
+        // One pattern left out by the OPTIONAL: every start gives a row.
+        let optional = format!("?v0 :r ?w OPTIONAL {{ {} }}", hops.join(" . "));
+        assert_eq!(rows(&optional), 14, "{length} patterns in an OPTIONAL");
+    }
+}
+
+/// Where a FILTER over subqueries and unions is asked: on one side of a join, which always binds what it
+/// reads, above the join when no side does, and never below a sub-SELECT that keeps the variable
+/// to itself.
+#[test]
+fn a_filter_goes_only_below_a_sub_select_that_binds_its_variable() {
+    let db = holding(DATA);
+    let always = "{ SELECT ?s ?x WHERE { ?s :q ?x } }";
+    let maybe = "{ SELECT ?s ?x WHERE { ?s :t :k OPTIONAL { ?s :p ?x } } }";
+    let hidden = "{ SELECT ?s WHERE { ?s :q ?x } }";
+    let counted = "{ SELECT ?s (COUNT(?o) AS ?x) WHERE { ?s :p ?o } GROUP BY ?s }";
+    // Its first row, a branch of a union, leaves the variable out.
+    let later = "VALUES ?x { UNDEF 1 }";
+    // The operator above each filter, from the top of the plan.
+    for (pattern, above) in [
+        (format!("{always} {always}"), vec!["Project"]),
+        (format!("{always} {maybe}"), vec!["Project"]),
+        (format!("{maybe} {always}"), vec!["Project"]),
+        (format!("{maybe} {maybe}"), vec![""]),
+        (format!("{always} OPTIONAL {always}"), vec!["Project"]),
+        (format!("{always} OPTIONAL {maybe}"), vec!["Project"]),
+        (format!("{maybe} OPTIONAL {always}"), vec![""]),
+        (hidden.to_string(), vec![""]),
+        (format!("{counted} {hidden}"), vec!["Project"]),
+        (format!("VALUES ?x {{ 1 UNDEF }} {later}"), vec![""]),
+        (
+            format!("VALUES ?x {{ 1 UNDEF }} OPTIONAL {{ {later} }}"),
+            vec![""],
+        ),
+    ] {
+        let query =
+            format!("EXPLAIN PREFIX : <urn:> SELECT * WHERE {{ {pattern} FILTER(BOUND(?x)) }}");
+        let plan = rows_in_order(&db.session(), &query).unwrap().join("\n");
+        let lines: Vec<&str> = plan.lines().map(str::trim_start).collect();
+        let found: Vec<&str> = (0..lines.len())
+            .filter(|&at| lines[at].starts_with("Filter"))
+            .map(|at| match at {
+                0 => "",
+                _ => lines[at - 1].split(' ').next().unwrap_or(""),
+            })
+            .collect();
+        assert_eq!(found, above, "{pattern}\n{plan}");
+    }
+}

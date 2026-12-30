@@ -114,8 +114,6 @@ enum ApplyState {
         /// The column types of the inner chunks of these rows.
         inner_types: ColumnTypes,
     },
-    /// All outer input exhausted.
-    Done,
 }
 
 impl ApplyOperator {
@@ -327,10 +325,9 @@ impl Operator for ApplyOperator {
                             inner_types: ColumnTypes::default(),
                         };
                     }
-                    None => {
-                        self.state = ApplyState::Done;
-                        return Ok(None);
-                    }
+                    // Asked again, it asks the outer input again: as a step
+                    // (see `Steps`) it may have more rows by then.
+                    None => return Ok(None),
                 },
                 ApplyState::Processing {
                     outer_chunk,
@@ -482,7 +479,6 @@ impl Operator for ApplyOperator {
                     // Move to next outer chunk
                     self.state = ApplyState::Init;
                 }
-                ApplyState::Done => return Ok(None),
             }
         }
     }

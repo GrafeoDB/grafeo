@@ -40,7 +40,7 @@ pub use hlc::{HlcClock, HlcTimestamp};
 pub use id::{EdgeId, EdgeTypeId, EpochId, IndexId, LabelId, NodeId, PropertyKeyId, TransactionId};
 pub use logical_type::LogicalType;
 pub use point::{Crs, EARTH_RADIUS_METRES, Point, PointError};
-pub use property_map::PropertyMap;
+pub use property_map::{PropertyMap, map_of_entries, sort_entries};
 pub use property_type::{PropertyDataType, PropertyTypeTooDeep, exact_float};
 pub use rdf_order::{SparqlOrderKey, sparql_order};
 pub use read_view::ReadView;
@@ -52,9 +52,14 @@ pub use timestamp::Timestamp;
 pub use validity::ValidityTs;
 pub use value::{
     HashableValue, NumberTextError, OrderableValue, OrderedFloat64, PropertyKey, Value,
+    counts_by_replica,
 };
 pub use value_type::ValueType;
 pub use zoned_datetime::ZonedDatetime;
+
+/// What a plan has where a query says `*`: all variables, all properties or a whole map. The control
+/// character keeps it apart from any name a person writes.
+pub const STAR: &str = "*\u{1}";
 
 // Re-export ArcStr so downstream crates don't need a direct arcstr dependency.
 pub use arcstr::ArcStr;

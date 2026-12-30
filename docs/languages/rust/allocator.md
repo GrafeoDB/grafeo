@@ -21,7 +21,7 @@ allocator.
 ```toml
 [dependencies]
 grafeo = "0.6"
-mimalloc = "0.1"
+mimalloc = "3"
 ```
 
 ```rust
@@ -38,7 +38,7 @@ jemalloc builds on Linux and macOS, not with the MSVC toolchain on Windows, so d
 grafeo = "0.6"
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 ```
 
 ```rust

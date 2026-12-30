@@ -1,0 +1,357 @@
+# A condition inside a pattern reads the row of the outer query, also when the pattern stands behind a
+# comma, and when the outer row's node is named again later in the same MATCH.
+
+meta:
+  language: gql
+  model: lpg
+  title: Conditions on the outer row
+  dataset: pied_piper
+
+tests:
+
+  - name: behind_a_comma_part_of_two_edges
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_part_of_two_edges_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_part_of_two_edges_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[k WHERE d.age IS NULL]->()-[]->()){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_part_of_two_edges_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[k WHERE d.age IS NULL]->()-[]->()){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_part_of_two_edges_once
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_part_of_two_edges_once_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_part_of_two_edges_once_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[k WHERE d.age IS NULL]->()-[]->()){1} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_part_of_two_edges_once_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[k WHERE d.age IS NULL]->()-[]->()){1} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_second_edge
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[]->()-[k WHERE d.name = 'Dinesh']->()){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_second_edge_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[]->()-[k WHERE d.name = 'Dinesh']->()){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_second_edge_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[]->()-[k WHERE d.age IS NULL]->()){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_second_edge_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[]->()-[k WHERE d.age IS NULL]->()){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_where_of_the_part
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[]->()-[]->() WHERE d.name = 'Dinesh'){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_where_of_the_part_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[]->()-[]->() WHERE d.name = 'Dinesh'){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_where_of_the_part_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[]->()-[]->() WHERE d.age IS NULL){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_where_of_the_part_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[]->()-[]->() WHERE d.age IS NULL){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_repeated_edge_in_the_part
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->{1,2}()){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_repeated_edge_in_the_part_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->{1,2}()){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_repeated_edge_in_the_part_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), () (()-[k WHERE d.age IS NULL]->{1,2}()){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_repeated_edge_in_the_part_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), () (()-[k WHERE d.age IS NULL]->{1,2}()){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_trail
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), TRAIL () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_trail_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), TRAIL () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_trail_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), TRAIL () (()-[k WHERE d.age IS NULL]->()-[]->()){1,2} (c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_trail_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), TRAIL () (()-[k WHERE d.age IS NULL]->()-[]->()){1,2} (c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_union
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), ((x WHERE d.name = 'Dinesh')-[]->(c) | (x WHERE d.name = 'Dinesh')<-[]-(c)) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_union_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), ((x WHERE d.name = 'Dinesh')-[]->(c) | (x WHERE d.name = 'Dinesh')<-[]-(c)) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_union_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), ((x WHERE d.age IS NULL)-[]->(c) | (x WHERE d.age IS NULL)<-[]-(c)) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_union_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), ((x WHERE d.age IS NULL)-[]->(c) | (x WHERE d.age IS NULL)<-[]-(c)) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_plain_path
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), ()-[k WHERE d.name = 'Dinesh']->()-[]->(c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_plain_path_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), ()-[k WHERE d.name = 'Dinesh']->()-[]->(c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_plain_path_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c), ()-[k WHERE d.age IS NULL]->()-[]->(c) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_plain_path_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c), ()-[k WHERE d.age IS NULL]->()-[]->(c) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_node_again_where_of_the_part
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c) (()-[]->() WHERE d.name = 'Dinesh'){1,2} (), (d) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: the_node_again_where_of_the_part_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c) (()-[]->() WHERE d.name = 'Dinesh'){1,2} (), (d) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: the_node_again_where_of_the_part_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c) (()-[]->() WHERE d.age IS NULL){1,2} (), (d) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_node_again_where_of_the_part_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c) (()-[]->() WHERE d.age IS NULL){1,2} (), (d) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_node_again_where_of_the_edge
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c) (()-[k WHERE d.name = 'Dinesh']->()){1,2} (), (d) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: the_node_again_where_of_the_edge_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c) (()-[k WHERE d.name = 'Dinesh']->()){1,2} (), (d) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: the_node_again_where_of_the_edge_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c) (()-[k WHERE d.age IS NULL]->()){1,2} (), (d) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_node_again_where_of_the_edge_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c) (()-[k WHERE d.age IS NULL]->()){1,2} (), (d) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_node_again_where_of_the_node
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c) ((x WHERE d.name = 'Dinesh')-[]->()){1,2} (), (d) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: the_node_again_where_of_the_node_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c) ((x WHERE d.name = 'Dinesh')-[]->()){1,2} (), (d) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: the_node_again_where_of_the_node_null
+    query: "MATCH (d:Person) WHERE EXISTS { MATCH (c) ((x WHERE d.age IS NULL)-[]->()){1,2} (), (d) } RETURN d.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: the_node_again_where_of_the_node_null_before_a_delete
+    statements:
+      - "MATCH (d:Person) WHERE NOT EXISTS { MATCH (c) ((x WHERE d.age IS NULL)-[]->()){1,2} (), (d) } DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: behind_a_comma_in_a_count
+    query: "MATCH (d:Person) WHERE COUNT { MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1,2} (c) } > 0 RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_in_a_value
+    query: "MATCH (d:Person) LET n = VALUE { MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1,2} (c) RETURN count(*) AS n } FILTER n > 0 RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_in_an_optional_match
+    query: "MATCH (d:Person) OPTIONAL MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1,2} (c) WITH d, count(c) AS n FILTER n > 0 RETURN d.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_in_an_optional_match_before_a_delete
+    statements:
+      - "MATCH (d:Person) OPTIONAL MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->()-[]->()){1,2} (c) WITH d, count(c) AS n FILTER n = 0 DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: behind_a_comma_a_repeated_edge_in_an_optional_match_before_a_delete
+    statements:
+      - "MATCH (d:Person) OPTIONAL MATCH (c), () (()-[k WHERE d.name = 'Dinesh']->{1,2}()){1,2} (c) WITH d, count(c) AS n FILTER n = 0 DETACH DELETE d"
+      - "MATCH (p:Person) RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: the_node_again_is_refused_when_only_this_match_binds_it
+    query: "MATCH (c) (()-[]->() WHERE d.name = 'Dinesh'){1,2} (), (d) RETURN count(*) AS n"
+    expect:
+      error: "GRAFEO-Q004"

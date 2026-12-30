@@ -596,11 +596,16 @@ func tableRows(table string) [][]string {
 	return rows
 }
 
-// isTemporal reports whether the binding gave value for a temporal.
+// isTemporal reports whether the binding gave value for a temporal: one of its types, or
+// the engine's tag for one those cannot hold (an offset with seconds).
 func isTemporal(value any) bool {
-	switch value.(type) {
+	switch v := value.(type) {
 	case time.Time, grafeo.Date, grafeo.Time, grafeo.Duration:
 		return true
+	case map[string]any:
+		_, isTime := v["$time"]
+		_, isZoned := v["$zoned_datetime"]
+		return len(v) == 1 && (isTime || isZoned)
 	}
 	return false
 }
@@ -608,6 +613,9 @@ func isTemporal(value any) bool {
 // temporalsAsText is value with each temporal in it written as its Cypher toString(), the
 // engine's own text: how a `values_dialect: tck` file compares temporals.
 func temporalsAsText(db *grafeo.Database, value any) (any, error) {
+	if isTemporal(value) {
+		return temporalAsText(db, value)
+	}
 	switch v := value.(type) {
 	case []any:
 		out := make([]any, len(v))
@@ -630,9 +638,10 @@ func temporalsAsText(db *grafeo.Database, value any) (any, error) {
 		}
 		return out, nil
 	}
-	if !isTemporal(value) {
-		return value, nil
-	}
+	return value, nil
+}
+
+func temporalAsText(db *grafeo.Database, value any) (any, error) {
 	// Cypher, as the gtests' text is openCypher's; GQL writes temporals in its own way.
 	params, err := json.Marshal(map[string]any{"v": cypherParam(value)})
 	if err != nil {

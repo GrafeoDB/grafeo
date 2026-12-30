@@ -588,7 +588,9 @@ impl BufferManager {
                 })
                 .collect();
             // Highest priority first: graph storage > active txn > index > query cache.
-            out.sort_by_key(|c| std::cmp::Reverse(c.eviction_priority()));
+            crate::utils::sorting::sort_rarely_by(&mut out, |a, b| {
+                b.eviction_priority().cmp(&a.eviction_priority())
+            });
             out
         };
 
@@ -728,7 +730,9 @@ impl BufferManager {
 
         // Sort consumers by priority (lowest first = evict first)
         let mut sorted: Vec<_> = consumers.iter().collect();
-        sorted.sort_by_key(|c| c.eviction_priority());
+        crate::utils::sorting::sort_rarely_by(&mut sorted, |a, b| {
+            a.eviction_priority().cmp(&b.eviction_priority())
+        });
 
         let mut total_freed = 0;
         for consumer in &sorted {

@@ -339,7 +339,7 @@ impl RdfOrder {
         };
         let found = leaf_variables(leaf)?;
         let mut found: Vec<&String> = found.iter().collect();
-        found.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut found, Ord::cmp);
         variables.extend(found.into_iter().map(|name| index(name)));
         Some(Costed { variables, cost })
     }
@@ -599,7 +599,7 @@ impl Split {
                 .iter()
                 .flat_map(|&i| variables[i].iter().cloned())
                 .collect();
-            names.sort();
+            names.sort_unstable();
             names.dedup();
             names
         };
@@ -636,14 +636,15 @@ impl Split {
                     .collect(),
                 input: Box::new(anchor),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             })),
-            columns: None,
+            columns: crate::query::plan::DistinctColumns::All,
         });
         let mut d_leaves = vec![(anchor_d, self.keep.clone())];
         d_leaves.extend(self.half_d.iter().map(|&i| take(i)));
         let mut d_names = names(&self.half_d);
         d_names.extend(self.keep.iter().cloned());
-        d_names.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut d_names, Ord::cmp);
         d_names.dedup();
         let half_d = (rebuild(d_leaves), d_names);
         let mut outer = vec![half_b];
@@ -805,7 +806,10 @@ fn four_cycle(
         .find(|&v| hang[v].contains(&order[0]))?;
     // b is the neighbour whose edge the order reaches first.
     let mut from_a = live(a);
-    from_a.sort_by_key(|edge| order.iter().position(|i| i == edge));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut from_a, |a, b| {
+        let at = |edge| order.iter().position(|i| i == edge);
+        at(a).cmp(&at(b))
+    });
     let (edge_ab, edge_ad) = (from_a[0], from_a[1]);
     let (b, d) = (other(edge_ab, a)?, other(edge_ad, a)?);
     let edge_bc = live(b).into_iter().find(|&edge| edge != edge_ab)?;
@@ -842,7 +846,9 @@ fn four_cycle(
                     .any(|&input| costed[input].variables.contains(&v))
         })
         .collect();
-    kept.sort_unstable_by_key(|&v| (v != a, v));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut kept, |x, y| {
+        (*x != a, x).cmp(&(*y != a, y))
+    });
     kept.dedup();
     let mut bound_d = fresh();
     for &v in &kept {
@@ -976,7 +982,7 @@ fn rebuild(leaves: Vec<(LogicalOperator, Vec<String>)>) -> LogicalOperator {
     let (mut chain, mut seen) = leaves.next().expect("a chain has an input");
     for (leaf, variables) in leaves {
         let mut shared: Vec<&String> = variables.iter().filter(|v| seen.contains(*v)).collect();
-        shared.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut shared, Ord::cmp);
         let conditions = shared
             .into_iter()
             .map(|name| JoinCondition {

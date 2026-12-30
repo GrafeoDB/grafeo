@@ -497,7 +497,12 @@ fn read_literal_value(s: &str) -> Result<(String, usize), String> {
 
 /// Reads the `digits` hexadecimal digits of the escape at byte `offset` and
 /// returns the character they spell.
-fn read_unicode_escape(
+///
+/// # Errors
+///
+/// Returns the reason when a digit is missing, or when they spell no Unicode
+/// scalar value (a surrogate, or a number above U+10FFFF).
+pub fn read_unicode_escape(
     chars: &mut impl Iterator<Item = (usize, char)>,
     digits: usize,
     offset: usize,
@@ -1148,7 +1153,7 @@ fn datetime_value(text: &str) -> Option<crate::types::Value> {
     if time.offset_seconds().is_some() {
         return None;
     }
-    Some(Value::Timestamp(Timestamp::from_date_time(date, time)))
+    Timestamp::checked_from_date_time(date, time).map(Value::Timestamp)
 }
 
 /// `value` as a literal's quoted lexical form, with its escapes.
@@ -1465,6 +1470,21 @@ mod tests {
         assert_eq!(lit.datatype(), Literal::XSD_STRING);
         assert!(lit.is_simple());
         assert!(!lit.is_lang_string());
+    }
+
+    /// XSD has no seconds in an offset: such a literal is ill-typed, with no
+    /// value.
+    #[test]
+    fn an_offset_with_seconds_is_no_xsd_value() {
+        let has_value = |text: &str, name: &str| {
+            Literal::typed(text, format!("http://www.w3.org/2001/XMLSchema#{name}"))
+                .native_value()
+                .is_some()
+        };
+        for (text, name) in [("12:34:56", "time"), ("2024-03-15T12:34:56", "dateTime")] {
+            assert!(has_value(&format!("{text}+02:05"), name), "{name}");
+            assert!(!has_value(&format!("{text}+02:05:59"), name), "{name}");
+        }
     }
 
     #[test]

@@ -34,7 +34,7 @@ use super::bitset::Bitset;
 use super::residency::{ChunkRef, Missing, PartKind};
 use super::section::Bounds;
 use super::slots::GroupRows;
-use super::updates::{Updates, VECTORS};
+use super::updates::{KeptByRow, Updates, VECTORS};
 use super::versions::VECTOR_ROWS;
 use crate::codec::column_chunk::{
     ColumnChunk, DictCursor, DictView, LazyPointView, PointView, StringZoneMap, ZoneMap,
@@ -88,6 +88,18 @@ impl Data {
             _ => return false,
         }
         true
+    }
+
+    /// Whether [`put`](Self::put) takes `value` as it is typed.
+    fn takes(&self, value: &Value) -> bool {
+        matches!(
+            (self, value),
+            (Self::Int64(_), Value::Int64(_))
+                | (Self::Float64(_), Value::Float64(_))
+                | (Self::Bool(_), Value::Bool(_))
+                | (Self::String(_), Value::String(_))
+                | (Self::Values(_), _)
+        )
     }
 
     /// The value at `row`, which the column holds.
@@ -181,6 +193,44 @@ impl Data {
             Self::Bool(bits) => bits.heap_bytes(),
             Self::String(values) => values.heap_bytes(),
             Self::Values(values) => values.heap_bytes(),
+        }
+    }
+}
+
+/// The numbers of a hot column without update chains ([`Column::numbers`]), with the rows that
+/// hold one: a range tests them in place and makes a [`Value`] only of a row in range.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Numbers<'a> {
+    Int64(&'a Bitset, &'a GroupRows<i64>),
+    Float64(&'a Bitset, &'a GroupRows<f64>),
+}
+
+impl Numbers<'_> {
+    /// Whether the value at `row` lies in `range`: `false` for a row without one, `None` where a
+    /// bound gives it no order (a NaN), which the range's own test answers.
+    #[inline]
+    pub(super) fn in_range(
+        self,
+        row: usize,
+        range: &crate::graph::traits::NumberRange,
+    ) -> Option<bool> {
+        use crate::graph::traits::Number;
+        Some(match self {
+            Self::Int64(present, values) => {
+                present.get(row) && range.holds(Number::Int64(*values.at(row)))?
+            }
+            Self::Float64(present, values) => {
+                present.get(row) && range.holds(Number::Float64(*values.at(row)))?
+            }
+        })
+    }
+
+    /// The value at `row`, which holds one.
+    #[inline]
+    pub(super) fn value(self, row: usize) -> Value {
+        match self {
+            Self::Int64(_, values) => Value::Int64(*values.at(row)),
+            Self::Float64(_, values) => Value::Float64(*values.at(row)),
         }
     }
 }
@@ -420,6 +470,34 @@ impl Bound {
                 max: max.filter(|&witness| witness != row),
             },
             Self::Empty | Self::Any => self,
+        }
+    }
+
+    /// `self` over `data` with `value` covered too, which only a kept version
+    /// holds: no row names it, so a side it lies beyond, or does not order
+    /// against, goes stale, and both do for one of another type than `data`
+    /// (see [`HotRows::may_keep_another_type`]).
+    fn covering_kept(self, data: &Data, value: &Value) -> Self {
+        use std::cmp::Ordering;
+
+        let side = |witness: Option<usize>, beyond: Ordering| {
+            witness.filter(|&row| {
+                data.takes(value)
+                    && data
+                        .with_value(row, |live| super::read::compare_for_range(value, live))
+                        .is_some_and(|order| order != beyond)
+            })
+        };
+        match self {
+            Self::Any => self,
+            Self::Empty => Self::Range {
+                min: None,
+                max: None,
+            },
+            Self::Range { min, max } => Self::Range {
+                min: side(min, Ordering::Less),
+                max: side(max, Ordering::Greater),
+            },
         }
     }
 }
@@ -1214,6 +1292,21 @@ impl<'a> HotRows<'a> {
         self.0.get(row)
     }
 
+    /// Whether a version a reader may see may hold a value of another type than the column's
+    /// values. A column takes another type only once every row's value was taken out, which leaves
+    /// no side of its bound live, as a load of such a version does.
+    pub(super) fn may_keep_another_type(&self) -> bool {
+        !self.0.updates.is_empty()
+            && matches!(
+                self.0.bound,
+                Bound::Any
+                    | Bound::Range {
+                        min: None,
+                        max: None
+                    }
+            )
+    }
+
     /// Whether a value the column held in any version a reader may see may equal one of `sorted`,
     /// integers: one search of a long list, by the column's bounds.
     pub(super) fn might_hold_an_integer_of(&self, sorted: &[i64]) -> bool {
@@ -1884,6 +1977,21 @@ impl Column {
             .and_then(|offset| chunk.view().get_in(offset, dict)))
     }
 
+    /// The column's numbers to test a range on in place: a hot column of integers or of floats
+    /// with no update chain, so every reader reads each row's one value. `None` for any other
+    /// column, whose rows are read through [`value_at`](Self::value_at).
+    pub(super) fn numbers(&self) -> Option<Numbers<'_>> {
+        let hot = self.hot.get()?;
+        if !hot.updates.is_empty() {
+            return None;
+        }
+        match &hot.data {
+            Data::Int64(values) => Some(Numbers::Int64(&hot.present, values)),
+            Data::Float64(values) => Some(Numbers::Float64(&hot.present, values)),
+            Data::Bool(_) | Data::String(_) | Data::Values(_) => None,
+        }
+    }
+
     /// The update chains, `None` while the column is cold (it has none).
     fn updates(&self) -> Option<&Updates<Option<Value>>> {
         self.hot.get().map(|hot| &hot.updates)
@@ -2350,6 +2458,9 @@ fn column_of<'a>(
         hashbrown::hash_map::Entry::Vacant(entry) => (entry.insert(Column::for_value(value)), true),
     }
 }
+
+/// What the chains of one vector kept of its values, by key.
+pub(super) type KeptValues<'a> = Vec<(u32, KeptByRow<'a, Option<Value>>)>;
 
 /// The columns of a row group, by property key id.
 ///
@@ -3596,6 +3707,15 @@ impl Columns {
             .flat_map(move |updates| updates.kept_stamped(row))
     }
 
+    /// What the update chains kept of the vector of `row`, by key (see
+    /// [`Updates::by_row`]).
+    pub(super) fn kept_by_row(&self, row: usize, wanted: impl Fn(u64) -> bool) -> KeptValues<'_> {
+        self.by_key
+            .iter()
+            .filter_map(|(key, column)| Some((*key, column.updates()?.by_row(row, &wanted))))
+            .collect()
+    }
+
     /// Every value the update chains keep: its row, the stamp of the write over it, and the
     /// value before (`None`: the row had none).
     pub(super) fn stamped_kept(&self) -> impl Iterator<Item = (usize, u64, &Option<Value>)> + '_ {
@@ -3608,7 +3728,8 @@ impl Columns {
     /// Restores the update chains of key `key` a load reads from a file's
     /// history (see [`Updates::load`]), thawing its column: a column with
     /// chains is hot (Q9). A key with no value left in the rows (every row
-    /// had it removed last) gets an empty column to hold them.
+    /// had it removed last) gets an empty column to hold them. The bound,
+    /// so far of the live values, comes to cover the kept ones.
     pub(super) fn load_kept(
         &mut self,
         key: u32,
@@ -3620,6 +3741,12 @@ impl Columns {
         let (hot, before) = column
             .hot_counted()
             .map_err(|chunk| missing(table, group, key, chunk))?;
+        hot.bound = kept
+            .iter()
+            .filter_map(|(_, _, value)| value.as_ref())
+            .fold(hot.bound, |bound, value| {
+                bound.covering_kept(&hot.data, value)
+            });
         hot.updates.load(kept);
         self.counted.moved(before, counts_of_hot(hot));
         Ok(())

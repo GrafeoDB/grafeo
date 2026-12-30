@@ -706,7 +706,8 @@ fn one_of_each_kind() -> Vec<(&'static str, u8, Value)> {
 
 /// A column of one value of each kind against a one-sided bound of each kind: a row of another family
 /// is in the range by its kind's rank in GQL and never in Cypher; a row of the bound's family is in it
-/// as the filter compares the two. Both the read and the filter answer so, hot and reopened.
+/// as the filter compares the two. A list and a vector have no order, so neither is in a range of the
+/// other. Both the read and the filter answer so, hot and reopened.
 #[test]
 fn each_kind_against_each_one_sided_bound() {
     let kinds = one_of_each_kind();
@@ -745,6 +746,10 @@ fn each_kind_against_each_one_sided_bound() {
                         .filter(|(_, (family, rank, _))| {
                             family != bound_family
                                 && matches!(language, Language::Gql)
+                                && !matches!(
+                                    (*family, *bound_family),
+                                    ("list", "vector") | ("vector", "list")
+                                )
                                 && match op {
                                     "<" => rank < bound_rank,
                                     "<=" => rank <= bound_rank,

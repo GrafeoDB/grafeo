@@ -12,6 +12,8 @@
 //! | GraphQL | June 2018 spec | `graphql` | API query language |
 //! | SQL/PGQ | SQL:2023 (ISO 9075-16) | `sql-pgq` | SQL-native graph queries via GRAPH_TABLE |
 
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) mod float_words;
 pub mod keywords;
 pub mod limits;
 pub mod schema;

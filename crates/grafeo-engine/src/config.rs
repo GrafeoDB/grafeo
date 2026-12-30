@@ -1379,7 +1379,8 @@ impl Config {
     /// and whitespace included, the values passed as parameters not. A longer statement fails
     /// before it is read with `GRAFEO-Q002` naming the query length limit; pass large values
     /// as parameters instead. Default 16 MiB, the default most bytes of a property value, so
-    /// any value that can be stored fits as a literal. Per open, never stored; 0 fails
+    /// any value that can be stored fits as a literal. A GraphQL query must also fit with its
+    /// fragments and type conditions written out. Per open, never stored; 0 fails
     /// [`validate`](Self::validate).
     #[must_use]
     pub fn with_max_query_length(mut self, bytes: usize) -> Self {

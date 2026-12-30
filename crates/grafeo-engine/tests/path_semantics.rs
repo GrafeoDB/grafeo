@@ -375,6 +375,55 @@ fn different_edges_covers_the_edges_of_one_path() {
     );
 }
 
+/// The edges of a repeated pattern are edges of the graph pattern too, however
+/// many it has: each repetition written out gives the same number of rows.
+#[test]
+fn different_edges_covers_the_edges_of_a_repeated_pattern() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:N {k: 1}), (:N {k: 2}), (:N {k: 3}), (:N {k: 4})")
+        .unwrap();
+    // Every node to the next and to the one after it.
+    db.execute(
+        "MATCH (x:N), (y:N) WHERE (y.k - x.k + 4) % 4 IN [1, 2] INSERT (x)-[:R {w: x.k + y.k}]->(y)",
+    )
+    .unwrap();
+    let different = |pattern: &str| {
+        count(db.execute(&format!("MATCH DIFFERENT EDGES {pattern} RETURN count(*)")))
+    };
+    let two = "(d)-[e1:R]->()-[f1:R]->(c)";
+    let four = "(d)-[e1:R]->()-[f1:R]->()-[e2:R]->()-[f2:R]->(c)";
+    for (repeated, written_out, matches) in [
+        ("((d)-[e:R]->(b)-[f:R]->(c)){1,1}", vec![two], 16),
+        ("((d)-[e:R]->(b)-[f:R]->(c)){2}", vec![four], 40),
+        ("((d)-[:R]->(b)-[:R]->(c)){2}", vec![four], 40),
+        ("((d)-[e:R]->(b)-[f:R]->(c)){1,2}", vec![two, four], 56),
+        // One edge, repeated.
+        ("((d)-[e:R]->(b)){2}", vec![two], 16),
+    ] {
+        let written: i64 = written_out.iter().map(|pattern| different(pattern)).sum();
+        assert_eq!(written, matches, "{written_out:?}");
+        assert_eq!(different(repeated), matches, "{repeated}");
+    }
+    // An edge of another pattern differs from every one of them.
+    for (repeated, written_out, matches) in [
+        ("((d)-[e:R]->(b)-[f:R]->(c)){2}", four, 160),
+        ("((d)-[e:R]->(b)-[f:R]->(c) WHERE d.k > 0)", two, 96),
+        ("((d)-[e:R]->(b)){2}", two, 96),
+    ] {
+        let written = different(&format!("{written_out}, (x)-[g:R]->(y)"));
+        assert_eq!(written, matches, "{written_out}");
+        let repeated = format!("{repeated}, (x)-[g:R]->(y)");
+        assert_eq!(different(&repeated), matches, "{repeated}");
+    }
+    // Every node starts such a path, so none is deleted.
+    db.execute(
+        "MATCH (n:N) WHERE NOT EXISTS { \
+         MATCH DIFFERENT EDGES (n)-[:R]->(m), (m) (()-[e:R]->(b)-[f:R]->(c)){1,1} () } DETACH DELETE n",
+    )
+    .unwrap();
+    assert_eq!(count(db.execute("MATCH (n:N) RETURN count(*)")), 4);
+}
+
 /// The edges of a quantified edge pattern (a group variable) differ from the
 /// edge of another pattern.
 #[test]

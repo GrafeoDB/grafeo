@@ -91,10 +91,11 @@ impl OperatorProfile {
 
 /// An operator's label, with the note on a choice it made while it ran.
 fn detail(label: &str, note: Option<&str>) -> String {
+    let label = crate::query::plan::without_marks(label);
     match note {
         Some(note) if label.is_empty() => note.to_string(),
         Some(note) => format!("{label}; {note}"),
-        None => label.to_string(),
+        None => label,
     }
 }
 
@@ -201,18 +202,41 @@ fn tree_of(
     entries: &mut std::vec::IntoIter<ProfileEntry>,
     count: usize,
 ) -> grafeo_common::utils::error::Result<ProfileNode> {
+    // The sides of a filter's subqueries have a line each, under one for all of them.
+    if let LogicalOperator::SubqueryJoin(join) = logical
+        && join.sides.len() > 1
+    {
+        let mut rows = Some(tree_of(&join.left, entries, count)?);
+        let mut sides = Vec::with_capacity(join.sides.len());
+        for side in &join.sides {
+            // The first one reads the rows, as `EXPLAIN` shows it.
+            let mut built: Vec<ProfileNode> = rows.take().into_iter().collect();
+            built.push(tree_of(&side.plan, entries, count)?);
+            sides.push(node_of(built, entries, count, side.display_label())?);
+        }
+        return node_of(sides, entries, count, logical.display_label());
+    }
+
     // Recurse into children first (post-order)
     let built = logical
         .children()
         .into_iter()
         .map(|child| tree_of(child, entries, count))
         .collect::<grafeo_common::utils::error::Result<Vec<ProfileNode>>>()?;
+    node_of(built, entries, count, logical.display_label())
+}
 
-    // Consume the entry for this node
+/// The next of `entries`, `count` in all, as the node over the nodes `built`; `label`
+/// names its operator when there is none left.
+fn node_of(
+    built: Vec<ProfileNode>,
+    entries: &mut std::vec::IntoIter<ProfileEntry>,
+    count: usize,
+    label: String,
+) -> grafeo_common::utils::error::Result<ProfileNode> {
     let entry = entries.next().ok_or_else(|| {
         mismatch(format!(
-            "the {count} profile entries ran out at the operator '{}'",
-            logical.display_label()
+            "the {count} profile entries ran out at the operator '{label}'"
         ))
     })?;
 

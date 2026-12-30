@@ -7,6 +7,7 @@
 use crate::graph::rdf::sink::{TripleSink, VecSink};
 use crate::graph::rdf::term::{BlankNode, Literal, Term, resolve_iri, unescape_iri};
 use crate::graph::rdf::triple::Triple;
+use grafeo_common::types::rdf::is_name_char;
 use std::collections::HashMap;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -318,15 +319,13 @@ impl TurtleParser {
     fn read_prefixed_name(&mut self) -> Result<String, TurtleError> {
         let prefix = self.read_prefix_part()?;
         self.expect_byte(b':')?;
-        let local = self.read_local_name();
-
-        let namespace = self
+        let mut iri = self
             .prefixes
             .get(&prefix)
             .ok_or_else(|| self.error(format!("undefined prefix: {prefix}")))?
             .clone();
-
-        Ok(format!("{namespace}{local}"))
+        self.read_local_name(&mut iri)?;
+        Ok(iri)
     }
 
     fn read_prefix_part(&mut self) -> Result<String, TurtleError> {
@@ -345,36 +344,55 @@ impl TurtleParser {
         Ok(label)
     }
 
-    fn read_local_name(&mut self) -> String {
-        let start = self.pos;
-        while self.pos < self.input.len() {
-            let b = self.input[self.pos];
+    /// Appends the local part of a prefixed name to `iri`.
+    fn read_local_name(&mut self, iri: &mut String) -> Result<(), TurtleError> {
+        let mut start = self.pos;
+        // An escaped dot belongs to the name also at its end.
+        let mut escaped = start;
+        while let Some(b) = self.peek() {
             // A byte of a character outside ASCII is a letter of the name.
-            if b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'_' | b'-' | b'.' | b':')
+            if b.is_ascii_alphanumeric()
+                || !b.is_ascii()
+                || matches!(b, b'_' | b'-' | b'.' | b':' | b'%')
             {
                 self.advance_byte();
-            } else if b == b'%' && self.pos + 2 < self.input.len() {
-                // A percent-encoded character.
+            } else if b == b'\\' {
+                let escapes = b"_~.-!$&'()*+,;=/?#@%";
+                let next = self.input.get(self.pos + 1);
+                if !next.is_some_and(|c| escapes.contains(c)) {
+                    return Err(self.error("unknown escape in a prefixed name"));
+                }
+                self.end_name(start, self.pos, iri)?;
                 self.advance_byte();
+                start = self.pos;
                 self.advance_byte();
-                self.advance_byte();
-            } else if b == b'\\' && self.pos + 1 < self.input.len() {
-                self.advance_byte();
-                self.advance_byte();
+                escaped = self.pos;
             } else {
                 break;
             }
         }
-        // Trim trailing dots (not valid at end of local name).
-        let mut end = self.pos;
-        while end > start && self.input[end - 1] == b'.' {
-            end -= 1;
-            self.pos = end;
+        self.end_name(start, escaped, iri)
+    }
+
+    /// Appends a name from `start` to `to`, without the dots behind `kept`: they end the statement.
+    fn end_name(&mut self, start: usize, kept: usize, to: &mut String) -> Result<(), TurtleError> {
+        while self.pos > kept && self.input[self.pos - 1] == b'.' {
+            self.pos -= 1;
             self.column -= 1;
         }
-        std::str::from_utf8(&self.input[start..end])
-            .unwrap_or("")
-            .to_string()
+        let text = std::str::from_utf8(&self.input[start..self.pos])
+            .map_err(|_| self.error("invalid UTF-8 in a name"))?;
+        // U+1680 is white space and a letter of the name grammar too.
+        let refused = |(_, c): &(usize, char)| c.is_whitespace() && !is_name_char(*c);
+        if !text.is_ascii()
+            && let Some((at, space)) = text.char_indices().find(refused)
+        {
+            self.column -= text.len() - at;
+            let space = format!("U+{:04X}", u32::from(space));
+            return Err(self.error(format!("a name holds the white space {space}")));
+        }
+        to.push_str(text);
+        Ok(())
     }
 
     fn read_blank_node(&mut self) -> Result<Term, TurtleError> {
@@ -389,17 +407,12 @@ impl TurtleParser {
                 break;
             }
         }
-        // Trim trailing dots.
-        while self.pos > start && self.input[self.pos - 1] == b'.' {
-            self.pos -= 1;
-            self.column -= 1;
-        }
-        let id = std::str::from_utf8(&self.input[start..self.pos])
-            .map_err(|_| self.error("invalid UTF-8 in blank node ID"))?;
-        if id.is_empty() {
+        let mut id = self.import_prefix.clone();
+        self.end_name(start, start, &mut id)?;
+        if self.pos == start {
             return Err(self.error("empty blank node identifier"));
         }
-        Ok(Term::blank(format!("{}{}", self.import_prefix, id)))
+        Ok(Term::blank(id))
     }
 
     fn read_blank_node_property_list(
@@ -964,6 +977,86 @@ mod tests {
         )));
     }
 
+    /// An escape in a prefixed name stands for its character, which belongs to the name also
+    /// where a dot would end it; `%` is a letter of the name.
+    #[test]
+    fn a_prefixed_name_decodes_its_escapes() {
+        for (name, stored) in [
+            (r"Foo_\(bar\)", "Foo_(bar)"),
+            (r"a\,b\/c", "a,b/c"),
+            (r"\,", ","),
+            (
+                r"\_\~\.\-\!\$\&\'\(\)\*\+\,\;\=\/\?\#\@\%",
+                "_~.-!$&'()*+,;=/?#@%",
+            ),
+            (r"a\.", "a."),
+            (r"a.\.", "a.."),
+            (r"a..\,b", "a..,b"),
+            (r"é\,ü", "é,ü"),
+            ("a%20b", "a%20b"),
+            ("a%", "a%"),
+            ("a%zz", "a%zz"),
+            ("a.b", "a.b"),
+            (".a", ".a"),
+            ("a:b", "a:b"),
+            ("20°C", "20°C"),
+            ("a\u{1680}", "a\u{1680}"),
+            ("", ""),
+        ] {
+            for end in [" .", "\n."] {
+                let input = format!("@prefix ex: <urn:e:> .\nex:{name} ex:{name} ex:{name}{end}");
+                let triples = TurtleParser::new()
+                    .parse(&input)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let term = Term::iri(format!("urn:e:{stored}"));
+                let triple = Triple::new(term.clone(), term.clone(), term);
+                assert_eq!(triples, [triple], "{name}");
+            }
+        }
+        // The last dot ends the statement.
+        for (object, stored) in [
+            (r"ex:a\..", Term::iri("urn:e:a.")),
+            ("ex:a%.", Term::iri("urn:e:a%")),
+            (r#""5"^^ex:a\,b."#, Term::typed_literal("5", "urn:e:a,b")),
+        ] {
+            let input = format!("@prefix ex: <urn:e:> .\nex:s ex:p {object}");
+            let triples = TurtleParser::new().parse(&input).unwrap();
+            assert_eq!(triples[0].object(), &stored, "{object}");
+        }
+    }
+
+    /// What no name may hold is refused where it stands: an unknown escape, and white space
+    /// outside ASCII, in a label too.
+    #[test]
+    fn a_name_with_an_unknown_escape_or_white_space_is_refused() {
+        for (object, column, message) in [
+            (r"ex:a\qb", 15, "unknown escape in a prefixed name"),
+            (r"ex:a\", 15, "unknown escape in a prefixed name"),
+            (r"ex:a\é", 15, "unknown escape in a prefixed name"),
+            (r"ex:Krak\u00F3w", 18, "unknown escape in a prefixed name"),
+            // One dot too many.
+            ("ex:a..", 17, "expected ':'"),
+            // An unknown prefix comes before what is wrong in the name.
+            ("no:a", 14, "undefined prefix: no"),
+            (r"no:a\qb", 14, "undefined prefix: no"),
+            ("ex:a\u{a0}", 15, "U+00A0"),
+            ("ex:a.\u{a0}", 16, "U+00A0"),
+            ("ex:a\u{3000}b", 15, "U+3000"),
+            ("ex:a\u{a0}\\,b", 15, "U+00A0"),
+            ("_:a\u{a0}", 14, "U+00A0"),
+            ("_:a\u{2028}b", 14, "U+2028"),
+        ] {
+            let input = format!("@prefix ex: <urn:e:> .\nex:s ex:p {object}");
+            let error = TurtleParser::new().parse(&input).unwrap_err();
+            assert_eq!(
+                (error.line, error.column),
+                (2, column),
+                "{object:?}: {error}"
+            );
+            assert!(error.message.contains(message), "{object:?}: {error}");
+        }
+    }
+
     #[test]
     fn test_parse_language_tag() {
         let input = r#"
@@ -1280,6 +1373,24 @@ mod tests {
         // Re-parse the output.
         let reparsed = TurtleParser::new().parse(&output).unwrap();
         assert_eq!(reparsed.len(), 4);
+    }
+
+    /// U+1680 is white space and a letter of the name grammar, so the writer keeps it in a name
+    /// and in a label, and the reader takes both back.
+    #[test]
+    fn a_name_and_a_label_with_an_ogham_space_load_back() {
+        let input = "<urn:e:a\u{1680}> <urn:e:p> _:b\u{1680} .";
+        let triples = TurtleParser::new().parse(input).unwrap();
+        let arcs: Vec<_> = triples.into_iter().map(std::sync::Arc::new).collect();
+        let output = crate::graph::rdf::turtle::TurtleSerializer::new()
+            .with_prefix("ex", "urn:e:")
+            .to_string(&arcs)
+            .unwrap();
+        assert!(output.contains("ex:a\u{1680} "), "{output}");
+        assert!(output.contains("b\u{1680} "), "{output}");
+        let reparsed = TurtleParser::new().parse(&output).unwrap();
+        assert_eq!(reparsed[0].subject(), &Term::iri("urn:e:a\u{1680}"));
+        assert!(reparsed[0].object().is_blank_node());
     }
 
     #[test]

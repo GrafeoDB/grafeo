@@ -1,0 +1,174 @@
+# A variable whose name starts with `_` is one like any other: `*` lost it,
+# and a subquery in the WHERE of a WITH was not tied to its row.
+# The names the engine makes up start with `_` too, and stay hidden.
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: Variables that start with an underscore
+  dataset: empty
+
+tests:
+
+  - name: star_returns_it
+    query: "WITH 1 AS _x, 2 AS a, 3 AS __y, 4 AS _ RETURN *"
+    expect:
+      columns: [_x, a, __y, _]
+      rows:
+        - [1, 2, 3, 4]
+
+  - name: star_with_items_returns_it
+    query: "WITH 1 AS _x, 2 AS a RETURN *, a + 1 AS b"
+    expect:
+      columns: [_x, a, b]
+      rows:
+        - [1, 2, 3]
+
+  - name: a_name_in_backquotes
+    query: "WITH 1 AS `_a b`, 2 AS a RETURN *"
+    expect:
+      columns: ["_a b", a]
+      rows:
+        - [1, 2]
+
+  - name: with_star_and_an_aggregate_keeps_it
+    query: "WITH 1 AS _x, 2 AS a WITH *, count(*) AS c RETURN _x, c"
+    expect:
+      columns: [_x, c]
+      rows:
+        - [1, 1]
+
+  - name: star_at_the_end_of_a_call
+    query: "CALL { WITH 1 AS _x, 2 AS a RETURN * } RETURN _x, a"
+    expect:
+      columns: [_x, a]
+      rows:
+        - [1, 2]
+
+  - name: star_after_a_call
+    query: "CALL { RETURN 1 AS _x, 2 AS a } RETURN *"
+    expect:
+      columns: [_x, a]
+      rows:
+        - [1, 2]
+
+  - name: star_in_a_union_over_other_columns
+    query: "WITH 1 AS _x RETURN * UNION ALL WITH 2 AS b RETURN *"
+    expect:
+      columns: [_x]
+      rows:
+        - [1]
+        - [2]
+
+  - name: a_subquery_in_the_where_of_a_with_reads_its_row
+    setup:
+      - "CREATE (:X {n: 1})-[:R]->(:Y {n: 2}), (:X {n: 3})"
+    query: "MATCH (_x:X) WITH _x.n AS a WHERE any(i IN [1] WHERE EXISTS { MATCH (_x)-->(:Y) }) RETURN a"
+    expect:
+      columns: [a]
+      rows:
+        - [1]
+
+  - name: made_up_names_stay_hidden
+    setup:
+      - "CREATE (:X {n: 1})-[:R]->(:Y {n: 2}), (:X {n: 3})"
+    query: "MATCH p = (_a:X)-->()-[*0..1]->() RETURN *, _a.n AS n, length(p) AS _anon_0 ORDER BY n LIMIT 0"
+    expect:
+      columns: [_a, p, n, _anon_0]
+      rows: []
+
+  - name: a_star_gives_a_value_per_row
+    query: "UNWIND [1, 2, 2] AS _x RETURN *"
+    expect:
+      columns: [_x]
+      rows:
+        - [1]
+        - [2]
+        - [2]
+
+  - name: a_create_after_a_distinct_star_runs_per_row
+    setup:
+      - "CALL { UNWIND [1, 2, 2] AS _x RETURN DISTINCT * } CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_create_after_a_union_of_stars_runs_per_row
+    setup:
+      - "CALL { UNWIND [1, 2] AS _x RETURN * UNION UNWIND [2, 3] AS _x RETURN * } CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [3]
+
+  - name: a_create_after_a_star_and_an_aggregate_runs_per_row
+    setup:
+      - "UNWIND [1, 2, 2] AS _x WITH *, count(*) AS c CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_star_returns_the_column_of_a_procedure
+    setup_gql:
+      - "CREATE PROCEDURE twice() RETURNS (_x INTEGER) AS { UNWIND [1, 2, 2] AS y RETURN y AS _x }"
+    query: "CALL twice() RETURN DISTINCT *"
+    expect:
+      columns: [_x]
+      rows:
+        - [1]
+        - [2]
+
+  - name: a_star_at_the_end_of_a_call_keeps_a_column_without_an_alias
+    setup:
+      - "CREATE (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+    query: "CALL { CALL { MATCH (n:W) RETURN n.i + 1 } RETURN DISTINCT * } RETURN *"
+    expect:
+      columns: ["n.i + 1"]
+      rows:
+        - [2]
+        - [3]
+
+  - name: a_create_after_a_distinct_star_runs_per_row_of_a_column_without_an_alias
+    setup:
+      - "CREATE (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+      - "CALL { CALL { MATCH (n:W) RETURN n.i } RETURN DISTINCT * } CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_create_after_a_union_of_stars_runs_per_row_of_a_column_without_an_alias
+    setup:
+      - "CREATE (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+      - "CALL { CALL { MATCH (n:W) RETURN abs(n.i) } RETURN * UNION CALL { MATCH (n:W) RETURN abs(n.i) } RETURN * } CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_create_after_a_star_and_an_aggregate_runs_per_row_of_a_column_without_an_alias
+    setup:
+      - "CREATE (:W {i: 1}), (:W {i: 2}), (:W {i: 2})"
+      - "CALL { MATCH (n:W) RETURN n.i } WITH *, count(*) AS c CREATE (:Log)"
+    query: "MATCH (l:Log) RETURN count(l) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_star_returns_a_comprehension_without_an_alias
+    setup:
+      - "CREATE (a:W {i: 1})-[:E {k: 1}]->(b:W {i: 2}), (b)-[:E {k: 2}]->(a)"
+    query: "CALL { MATCH (n:W) RETURN [(n)-[e:E]->(m) | e.k][0] } WITH *, count(*) AS c RETURN sum(c) AS rows, count(*) AS groups"
+    expect:
+      rows:
+        - [2, 2]
+
+  - name: a_star_hides_the_column_of_a_comprehension_in_a_where
+    setup:
+      - "CREATE (a:W {i: 1})-[:E {k: 1}]->(b:W {i: 2}), (b)-[:E {k: 2}]->(a)"
+    query: "MATCH (n:W) WHERE size([(n)-[e:E]->(m) | e.k]) > 1 RETURN *"
+    expect:
+      columns: [n]
+      rows: []

@@ -183,7 +183,7 @@ fn closing_target(predicate: &LogicalExpression, expand: &ExpandOp) -> Option<St
 
 /// Whether `op` binds `name` to a node: a node scan or the far end of an expand
 /// binds it, through filters, joins and projections that pass it on.
-pub(super) fn binds_a_node(op: &LogicalOperator, name: &str) -> bool {
+pub(crate) fn binds_a_node(op: &LogicalOperator, name: &str) -> bool {
     match op {
         LogicalOperator::NodeScan(scan) => {
             scan.variable == name
@@ -201,6 +201,7 @@ pub(super) fn binds_a_node(op: &LogicalOperator, name: &str) -> bool {
         LogicalOperator::Skip(skip) => binds_a_node(&skip.input, name),
         LogicalOperator::Distinct(distinct) => binds_a_node(&distinct.input, name),
         LogicalOperator::Join(join) => join.passed_on().any(|side| binds_a_node(side, name)),
+        LogicalOperator::SubqueryJoin(join) => binds_a_node(&join.left, name),
         LogicalOperator::LeftJoin(join) => {
             binds_a_node(&join.left, name) || binds_a_node(&join.right, name)
         }
@@ -223,6 +224,11 @@ pub(super) fn binds_a_node(op: &LogicalOperator, name: &str) -> bool {
                 Some(_) => false,
                 None => project.pass_through_input && binds_a_node(&project.input, name),
             }
+        }
+        LogicalOperator::Aggregate(aggregate) => {
+            (aggregate.group_by.iter())
+                .any(|key| matches!(key, LogicalExpression::Variable(key) if key == name))
+                && binds_a_node(&aggregate.input, name)
         }
         _ => false,
     }

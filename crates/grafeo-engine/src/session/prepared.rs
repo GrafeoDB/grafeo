@@ -155,18 +155,18 @@ impl SessionInner {
     /// plan `plan` (with its parameters in), optimized for `store`, when no
     /// prepared plan of it is cached (DuckDB's prepared statements).
     ///
-    /// It binds the plan with the values filled in first, as a statement
-    /// with literal values is bound, so a call fails as it would with the
-    /// literals, and with the same error. Then, unless the binder answers by
-    /// a value (a WITH or RETURN item that is a parameter alone, a pattern's
+    /// It binds the plan with its parameters in. Unless that fails or answers
+    /// by a value (a WITH or RETURN item that is a parameter alone, a pattern's
     /// node or edge taken from a parameter, see
-    /// [`Binder::binds_by_value`]), it optimizes the plan with its parameters
-    /// in once and caches it as the statement's prepared plan, which every
-    /// later call fills with its own values (`Session::fill_prepared`): no value is
+    /// [`Binder::binds_by_value`]), every value binds alike: it optimizes the
+    /// plan with its parameters in once and caches it as the statement's
+    /// prepared plan, which this call and every later one fill with their own
+    /// values (`Session::fill_prepared`): no value is
     /// ever optimized into a cached plan, and the optimizer reads none (its
     /// estimates take a parameter as an unknown value). A statement that
     /// binds by value (`bound_by_value` once its parsed plan is cached) is
-    /// filled, bound and optimized with its values on every call.
+    /// filled, bound and optimized with its values on every call, so it fails
+    /// as it would with the literals, and with the same error.
     ///
     /// # Errors
     ///
@@ -184,19 +184,20 @@ impl SessionInner {
         use crate::query::binder::Binder;
 
         let optimizer = self.optimizer_for(store, key.language());
+        let mut binder = Binder::new();
+        let bound = (!bound_by_value).then(|| binder.bind(&plan));
+        if matches!(bound, Some(Ok(_))) && !binder.binds_by_value() {
+            let prepared = optimizer.optimize(plan)?;
+            let prepared =
+                self.plan_cache()
+                    .put(key.prepared(), Stage::Optimized, prepared, generation);
+            return self.fill_prepared(key, prepared, Some(params));
+        }
         let mut filled = plan.clone();
         fill_values(&mut filled, params)?;
         Binder::new().bind(&filled)?;
+        bound.transpose()?;
         if !bound_by_value {
-            let mut binder = Binder::new();
-            binder.bind(&plan)?;
-            if !binder.binds_by_value() {
-                let prepared = optimizer.optimize(plan)?;
-                let prepared =
-                    self.plan_cache()
-                        .put(key.prepared(), Stage::Optimized, prepared, generation);
-                return self.fill_prepared(key, prepared, Some(params));
-            }
             self.plan_cache()
                 .put(key.clone(), Stage::Parsed, plan, generation);
         }
@@ -333,6 +334,123 @@ mod tests {
         assert!(!cached(&usual));
     }
 
+    /// The promise of `Binder::binds_by_value`, which the first call of a statement and every
+    /// call after it rest on: where it is false, the plan with its parameters in binds when the
+    /// plan with any values filled in does, or fails with the same error. A parameter stands at
+    /// each place an expression can.
+    #[test]
+    fn a_plan_that_does_not_bind_by_value_binds_alike_for_every_value() {
+        use crate::query::binder::Binder;
+        use crate::query::translators::gql;
+        use grafeo_common::types::Value;
+
+        let gql_statements = [
+            "RETURN $p + 1 AS a, 5 + 1",
+            "RETURN $p + 1, 5 + 1",
+            "RETURN {k: $p} AS a, [$p] AS b, $p.k AS c, -$p AS d, NOT $p AS e",
+            "RETURN CASE $p WHEN 5 THEN $p ELSE $p END AS a, coalesce($p, 1) AS b",
+            "RETURN CAST($p AS STRING) AS a, $p IN [1, 2] AS b, size($p) AS c",
+            "RETURN id($p) AS a, nodes($p) AS b, sum($p) AS c",
+            "RETURN startNode($p) AS a",
+            "MATCH (n:N) WHERE n.x = $p OR $p IS NULL RETURN n[$p] AS a ORDER BY n.x + $p",
+            "MATCH (n:N {x: $p})-[r:R {w: $p}]->(m) FILTER $p RETURN DISTINCT n.x + $p AS a",
+            "MATCH (n:N) RETURN n.x AS a, count(*) AS c GROUP BY a HAVING count(*) > $p",
+            "MATCH (n:N) RETURN sum(n.x + $p), sum(n.x + 5)",
+            "MATCH (n:N) RETURN n.x AS a OFFSET $p LIMIT $p",
+            "MATCH (n:N) WHERE EXISTS { MATCH (n)-[r]->(m) WHERE m.x = $p } RETURN n.x AS a",
+            "MATCH (n:N) RETURN COUNT { MATCH (n)-[r]->(m {x: $p}) } AS a",
+            "MATCH (n:N) RETURN VALUE { MATCH (n)-[r]->(m) RETURN $p AS v LIMIT 1 } AS a",
+            "MATCH (n:N) CALL (n) { RETURN $p + 1 AS v } RETURN v",
+            "MATCH (n:N) CALL (n) { RETURN $p AS v } RETURN v",
+            "MATCH (n:N) CALL (n) { LET w = $p MATCH (w) RETURN w AS v } RETURN v",
+            "LET a = $p MATCH (a) RETURN a",
+            "LET a = $p LET b = a MATCH (b) RETURN b",
+            "LET a = $p MATCH ()-[a]->() RETURN a",
+            "LET a = [$p] FOR b IN a MATCH (b) RETURN b",
+            "LET a = $p + 1 MATCH (a) RETURN a",
+            "LET a = $p + 1 MATCH ()-[a]->() RETURN a",
+            "LET a = {k: $p} MATCH (a) RETURN a",
+            "LET a = $p.k MATCH (a) RETURN a",
+            "LET a = $p[0] MATCH (a) RETURN a",
+            "LET a = head($p) MATCH (a) RETURN a",
+            "LET a = head([$p]) MATCH (a) RETURN a",
+            "LET a = coalesce($p, 1) MATCH (a) RETURN a",
+            "LET a = CASE WHEN true THEN $p ELSE 1 END MATCH (a) RETURN a",
+            "LET a = [x IN [$p] | x] MATCH (a) RETURN a",
+            "FOR a IN $p RETURN a",
+            "FOR a IN $p MATCH (a) RETURN a",
+            "FOR a IN [$p] MATCH (a) RETURN a",
+            "FOR a IN [[$p]] FOR b IN a MATCH (b) RETURN b",
+            "MATCH (n:N) SET n.x = $p",
+            "MATCH (n:N) INSERT (n)-[:R {w: $p}]->(:N {x: $p})",
+            "MATCH (n:N) RETURN nobody.x + $p AS a",
+            "MATCH (n:N) WHERE EXISTS { MATCH (n)-[]->(m) WHERE nobody.x = $p } RETURN n",
+        ];
+        let options = &grafeo_adapters::query::limits::ParseLimits::default();
+        let plans: Vec<(&str, super::LogicalPlan)> = gql_statements
+            .into_iter()
+            .map(|query| match gql::translate_full(query, options).unwrap() {
+                gql::GqlTranslationResult::Plan(plan) => (query, plan),
+                _ => panic!("{query} is no query"),
+            })
+            .collect();
+        #[cfg(feature = "cypher")]
+        let mut plans = plans;
+        #[cfg(feature = "cypher")]
+        for query in [
+            "MATCH (n:N) WITH n, $p + 1 AS a RETURN a SKIP $p LIMIT $p",
+            "MATCH (n:N) WITH $p AS a, n MATCH (n)-->(m) WHERE m.x > a RETURN m.x",
+            "MATCH (n:N) RETURN [x IN [1, 5] WHERE x = $p | x + $p] AS a",
+            "MATCH (n:N) RETURN reduce(s = $p, x IN [$p] | s + x + $p) AS a",
+            "MATCH (n:N) RETURN any(x IN $p WHERE x = $p) AS a, n {.x, k: $p} AS b",
+            "MATCH (n:N) RETURN [(n)-->(m {x: $p}) WHERE m.x > $p | m.x + $p] AS a",
+            "UNWIND $p AS a MATCH (a) RETURN a",
+            "WITH [$p] AS l UNWIND l AS a MATCH (a) RETURN a",
+            "WITH {k: $p} AS a MATCH (a) RETURN a",
+            "MERGE (n:N {x: $p}) ON CREATE SET n.y = $p ON MATCH SET n += $p",
+            "MATCH (n:N) FOREACH (x IN $p | SET n.x = x)",
+        ] {
+            use crate::query::translators::cypher;
+            match cypher::translate_full(query, options).unwrap() {
+                cypher::CypherTranslationResult::Plan(plan) => plans.push((query, plan)),
+                _ => panic!("{query} is no query"),
+            }
+        }
+        let map = std::collections::BTreeMap::from([("k".into(), Value::Int64(5))]);
+        let values = [
+            Value::Int64(5),
+            Value::from("Alix"),
+            Value::List(vec![Value::Int64(1), Value::Int64(2)].into()),
+            Value::Map(map.into()),
+            Value::Null,
+        ];
+        let mut alike = 0;
+        for (query, plan) in plans {
+            let answer = |binder: &mut Binder, plan: &super::LogicalPlan| {
+                binder
+                    .bind(plan)
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            };
+            let mut binder = Binder::new();
+            let with_parameters = answer(&mut binder, &plan);
+            if binder.binds_by_value() {
+                continue;
+            }
+            for value in &values {
+                let mut filled = plan.clone();
+                let params = std::collections::HashMap::from([("p".to_string(), value.clone())]);
+                // A LIMIT that is no count fails before any bind
+                if super::fill_values(&mut filled, &params).is_ok() {
+                    let with_values = answer(&mut Binder::new(), &filled);
+                    assert_eq!(with_parameters, with_values, "{query} with {value:?}");
+                    alike += 1;
+                }
+            }
+        }
+        assert!(alike > 100, "only {alike} plans compared");
+    }
+
     /// The route inputs of a GQL statement in a session of an in-memory database.
     fn inputs() -> crate::query::planner::lpg::aggregate::RouteInputs {
         let db = crate::GrafeoDB::new_in_memory();
@@ -381,6 +499,8 @@ mod tests {
             "MATCH (n:Person {id: $personId})-[k:KNOWS]-(friend:Person) RETURN friend.id AS friendId, k.creationDate AS since ORDER BY since DESC, friendId ASC",
             "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId, m.creationDate AS created ORDER BY created DESC, messageId ASC LIMIT 10",
             "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId ORDER BY m.creationDate DESC",
+            "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId ORDER BY m.creationDate DESC LIMIT 10",
+            "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId, m.content AS content, m.creationDate AS created ORDER BY created DESC SKIP 1 LIMIT 10",
             "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId SKIP 1 LIMIT 2",
             "MATCH (p:Person {id: $personId}) RETURN count(p) AS n",
         ] {
@@ -409,6 +529,27 @@ mod tests {
             (
                 "MATCH (n:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id + $personId AS x ORDER BY m.creationDate",
                 "ReturnItems",
+            ),
+            (
+                "MATCH (n:Person {id: $personId}) WITH n.id AS id RETURN id",
+                "Project",
+            ),
+            // Below a sort too, a projection that computes, adds to its input or writes has none.
+            (
+                "MATCH (n:Person) WITH n, n.id + $personId AS at ORDER BY at LIMIT 3 RETURN n.id AS id",
+                "Project",
+            ),
+            (
+                "MATCH (n:Person {id: $personId}) LET at = n.id ORDER BY at LIMIT 3 RETURN at AS id",
+                "Project",
+            ),
+            (
+                "MATCH (n:Person {id: $personId}) WITH DISTINCT n.id AS at ORDER BY at LIMIT 3 RETURN at AS id",
+                "Distinct",
+            ),
+            (
+                "MATCH (n:Person {id: $personId}) SET n.seen = 1 WITH n.id AS at ORDER BY at LIMIT 3 RETURN at AS id",
+                "Other",
             ),
             (
                 "MATCH (n:Person) WHERE n.id > $personId RETURN count(*) AS c",
@@ -457,6 +598,7 @@ mod tests {
             "MATCH (n:Person {id: $personId})-[:LIVES_IN]->(c:City) RETURN n.firstName AS firstName, c.id AS cityId",
             "MATCH (n:Person)-[:LIVES_IN]->(c:City) RETURN c.id AS cityId",
             "MATCH (n:Person)-[:LIVES_IN]->(c:City) RETURN c.id AS cityId ORDER BY cityId SKIP 1 LIMIT 2",
+            "MATCH (n:Person)-[:LIVES_IN]->(c:City) RETURN c.id AS cityId ORDER BY c.name LIMIT 2",
             "MATCH (n:Person {id: $personId})-[:KNOWS]-(f:Person) RETURN count(f) AS friends",
             "MATCH (a:Person {id: $personId})-[:KNOWS]-(b:Person)-[:KNOWS]-(c:Person)-[:KNOWS]-(a) WHERE b.id < c.id RETURN count(*) AS triangles",
         ]
@@ -1015,7 +1157,7 @@ mod filter_route_tests {
             .optimize(plan)
             .unwrap();
         // A write is planned in a transaction, which nothing runs and which rolls back.
-        let read_only = !session.plan_writes(&plan.root);
+        let read_only = !plan.root.has_mutations();
         if !read_only {
             session.begin_transaction().unwrap();
         }
@@ -1154,25 +1296,42 @@ mod filter_route_tests {
             ],
         },
         Case {
+            name: "edge condition into a path with a label on its end",
+            setup: Setup::Usual,
+            language: "gql",
+            query: "MATCH (a:P {k: 1})-[e:R WHERE e.w > 0]->{1,3}(b:P) RETURN b.name AS name",
+            routes: &[
+                "ZoneMapEmpty",
+                "ZoneMapEmpty declined",
+                "EdgeConditionIntoPath",
+                "ZoneMapEmpty",
+                "ZoneMapEmpty declined",
+                "Generic",
+                "ZoneMapEmpty",
+                "ZoneMapEmpty declined",
+                "PropertyIndex",
+            ],
+        },
+        Case {
             name: "seek by an indexed key",
             setup: Setup::Usual,
             language: "gql",
             query: "MATCH (q:Q) MATCH (a:P) WHERE a.name = q.name RETURN a.k AS k",
-            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "NodeSeek"],
+            routes: &["NodeSeek"],
         },
         Case {
             name: "seek by an id",
             setup: Setup::Usual,
             language: "gql",
             query: "MATCH (a:P)-[:R]->(b) MATCH (c:P) WHERE id(c) = id(b) RETURN c.name AS name",
-            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "NodeSeek"],
+            routes: &["NodeSeek"],
         },
         Case {
             name: "seek of a variable the input binds",
             setup: Setup::Usual,
             language: "gql",
             query: "MATCH (a:P) CALL { WITH a MATCH (a:P) WHERE a.name = 'Gus' RETURN a.k AS k2 } RETURN a.k AS k",
-            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "NodeSeek"],
+            routes: &["NodeSeek"],
         },
         Case {
             name: "key without an index per row joins",
@@ -1193,14 +1352,14 @@ mod filter_route_tests {
             setup: Setup::Usual,
             language: "gql",
             query: "MATCH (a:P) WHERE a.name = 'Gus' RETURN a.k AS k",
-            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "PropertyIndex"],
+            routes: &["PropertyIndex"],
         },
         Case {
             name: "property index, nothing",
             setup: Setup::Usual,
             language: "gql",
             query: "MATCH (a:P) WHERE a.name = 'Nobody' RETURN a.k AS k",
-            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "PropertyIndex"],
+            routes: &["PropertyIndex"],
         },
         Case {
             name: "key column read",
@@ -1209,16 +1368,24 @@ mod filter_route_tests {
             query: "MATCH (a:P) WHERE a.k = 2 RETURN a.name AS name",
             routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "PropertyIndex"],
         },
+        // The indexes on `P.name` and `S.name`, and a read of the column for the other nodes.
+        Case {
+            name: "property indexes and a column read for the rest",
+            setup: Setup::Usual,
+            language: "gql",
+            query: "MATCH (n) WHERE n.name = 'Gus' RETURN n.k AS k",
+            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "PropertyIndex"],
+        },
         Case {
             name: "property index declines, in-list",
             setup: Setup::Usual,
             language: "sql",
             query: "SELECT * FROM GRAPH_TABLE (MATCH (s:S) WHERE s.name = 'Gus' AND s.k IN [1, 3] COLUMNS (s.k AS k))",
             routes: &[
-                "ZoneMapEmpty",
-                "ZoneMapEmpty declined",
                 "PropertyIndex",
                 "PropertyIndex declined",
+                "ZoneMapEmpty",
+                "ZoneMapEmpty declined",
                 "InListIndex",
             ],
         },
@@ -1228,21 +1395,21 @@ mod filter_route_tests {
             setup: Setup::Usual,
             language: "sql",
             query: "SELECT * FROM GRAPH_TABLE (MATCH (s:S) WHERE s.k IN [1, 2] AND s.name = 'Gus' COLUMNS (s.k AS k))",
-            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "PropertyIndex"],
+            routes: &["PropertyIndex"],
         },
         Case {
             name: "in-list index",
             setup: Setup::Usual,
             language: "gql",
             query: "MATCH (a:P) WHERE a.name IN ['Gus', 'Jules'] RETURN a.k AS k",
-            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "InListIndex"],
+            routes: &["InListIndex"],
         },
         Case {
             name: "in-list index, empty",
             setup: Setup::Usual,
             language: "gql",
             query: "MATCH (a:P) WHERE a.name IN [] RETURN a.k AS k",
-            routes: &["ZoneMapEmpty", "ZoneMapEmpty declined", "InListIndex"],
+            routes: &["InListIndex"],
         },
         Case {
             name: "in-list column read",
@@ -1340,10 +1507,10 @@ mod filter_route_tests {
             language: "gql",
             query: "MATCH (a:P) WHERE a.name IN [TIME '10:00:00'] RETURN a.k AS k",
             routes: &[
-                "ZoneMapEmpty",
-                "ZoneMapEmpty declined",
                 "InListIndex",
                 "InListIndex declined",
+                "ZoneMapEmpty",
+                "ZoneMapEmpty declined",
                 "Generic",
             ],
         },

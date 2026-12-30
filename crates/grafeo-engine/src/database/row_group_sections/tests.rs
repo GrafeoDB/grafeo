@@ -77,7 +77,8 @@ impl Database {
             #[cfg(all(feature = "wal", feature = "grafeo-file"))]
             wal_retention: Arc::default(),
             #[cfg(feature = "grafeo-file")]
-            compacts: false,
+            reused: grafeo_storage::file::ReusedChunks::InPlace,
+            fallback_stored_config: None,
         }
     }
 

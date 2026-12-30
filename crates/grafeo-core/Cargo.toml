@@ -3,7 +3,8 @@ name = "grafeo-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# normal_forms.bin holds data of the Unicode Character Database: see LICENSE-UNICODE.
+license = "Apache-2.0 AND Unicode-3.0"
 repository.workspace = true
 authors.workspace = true
 description = "Core graph models, indexes, and execution primitives for Grafeo"
@@ -40,9 +41,6 @@ rayon = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 regex-lite = { workspace = true, optional = true }
 
-# Unicode normalization (for IS NORMALIZED predicate)
-unicode-normalization.workspace = true
-
 # Vector index (optional)
 ordered-float = { workspace = true, optional = true }
 crc32fast.workspace = true
@@ -52,6 +50,8 @@ criterion.workspace = true
 grafeo-common = { workspace = true, features = ["testing-rdf-terms"] }
 serde_json = "1"
 tempfile.workspace = true
+# The data of normal_forms.bin comes from it, and the tests compare normalize() with it.
+unicode-normalization.workspace = true
 
 # The operating system's entropy for the seed of rand() on every native target
 # (grafeo_common's os-entropy). In WASM the binding turns it on, with
@@ -78,6 +78,7 @@ vector-index = ["ordered-float"]  # HNSW vector index for approximate nearest ne
 text-index = []  # BM25 inverted index for full-text search
 hybrid-search = ["text-index", "vector-index"]  # Combined text + vector search with score fusion
 spatial = []  # Point functions: point(), distance(), withinBBox(); a point itself is a value in every build
+cypher-temporal = []  # Cypher's own temporal constructors, which read openCypher's week, ordinal, quarter and basic texts; the engine's `cypher` turns it on
 
 # Data import
 jsonl-import = ["serde_json"]   # JSON Lines file import (LOAD DATA ... FORMAT JSONL)

@@ -1,0 +1,633 @@
+# Rows of two kinds, from GQL's | and |+| or a UNION in a CALL: the names of the
+# other side are null, and a subquery over them finds nothing, whichever side is
+# written first.
+
+meta:
+  language: gql
+  model: lpg
+  title: Subqueries over a pattern union
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: exists_of_a_node_of_one_side
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (q) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_a_node_of_one_side
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (q) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_a_node_of_one_side_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (q) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_a_node_of_one_side_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (q) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_a_node_of_one_side_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (q) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_a_node_of_one_side_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (q) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_a_node_of_one_side_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (q) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_a_node_of_one_side_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (q) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_both_nodes
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (q), (c) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      empty: true
+
+  - name: not_exists_of_both_nodes
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (q), (c) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_both_nodes_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (q), (c) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      empty: true
+
+  - name: not_exists_of_both_nodes_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (q), (c) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_both_nodes_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (q), (c) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      empty: true
+
+  - name: not_exists_of_both_nodes_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (q), (c) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_both_nodes_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (q), (c) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      empty: true
+
+  - name: not_exists_of_both_nodes_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (q), (c) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_a_label
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (c:Company) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: not_exists_of_a_label
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (c:Company) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: exists_of_a_label_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (c:Company) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: not_exists_of_a_label_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (c:Company) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: exists_of_a_label_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (c:Company) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: not_exists_of_a_label_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (c:Company) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: exists_of_a_label_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (c:Company) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: not_exists_of_a_label_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (c:Company) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: exists_of_a_path
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (c)<-[:WORKS_AT]-(x) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: not_exists_of_a_path
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(x) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: exists_of_a_path_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (c)<-[:WORKS_AT]-(x) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: not_exists_of_a_path_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(x) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: exists_of_a_path_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (c)<-[:WORKS_AT]-(x) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: not_exists_of_a_path_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(x) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: exists_of_a_path_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (c)<-[:WORKS_AT]-(x) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: not_exists_of_a_path_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(x) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: exists_of_two_steps
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (q)-[:KNOWS]->(x)-[:KNOWS]->(y) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_two_steps
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (q)-[:KNOWS]->(x)-[:KNOWS]->(y) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_two_steps_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (q)-[:KNOWS]->(x)-[:KNOWS]->(y) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_two_steps_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (q)-[:KNOWS]->(x)-[:KNOWS]->(y) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_two_steps_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (q)-[:KNOWS]->(x)-[:KNOWS]->(y) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_two_steps_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (q)-[:KNOWS]->(x)-[:KNOWS]->(y) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_two_steps_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (q)-[:KNOWS]->(x)-[:KNOWS]->(y) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_two_steps_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (q)-[:KNOWS]->(x)-[:KNOWS]->(y) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_one_or_two_steps
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (q)-[:KNOWS]->{1,2}(x:Person {name: 'Gilfoyle'}) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_one_or_two_steps
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (q)-[:KNOWS]->{1,2}(x:Person {name: 'Gilfoyle'}) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, null]
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_one_or_two_steps_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH (q)-[:KNOWS]->{1,2}(x:Person {name: 'Gilfoyle'}) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_one_or_two_steps_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH (q)-[:KNOWS]->{1,2}(x:Person {name: 'Gilfoyle'}) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, null]
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_one_or_two_steps_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (q)-[:KNOWS]->{1,2}(x:Person {name: 'Gilfoyle'}) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_one_or_two_steps_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (q)-[:KNOWS]->{1,2}(x:Person {name: 'Gilfoyle'}) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, null]
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_one_or_two_steps_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH (q)-[:KNOWS]->{1,2}(x:Person {name: 'Gilfoyle'}) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_one_or_two_steps_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH (q)-[:KNOWS]->{1,2}(x:Person {name: 'Gilfoyle'}) } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle, null]
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_the_edge_alone
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH ()-[k]->() } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_the_edge_alone
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH ()-[k]->() } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_the_edge_alone_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE EXISTS { MATCH ()-[k]->() } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_the_edge_alone_of_all_rows
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) |+| (p:Person)-[w:WORKS_AT]->(c:Company) WHERE NOT EXISTS { MATCH ()-[k]->() } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_the_edge_alone_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH ()-[k]->() } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_the_edge_alone_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) | (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH ()-[k]->() } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: exists_of_the_edge_alone_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE EXISTS { MATCH ()-[k]->() } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+
+  - name: not_exists_of_the_edge_alone_of_all_rows_with_the_sides_swapped
+    variants:
+      gql: "MATCH (p:Person)-[w:WORKS_AT]->(c:Company) |+| (p:Person)-[k:KNOWS]->(q:Person) WHERE NOT EXISTS { MATCH ()-[k]->() } RETURN p.name AS p, q.name AS q, c.name AS c"
+    expect:
+      rows:
+        - [Richard, null, Pied Piper]
+        - [Dinesh, null, Pied Piper]
+
+  - name: count_of_a_path
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) RETURN p.name AS p, q.name AS q, COUNT { MATCH (c)<-[:WORKS_AT]-(x) } AS c"
+    expect:
+      rows:
+        - [Richard, Dinesh, 0]
+        - [Richard, Dinesh, 0]
+        - [Dinesh, Gilfoyle, 0]
+        - [Gilfoyle, Richard, 0]
+        - [Jared, Jared, 0]
+        - [Jared, Dinesh, 0]
+        - [Richard, null, 2]
+        - [Dinesh, null, 2]
+
+  - name: an_optional_match_of_a_node_of_one_side
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) OPTIONAL MATCH (c)<-[:WORKS_AT]-(x) RETURN p.name AS p, q.name AS q, x.name AS x"
+    expect:
+      rows:
+        - [Richard, Dinesh, null]
+        - [Richard, Dinesh, null]
+        - [Dinesh, Gilfoyle, null]
+        - [Gilfoyle, Richard, null]
+        - [Jared, Jared, null]
+        - [Jared, Dinesh, null]
+        - [Richard, null, Richard]
+        - [Richard, null, Dinesh]
+        - [Dinesh, null, Richard]
+        - [Dinesh, null, Dinesh]
+
+  - name: a_match_of_a_node_of_one_side
+    variants:
+      gql: "MATCH (p:Person)-[k:KNOWS]->(q:Person) | (p:Person)-[w:WORKS_AT]->(c:Company) MATCH (c)<-[:WORKS_AT]-(x) RETURN p.name AS p, x.name AS x"
+    expect:
+      rows:
+        - [Richard, Richard]
+        - [Richard, Dinesh]
+        - [Dinesh, Richard]
+        - [Dinesh, Dinesh]
+
+  - name: not_exists_in_a_call_with_a_union
+    variants:
+      cypher: "MATCH (p:Person) CALL { WITH p MATCH (p)-[:KNOWS]->(q) RETURN q AS x, null AS c UNION ALL WITH p MATCH (p)-[:WORKS_AT]->(c) RETURN null AS x, c } WITH p, x, c WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(y) } RETURN p.name AS p, x.name AS x"
+    expect:
+      rows:
+        - [Richard, Dinesh]
+        - [Richard, Dinesh]
+        - [Dinesh, Gilfoyle]
+        - [Gilfoyle, Richard]
+        - [Jared, Jared]
+        - [Jared, Dinesh]
+
+  - name: exists_in_a_call_with_a_union
+    variants:
+      cypher: "MATCH (p:Person) CALL { WITH p MATCH (p)-[:KNOWS]->(q) RETURN q AS x, null AS c UNION ALL WITH p MATCH (p)-[:WORKS_AT]->(c) RETURN null AS x, c } WITH p, x, c WHERE EXISTS { MATCH (x)-[:KNOWS]->(y:Person {name: 'Gilfoyle'}) } RETURN p.name AS p, x.name AS x"
+    expect:
+      rows:
+        - [Richard, Dinesh]
+        - [Richard, Dinesh]
+        - [Jared, Dinesh]

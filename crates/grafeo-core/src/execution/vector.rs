@@ -464,6 +464,35 @@ impl ValueVector {
         }
     }
 
+    /// The bytes of the slots it has room for, used or not: not what the values
+    /// hold on the heap (see [`heap_bytes`](Self::heap_bytes)), nor the null
+    /// bitmap.
+    #[must_use]
+    pub fn slot_bytes(&self) -> usize {
+        match &self.data {
+            VectorData::Bool(values) => values.capacity() * size_of::<bool>(),
+            VectorData::Int64(values) => values.capacity() * size_of::<i64>(),
+            VectorData::Float64(values) => values.capacity() * size_of::<f64>(),
+            VectorData::String(values) => values.capacity() * size_of::<ArcStr>(),
+            VectorData::NodeId(values) => values.capacity() * size_of::<NodeId>(),
+            VectorData::EdgeId(values) => values.capacity() * size_of::<EdgeId>(),
+            VectorData::Generic(values) => values.capacity() * size_of::<Value>(),
+        }
+    }
+
+    /// Gives back the room it has beyond its values.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        match &mut self.data {
+            VectorData::Bool(values) => values.shrink_to_fit(),
+            VectorData::Int64(values) => values.shrink_to_fit(),
+            VectorData::Float64(values) => values.shrink_to_fit(),
+            VectorData::String(values) => values.shrink_to_fit(),
+            VectorData::NodeId(values) => values.shrink_to_fit(),
+            VectorData::EdgeId(values) => values.shrink_to_fit(),
+            VectorData::Generic(values) => values.shrink_to_fit(),
+        }
+    }
+
     /// Alias for get_value.
     #[must_use]
     pub fn get(&self, index: usize) -> Option<Value> {

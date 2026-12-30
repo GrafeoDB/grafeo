@@ -603,3 +603,138 @@ fn with_no_check_written_before_it_a_filter_may_raise() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A repeated edge's own condition waits for the far node's checks
+// ---------------------------------------------------------------------------
+
+/// Jules reaches Mia over an edge with numbers and a place over one that both conditions below
+/// raise on, and Mia reaches Jules.
+fn edge_to_a_place() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (j:Person {k: 1})-[:R {w: 200, z: 10}]->(m:Person {k: 2}),
+                (j)-[:R {w: 'far', z: 0}]->(:Place {k: 3}), (m)-[:R {w: 50, z: 20}]->(j)",
+    )
+    .unwrap();
+    db
+}
+
+/// The answers of `far` as the far node, once and in up to two steps: a division in GQL and, under
+/// SQL/PGQ, a comparison of two kinds.
+fn over_a_repeated_edge(db: &GrafeoDB, far: &str) -> Vec<(String, Result<Value, String>)> {
+    let mut answers = Vec::new();
+    for times in ["{1}", "{1,2}"] {
+        let part = |own: &str| format!("(a:Person)-[r:R WHERE {own}]->{times}{far}");
+        let gql = part("100 / r.z > 6");
+        for before in ["", "MATCH (b:Person) "] {
+            let query = format!("{before}MATCH {gql} RETURN count(*) AS c");
+            answers.push((query.clone(), db.execute(&query)));
+        }
+        #[cfg(feature = "sql-pgq")]
+        {
+            let query = format!(
+                "SELECT count(*) AS c FROM GRAPH_TABLE (MATCH {} COLUMNS (a.k AS k))",
+                part("r.w > 100")
+            );
+            answers.push((query.clone(), db.execute_sql(&query)));
+        }
+    }
+    let count = |result: grafeo_engine::database::QueryResult| result.rows()[0][0].clone();
+    answers
+        .into_iter()
+        .map(|(query, answer)| (query, answer.map(count).map_err(|error| error.to_string())))
+        .collect()
+}
+
+/// An edge whose far node a label, a map or the node bound before drops is not asked, and one that
+/// reaches a node that fits still raises.
+#[test]
+fn a_repeated_edges_own_condition_waits_for_its_far_node() {
+    let db = edge_to_a_place();
+    let fits = ["(b:Person)", "(b:Person {k: 2})"];
+    for far in fits {
+        for (query, answer) in over_a_repeated_edge(&db, far) {
+            assert_eq!(answer, Ok(Value::Int64(1)), "{query}");
+        }
+    }
+    for (query, answer) in over_a_repeated_edge(&db, "(b)") {
+        if query.starts_with("MATCH (b:Person)") {
+            assert_eq!(answer, Ok(Value::Int64(1)), "{query}");
+        } else {
+            assert!(answer.is_err_and(|e| e.contains("GRAFEO-Q006")), "{query}");
+        }
+    }
+    db.execute("MATCH (j:Person {k: 1}), (m:Person {k: 2}) INSERT (j)-[:R {w: 'near', z: 0}]->(m)")
+        .unwrap();
+    for far in fits {
+        for (query, answer) in over_a_repeated_edge(&db, far) {
+            assert!(answer.is_err_and(|e| e.contains("GRAFEO-Q006")), "{query}");
+        }
+    }
+}
+
+/// So it does for an edge that matches at most once, also in parentheses, after an `EXISTS` and in a
+/// longer pattern, and for a write after it. The match without the edge meets no condition of the
+/// edge itself, and the `WHERE` of the parentheses drops it.
+#[test]
+fn an_edge_that_matches_at_most_once_waits_for_its_far_node() {
+    let own = "(a:Person)-[r:R WHERE COND]->TIMES(b:Person)";
+    let longer = "(a:Person)-[r:R WHERE COND]->TIMES(b:Person)-[:R]->(c)";
+    let around = "((a:Person)-[r:R]->TIMES(b:Person) WHERE COND)";
+    let after_exists =
+        "((a:Person)-[r:R]->TIMES(b:Person) WHERE EXISTS { MATCH (b)-[:R]->() } AND COND)";
+    for (form, times, rows, reached) in [
+        (own, "{1}", 1, 1),
+        (own, "{1,1}", 1, 1),
+        (own, "{0,1}", 3, 2),
+        (own, "?", 3, 2),
+        (longer, "{1}", 1, 1),
+        (longer, "{0,1}", 4, 2),
+        (longer, "?", 4, 2),
+        (around, "{1}", 1, 1),
+        (around, "{1,1}", 1, 1),
+        (around, "?", 1, 1),
+        (after_exists, "{1}", 1, 1),
+        (after_exists, "?", 1, 1),
+    ] {
+        let db = edge_to_a_place();
+        let count = |result: grafeo_engine::database::QueryResult| result.rows()[0][0].clone();
+        let part = |condition| form.replace("TIMES", times).replace("COND", condition);
+        #[cfg(feature = "sql-pgq")]
+        {
+            let query = format!(
+                "SELECT count(*) AS c FROM GRAPH_TABLE (MATCH {} COLUMNS (a.k AS k))",
+                part("r.w > 100")
+            );
+            let found = db.execute_sql(&query).unwrap();
+            assert_eq!(count(found), Value::Int64(rows), "{query}");
+        }
+        let pattern = part("100 / r.z > 6");
+        let found = db.execute(&format!("MATCH {pattern} RETURN count(*) AS c"));
+        assert_eq!(count(found.unwrap()), Value::Int64(rows), "{pattern}");
+        db.execute(&format!("MATCH {pattern} SET b.seen = 1"))
+            .unwrap();
+        let seen = db.execute("MATCH (n {seen: 1}) RETURN count(*) AS c");
+        assert_eq!(count(seen.unwrap()), Value::Int64(reached), "{pattern}");
+    }
+}
+
+/// The search still stops at an edge the comparison drops without an error: the walks of this graph
+/// are more than any memory holds.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn a_comparison_that_waits_for_a_label_still_ends_the_search() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("FOR i IN range(1, 12) INSERT (:Person {k: i})")
+        .unwrap();
+    db.execute("MATCH (a:Person), (b:Person) INSERT (a)-[:R {w: 1}]->(b)")
+        .unwrap();
+    let found = db
+        .execute_sql(
+            "SELECT count(*) AS c FROM GRAPH_TABLE (
+                MATCH (a:Person)-[r:R WHERE r.w > 5]->{1,12}(b:Person) COLUMNS (a.k AS k))",
+        )
+        .unwrap();
+    assert_eq!(found.rows()[0][0], Value::Int64(0));
+}

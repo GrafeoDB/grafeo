@@ -16,7 +16,8 @@
 //! - a duration is a `Struct` of `months`, `days` and `nanos` (`Int64`): an
 //!   Arrow `Duration` cannot hold months, and polars cannot read an Arrow
 //!   `Interval`;
-//! - a vector is a `FixedSizeList` of `Float32`;
+//! - a vector is a `FixedSizeList` of `Float32`; beside a list, or a vector
+//!   of another length, it is a `List` of `Float64`;
 //! - decimals are `Decimal128(p, s)`: the largest scale of the column and
 //!   room for its largest integer part (an integer takes 19 digits); a column
 //!   that needs more than 38 digits is text, and a float among decimals makes
@@ -37,8 +38,7 @@
 //!
 //! Nulls are null at every level. Values of different types in one column
 //! (or one list) are written as their GQL text in a `Utf8` column, except
-//! integers and floats together, which are `Float64`; vectors of different
-//! lengths are text too.
+//! integers and floats together, which are `Float64`.
 
 use std::sync::Arc;
 
@@ -162,6 +162,13 @@ fn unify(left: DataType, right: DataType) -> DataType {
         (DataType::List(left), DataType::List(right)) => {
             list_of(unify(left.data_type().clone(), right.data_type().clone()))
         }
+        // A list of floats is stored as a vector in one row and as a list in another, by an index
+        // or an earlier version: both are lists.
+        (DataType::FixedSizeList(..), DataType::List(list))
+        | (DataType::List(list), DataType::FixedSizeList(..)) => {
+            list_of(unify(list.data_type().clone(), DataType::Float64))
+        }
+        (DataType::FixedSizeList(..), DataType::FixedSizeList(..)) => list_of(DataType::Float64),
         (DataType::Struct(left), DataType::Struct(right)) => {
             let mut fields: Vec<(String, DataType)> = left
                 .iter()
@@ -185,6 +192,15 @@ fn unify(left: DataType, right: DataType) -> DataType {
 /// The Arrow type that holds every one of `values` (`Null` when all are).
 fn common_type<'a>(values: impl Iterator<Item = &'a Value>) -> DataType {
     values.filter_map(value_type).fold(DataType::Null, unify)
+}
+
+/// A vector as the list of its numbers.
+fn vector_as_list(value: &Value) -> Option<Value> {
+    let Value::Vector(items) = value else {
+        return None;
+    };
+    let items = items.iter().map(|item| Value::Float64(f64::from(*item)));
+    Some(Value::List(items.collect()))
 }
 
 /// The value of the struct field `key` for `value`, a map or a duration:
@@ -240,7 +256,7 @@ fn logical_type_to_arrow(logical_type: &LogicalType) -> DataType {
 /// Infers the Arrow [`DataType`] for a column from its [`LogicalType`] hint and actual values.
 ///
 /// A hint that names a scalar type gives the column's type; for any other
-/// (`Any`, a list, a map, a duration) the values do (see the module docs).
+/// (`Any`, a list, a vector, a map, a duration) the values do (see the module docs).
 fn infer_column_type(logical_type: &LogicalType, column: &[&Value]) -> DataType {
     match logical_type {
         LogicalType::Any
@@ -248,6 +264,11 @@ fn infer_column_type(logical_type: &LogicalType, column: &[&Value]) -> DataType 
         | LogicalType::Map { .. }
         | LogicalType::Struct(_)
         | LogicalType::Duration => common_type(column.iter().copied()),
+        // Another row may hold a list or a vector of another length.
+        LogicalType::Vector(_) => match common_type(column.iter().copied()) {
+            DataType::Null => logical_type_to_arrow(logical_type),
+            data_type => data_type,
+        },
         other => logical_type_to_arrow(other),
     }
 }
@@ -434,8 +455,9 @@ fn build_array(column: &[&Value], target_type: &DataType) -> Result<ArrayRef, Ar
             let mut offsets = OffsetBufferBuilder::<i32>::new(len);
             let mut nulls = NullBufferBuilder::new(len);
             let mut elements: Vec<&Value> = Vec::new();
-            for value in column {
-                let length = match value {
+            let vectors: Vec<Option<Value>> = column.iter().copied().map(vector_as_list).collect();
+            for (value, vector) in column.iter().zip(&vectors) {
+                let length = match vector.as_ref().unwrap_or(value) {
                     Value::List(items) => {
                         elements.extend(items.iter());
                         nulls.append_non_null();
@@ -1460,15 +1482,65 @@ mod tests {
             ],
         );
         assert_eq!(rows, ["{k: '88'}", "{k: 'Berlin'}"]);
-        // Vectors of different lengths are text.
-        let (data_type, _) = column(
-            LogicalType::Any,
-            vec![
-                Value::Vector(StdArc::from(vec![0.5f32].as_slice())),
-                Value::Vector(StdArc::from(vec![0.5f32, 3.0].as_slice())),
-            ],
+    }
+
+    /// A property may hold a vector in one row and a list in another: written before and after
+    /// 0.6.5 by the Python package, or before and after its vector index. The column has one type
+    /// whatever row comes first, at every level.
+    #[test]
+    fn a_vector_beside_a_list_is_a_list_of_floats() {
+        let vector = |items: &[f32]| Value::Vector(StdArc::from(items));
+        let floats = super::list_of(DataType::Float64);
+        let rows = [
+            (vector(&[0.5, 3.0]), "[0.5, 3.0]"),
+            (Value::Null, "null"),
+            (
+                list(vec![Value::Float64(19.99), Value::Null]),
+                "[19.99, null]",
+            ),
+            (list(vec![Value::Int64(88)]), "[88.0]"),
+            (list(vec![]), "[]"),
+            (vector(&[0.25]), "[0.25]"),
+        ];
+        for turn in 0..rows.len() {
+            let mut rows = rows.clone();
+            rows.rotate_left(turn);
+            let expected: Vec<&str> = rows.iter().map(|(_, text)| *text).collect();
+            let values = |form: fn(Value) -> Value| {
+                rows.iter().map(|(value, _)| form(value.clone())).collect()
+            };
+            let (data_type, found) = column(LogicalType::Any, values(|value| value));
+            assert_eq!(data_type, floats, "turn {turn}");
+            assert_eq!(found, expected, "turn {turn}");
+            // The same inside a list and a map.
+            let (data_type, found) = column(LogicalType::Any, values(|value| list(vec![value])));
+            assert_eq!(data_type, super::list_of(floats.clone()), "turn {turn}");
+            let nested: Vec<String> = expected.iter().map(|text| format!("[{text}]")).collect();
+            assert_eq!(found, nested, "turn {turn}");
+            let (_, found) = column(LogicalType::Any, values(|value| map(&[("k", value)])));
+            let nested: Vec<String> = expected
+                .iter()
+                .map(|text| format!("{{k: {text}}}"))
+                .collect();
+            assert_eq!(found, nested, "turn {turn}");
+        }
+        // A column typed by its first row's vector takes the list too.
+        let (data_type, found) = column(
+            LogicalType::Vector(1),
+            vec![vector(&[0.5]), list(vec![Value::Float64(19.99)])],
         );
-        assert_eq!(data_type, DataType::Utf8);
+        assert_eq!(data_type, floats);
+        assert_eq!(found, ["[0.5]", "[19.99]"]);
+        // Vectors of one length keep their own type.
+        let (data_type, _) = column(LogicalType::Any, vec![vector(&[0.5]), vector(&[0.25])]);
+        assert!(matches!(data_type, DataType::FixedSizeList(_, 1)));
+        // Beside a list of texts the numbers are text, as in any list with one.
+        let (data_type, found) = column(
+            LogicalType::Any,
+            vec![vector(&[0.5]), list(vec![text("Berlin")])],
+        );
+        assert_eq!(data_type, super::list_of(DataType::Utf8));
+        assert_eq!(found, ["['0.5']", "['Berlin']"]);
     }
 
     #[test]

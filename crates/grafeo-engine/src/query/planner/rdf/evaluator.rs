@@ -338,6 +338,8 @@ impl RdfExpressionPredicate {
             UnaryFilterOp::IsNull => {
                 Some(Value::Bool(self.eval_expr(operand, chunk, row).is_none()))
             }
+            // No SPARQL plan asks for a node.
+            UnaryFilterOp::IsNode => None,
             UnaryFilterOp::IsNotNull => {
                 Some(Value::Bool(self.eval_expr(operand, chunk, row).is_some()))
             }
@@ -1172,11 +1174,11 @@ fn xsd_cast(name: &str, value: &Value) -> Option<Value> {
         "DATETIME" => match value {
             Value::Timestamp(_) | Value::ZonedDatetime(_) => Some(value.clone()),
             Value::String(s) => Literal::typed(s.as_str(), Literal::XSD_DATETIME).native_value(),
-            Value::Date(d) => grafeo_common::types::Time::parse("00:00:00").map(|midnight| {
-                Value::Timestamp(grafeo_common::types::Timestamp::from_date_time(
-                    *d, midnight,
-                ))
-            }),
+            Value::Date(d) => grafeo_common::types::Timestamp::checked_from_date_time(
+                *d,
+                grafeo_common::types::Time::default(),
+            )
+            .map(Value::Timestamp),
             _ => None,
         },
         _ => None,

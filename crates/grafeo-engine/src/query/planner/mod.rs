@@ -23,7 +23,7 @@ pub use lpg::Planner;
 use crate::query::plan::{
     AggregateFunction as LogicalAggregateFunction, BinaryOp, LogicalExpression, UnaryOp,
 };
-use grafeo_common::types::LogicalType;
+use grafeo_common::types::{LogicalType, STAR};
 use grafeo_common::utils::error::{Error, Result};
 use grafeo_core::execution::operators::{
     AggregateFunction as PhysicalAggregateFunction, BinaryFilterOp, FilterExpression, Operator,
@@ -105,8 +105,7 @@ pub fn convert_binary_op(op: BinaryOp) -> Result<BinaryFilterOp> {
 ///
 /// # Errors
 ///
-/// Currently infallible for all `UnaryOp` variants, but returns `Result`
-/// for forward compatibility.
+/// For the check that names hold elements, which is planned as an operator of its own.
 pub fn convert_unary_op(op: UnaryOp) -> Result<UnaryFilterOp> {
     match op {
         UnaryOp::Not => Ok(UnaryFilterOp::Not),
@@ -114,10 +113,15 @@ pub fn convert_unary_op(op: UnaryOp) -> Result<UnaryFilterOp> {
         UnaryOp::IsNotNull => Ok(UnaryFilterOp::IsNotNull),
         UnaryOp::Neg => Ok(UnaryFilterOp::Neg),
         UnaryOp::Pos => Ok(UnaryFilterOp::Pos),
+        UnaryOp::IsNode => Ok(UnaryFilterOp::IsNode),
+        UnaryOp::HoldsElements => Err(Error::Internal(
+            "a check for elements beside another condition".to_string(),
+        )),
     }
 }
 
-/// Converts a logical aggregate function to a physical aggregate function.
+/// Converts a logical aggregate function to a physical aggregate function. The discrete
+/// percentile is SQL's; an LPG plan takes GQL's for GQL (`Planner::aggregate_function`).
 pub fn convert_aggregate_function(func: LogicalAggregateFunction) -> PhysicalAggregateFunction {
     match func {
         LogicalAggregateFunction::Count => PhysicalAggregateFunction::Count,
@@ -347,7 +351,7 @@ pub fn convert_filter_expression(expr: &LogicalExpression) -> Result<FilterExpre
                         Ok((key.clone(), convert_filter_expression(expr)?))
                     }
                     crate::query::plan::MapProjectionEntry::AllProperties => Ok((
-                        "*".to_string(),
+                        STAR.to_string(),
                         FilterExpression::SparqlCall {
                             name: "properties".to_string(),
                             args: vec![FilterExpression::Variable(base.clone())],
@@ -384,7 +388,9 @@ pub fn convert_filter_expression(expr: &LogicalExpression) -> Result<FilterExpre
 pub(crate) fn value_to_logical_type(value: &grafeo_common::types::Value) -> LogicalType {
     use grafeo_common::types::Value;
     match value {
-        Value::Null => LogicalType::String,
+        // A null says nothing about its column: one side of a union gives null
+        // where the next gives nodes.
+        Value::Null => LogicalType::Any,
         Value::Bool(_) => LogicalType::Bool,
         Value::Int64(_) => LogicalType::Int64,
         Value::Float64(_) => LogicalType::Float64,

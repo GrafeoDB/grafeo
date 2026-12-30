@@ -440,6 +440,10 @@ impl Targets {
 
     /// Whether a hot column may hold a value it finds, by the bounds of what the column held.
     fn may_be_in(&self, hot: &HotRows<'_>) -> bool {
+        // The tests below look for keys of the values' type alone.
+        if hot.may_keep_another_type() {
+            return true;
+        }
         match hot.values() {
             HotValues::Int64(_) => hot.might_hold_an_integer_of(&self.forms().integers),
             HotValues::Float64(_) => self
@@ -1060,7 +1064,7 @@ impl Inner {
         // kind than the keys' fails the read, as the scan's `=` would meet it. A column of the
         // keys' one kind has such a value only in a chain.
         if let Some(kind_scope) = kind_scope {
-            let keys = targets.kinds();
+            let keys = targets.kinds().comparable();
             let of_their_kind = targets.column_is_of_their_kind(&column, &span)?;
             let mut met = None;
             words_to_read(
@@ -1094,7 +1098,7 @@ impl Inner {
                         };
                         if let Some(value) = value
                             && !value.is_null()
-                            && ValueKinds::of(&value) != keys
+                            && ValueKinds::of(&value).comparable() != keys
                         {
                             met = Some(value);
                             return;

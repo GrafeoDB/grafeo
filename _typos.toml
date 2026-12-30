@@ -19,6 +19,9 @@ extend-exclude = [
     "tests/spec/lpg/cypher/tck/**/*.gtest",
     # Font licences, copied verbatim (they name the variable font axes, such as wdth)
     "docs/stylesheets/fonts/OFL-*.txt",
+    # The licence texts of the crates in the packages, copied verbatim
+    "LICENSE-THIRD-PARTY",
+    "scripts/third_party_licenses/*.txt",
 ]
 
 [default]

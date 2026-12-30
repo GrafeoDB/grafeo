@@ -168,6 +168,7 @@ Contributors don't need to do anything special: write the test once, name it as 
 
 - Standard Rust conventions: `rustfmt` and `clippy` are enforced in CI
 - An unused dependency fails the build (`cargo::unused_dependencies`)
+- After a change of `Cargo.lock`, `python scripts/third_party_licenses.py write` brings `LICENSE-THIRD-PARTY` up to date; CI checks it and names the crates that differ
 - Use `thiserror` for error types
 - Tests go in the same file under `#[cfg(test)]`
 - Descriptive test names: `test_<function>_<scenario>`

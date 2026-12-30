@@ -78,8 +78,13 @@ if os.environ["ALLOW_COMMENT"] != "yes":
         core_threshold=30,
         summary=True,
         group="",
+        config_text=None,
+        comparison_text=None,
     ):
-        self.config.write_text(f"""[defaults]
+        self.config.write_text(
+            config_text
+            if config_text is not None
+            else f"""[defaults]
 threshold_pct = 15
 fail_ci = false
 [categories.core]
@@ -94,13 +99,18 @@ benchmarks = ["query_*"]
 fail_ci = {str(memory_blocks).lower()}
 [memory.bounds]
 memory_fixture = 100
-""")
+"""
+        )
         core_ratio = "1.31" if core else "1.00"
         query_ratio = "1.13" if query else "1.00"
         self.comparison.write_text(
-            "group base pr\n-----\n"
-            f"{group}core_fixture 1.00 100 ns {core_ratio} 131 ns\n"
-            f"{group}query_fixture 1.00 100 ns {query_ratio} 113 ns\n"
+            comparison_text
+            if comparison_text is not None
+            else (
+                "group base pr\n-----\n"
+                f"{group}core_fixture 1.00 100 ns {core_ratio} 131 ns\n"
+                f"{group}query_fixture 1.00 100 ns {query_ratio} 113 ns\n"
+            )
         )
         (self.memory / "memory_snapshot_base.json").write_text(
             json.dumps({"memory_fixture": 40})
@@ -233,6 +243,26 @@ memory_fixture = 100
         body = json.loads(self.capture.read_text())["body"]
         self.assertIn("| `open/core_fixture` | +31.0% | 30% | **BLOCKING**", body)
         self.assertIn("| `open/query_fixture` | +13.0% | 12% |", body)
+
+    def test_overlapping_patterns_resolve_to_the_first_in_file_order(self):
+        # bench-thresholds.toml promises the first matching pattern wins. The specific pattern is
+        # listed first and blocks at 20%; the broad one is second at 50%. File order must pick the
+        # first; the hash order of the bash associative array would pick `core_*` and not block.
+        config = (
+            "[defaults]\nthreshold_pct = 15\nfail_ci = false\n"
+            "[categories.specific]\nthreshold_pct = 20\nfail_ci = true\n"
+            'benchmarks = ["core_fixture"]\n'
+            "[categories.broad]\nthreshold_pct = 50\nfail_ci = false\n"
+            'benchmarks = ["core_*"]\n'
+            "[memory]\nfail_ci = false\n[memory.bounds]\nmemory_fixture = 100\n"
+        )
+        comparison = "group base pr\n-----\ncore_fixture 1.00 100 ns 1.31 131 ns\n"
+        result = self.run_comparison(
+            allowed=True, config_text=config, comparison_text=comparison
+        )
+        body = json.loads(self.capture.read_text())["body"]
+        self.assertIn("| `core_fixture` | +31.0% | 20% | **BLOCKING**", body)
+        self.assertEqual(result.returncode, 1, result.stderr)
 
     def test_configured_threshold_override_is_preserved(self):
         result = self.run_comparison(core=True, core_threshold=40)

@@ -1,0 +1,416 @@
+# GQL group variables: ISO/IEC 39075:2024 sec 16.7 (and 4.11)
+#
+# A name inside a repeated pattern is a list outside it, with one item for
+# each repetition, in path order. What needs one node or edge refuses it, an
+# aggregate over a property of the edges is computed for each row over its
+# list, one over a property of the nodes is refused, count(x) counts the rows,
+# and the name joins with nothing else.
+# Richard knows Jared and Gilfoyle, and both know Dinesh.
+
+meta:
+  language: gql
+  model: lpg
+  section: "16.7"
+  title: Group variables
+  dataset: empty
+  iso: [G035, G036, G060]
+
+tests:
+
+  - name: nodes_and_edges_are_lists_in_path_order
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) RETURN [n IN x | n.name] AS x, [r IN e | r.w] AS e, [n IN y | n.name] AS y, t.name AS t"
+    expect:
+      rows:
+        - [[Richard, Jared], [1, 2], [Jared, Dinesh], Dinesh]
+        - [[Richard, Gilfoyle], [3, 4], [Gilfoyle, Dinesh], Dinesh]
+
+  - name: one_repetition_is_a_list_of_one
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH ((x {name: 'Jared'})-[e:KNOWS]->(y)){1} RETURN size(x) AS n, x[0].name AS first, y[-1].name AS last"
+    expect:
+      rows:
+        - [1, Jared, Dinesh]
+
+  - name: no_repetition_is_an_empty_list
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s {name: 'Dinesh'}) ((x)-[e:KNOWS]->(y)){0,2} (t) RETURN size(x) AS x, size(e) AS e, t.name AS t"
+    expect:
+      rows:
+        - [0, 0, Dinesh]
+
+  - name: a_pattern_of_two_edges_has_a_list_for_each_name
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH ((x)-[e:KNOWS]->(m)-[f:KNOWS]->(y)){1} RETURN [n IN m | n.name] AS m, e[0].w AS e, f[0].w AS f"
+    expect:
+      rows:
+        - [[Jared], 1, 2]
+        - [[Gilfoyle], 3, 4]
+
+  - name: without_a_quantifier_the_names_stay_single
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH ((x)-[e:KNOWS]->(y) WHERE e.w > 2) RETURN x.name AS x, e.w AS e, y.name AS y"
+    expect:
+      rows:
+        - [Richard, 3, Gilfoyle]
+        - [Gilfoyle, 4, Dinesh]
+
+  - name: an_aggregate_over_a_property_of_the_edges_is_per_row
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) RETURN sum(e.w) AS w, collect_list(e.w) AS ws"
+    expect:
+      rows:
+        - [3, [1, 2]]
+        - [7, [3, 4]]
+
+  - name: an_aggregate_over_a_property_of_the_nodes_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) RETURN collect_list(x.name) AS names"
+    expect:
+      error: "avg(x[-1].v)"
+
+  - name: a_count_of_the_nodes_or_the_edges_counts_the_rows
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){1,2} (t) RETURN count(x) AS x, count(e) AS e, count(y) AS y, count(*) AS n"
+    expect:
+      rows:
+        - [6, 6, 6, 6]
+
+  - name: the_node_beside_the_pattern_is_aggregated_over_all_rows
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s {name: 'Richard'}) ((x)-[:KNOWS]->(y)){1,2} (t) RETURN count(t.name) AS n, count(DISTINCT t.name) AS d"
+    expect:
+      rows:
+        - [4, 3]
+
+  - name: an_item_of_the_list_is_a_node
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) FOR n IN x RETURN n.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Richard]
+        - [Jared]
+        - [Gilfoyle]
+
+  - name: distinct_compares_the_lists
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) WITH DISTINCT x, y RETURN count(*) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: a_property_of_the_list_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN DISTINCT y.name AS name"
+    expect:
+      error: "'y' is a list here"
+
+  - name: a_property_of_the_edges_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s)-[e:KNOWS]->{1,2}(t) RETURN e.w AS w"
+    expect:
+      error: "'e' is a list here"
+
+  - name: a_property_of_the_renamed_list_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) WITH x AS q RETURN q.name AS name"
+    expect:
+      error: "'q' is a list here"
+
+  - name: a_delete_of_the_list_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) DETACH DELETE x"
+    expect:
+      error: "'x' is a list here"
+
+  - name: an_insert_from_the_list_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) INSERT (x)-[:LIKES]->(t)"
+    expect:
+      error: "'x' is a list here"
+
+  - name: a_distinct_count_of_the_nodes_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (s) ((x)-[e:KNOWS]->(y)){2} (t) RETURN count(DISTINCT x) AS c"
+    expect:
+      error: "size(x)"
+
+  - name: a_name_bound_before_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (x {name: 'Richard'}) MATCH ((x)-[:KNOWS]->(y)){1,2} RETURN 1 AS one"
+    expect:
+      error: "write the one node beside the pattern"
+
+  - name: a_name_beside_the_pattern_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (x) ((x)-[:KNOWS]->(y)){1,2} RETURN 1 AS one"
+    expect:
+      error: "write the one node beside the pattern"
+
+  - name: a_name_beside_and_twice_inside_the_pattern_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (x)((x)-[:KNOWS]->(x)){2} RETURN 1 AS one"
+    expect:
+      error: "write the one node beside the pattern"
+
+  - name: one_edge_and_a_repeated_edge_of_the_part_with_one_name_are_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH ((a)-[k:KNOWS]->(m)-[k:KNOWS]->{1,2}(b)){1,2} RETURN 1 AS one"
+    expect:
+      error: "with WHERE k IN ks"
+
+  - name: a_node_and_an_edge_of_the_part_with_one_name_are_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH ((k)-[k:KNOWS]->(b)){1,2} RETURN 1 AS one"
+    expect:
+      error: "is a node, so it cannot also be an edge"
+
+  - name: a_name_in_another_part_of_the_clause_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (x), ((x)-[:KNOWS]->(y)){1,2} RETURN 1 AS one"
+    expect:
+      error: "write the one node beside the pattern"
+
+  - name: a_node_beside_the_pattern_starts_from_a_bound_one
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (gilfoyle:Person {name: 'Gilfoyle'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh), (richard)-[:KNOWS {w: 3}]->(gilfoyle), (gilfoyle)-[:KNOWS {w: 4}]->(dinesh)"
+    query: "MATCH (x {name: 'Jared'}) MATCH (x) (()-[:KNOWS]->(y)){1,2} () RETURN y[0].name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+
+  - name: a_part_repeated_zero_times_asks_nothing_of_the_node
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (paris:City {name: 'Paris'}), (richard)-[:KNOWS]->(jared), (jared)-[:LIVES_IN]->(paris)"
+    query: "MATCH (s) ((:Person)-[:KNOWS]->()-[:LIVES_IN]->(:City)){0,1} (t) RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Richard, Richard]
+        - [Jared, Jared]
+        - [Paris, Paris]
+        - [Richard, Paris]
+
+  - name: the_node_beside_a_part_repeated_zero_times_is_asked
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (paris:City {name: 'Paris'}), (richard)-[:KNOWS]->(jared), (jared)-[:LIVES_IN]->(paris)"
+    query: "MATCH (s) ((:Person)-[:KNOWS]->()-[:LIVES_IN]->(:City)){0} (t WHERE t.name = 'Paris') RETURN s.name AS s, t.name AS t"
+    expect:
+      rows:
+        - [Paris, Paris]
+
+  - name: a_delete_of_the_nodes_without_a_path_takes_none
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (paris:City {name: 'Paris'}), (richard)-[:KNOWS]->(jared), (jared)-[:LIVES_IN]->(paris)"
+      - "MATCH (n) OPTIONAL MATCH (n) ((:Person)-[:KNOWS]->()-[:LIVES_IN]->(:City)){0,1} (t) WITH n, t WHERE t IS NULL DETACH DELETE n"
+    query: "MATCH (n) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Jared]
+        - [Paris]
+
+  - name: one_edge_bound_before_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh)"
+    query: "MATCH (a)-[e:KNOWS]->(b) OPTIONAL MATCH (c)-[e:KNOWS]->{1}(d) RETURN e.w AS w"
+    expect:
+      error: "with WHERE e IN es"
+
+  - name: one_edge_of_another_part_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh)"
+    query: "MATCH (a)-[e:KNOWS]->(b), ((c)-[e:KNOWS]->(d)){1,2} RETURN a.name AS a"
+    expect:
+      error: "with WHERE e IN es"
+
+  - name: one_edge_bound_around_a_subquery_is_refused
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh)"
+    query: "MATCH (a)-[e:KNOWS]->(b) WHERE NOT EXISTS { MATCH (c)-[e:KNOWS]->{1,2}(d) } RETURN a.name AS a"
+    expect:
+      error: "with WHERE e IN es"
+
+  - name: one_edge_is_looked_up_in_the_list
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh)"
+    query: "MATCH (a)-[e:KNOWS]->(b) MATCH (c)-[es:KNOWS]->{2}(d) WHERE e IN es RETURN a.name AS a, c.name AS c, d.name AS d"
+    expect:
+      rows:
+        - [Richard, Richard, Dinesh]
+        - [Jared, Richard, Dinesh]
+
+  - name: two_lists_of_edges_in_one_match_are_compared
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh)"
+    query: "MATCH ((a)-[e:KNOWS]->(b)){1}, ((c)-[e:KNOWS]->(d)){1} RETURN a[0].name AS a, d[0].name AS d"
+    expect:
+      rows:
+        - [Richard, Jared]
+        - [Jared, Dinesh]
+
+  - name: a_list_of_edges_is_compared_in_a_subquery
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (jared:Person {name: 'Jared'}), (dinesh:Person {name: 'Dinesh'}), (richard)-[:KNOWS {w: 1}]->(jared), (jared)-[:KNOWS {w: 2}]->(dinesh)"
+    query: "MATCH (a)-[e:KNOWS]->{1,2}(b) WHERE EXISTS { MATCH ((c)-[e:KNOWS]->(d)){1} } RETURN a.name AS a, b.name AS b"
+    expect:
+      rows:
+        - [Richard, Jared]
+        - [Jared, Dinesh]
+
+  - name: the_node_beside_one_repetition_is_that_of_the_row_around_a_subquery
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (:Person {name: 'Monica'}), (jared:Person {name: 'Jared'}), (richard)-[:KNOWS]->(jared)"
+    query: "MATCH (n:Person) RETURN n.name AS name, COUNT { MATCH () (()-[:KNOWS]->(g)){1,1} (n) } AS known ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Jared, 1]
+        - [Monica, 0]
+        - [Richard, 0]
+
+  - name: a_delete_after_one_repetition_in_a_subquery_takes_the_right_nodes
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (:Person {name: 'Monica'}), (jared:Person {name: 'Jared'}), (richard)-[:KNOWS]->(jared)"
+      - "MATCH (n:Person) WHERE COUNT { MATCH () (()-[:KNOWS]->(g)){1,1} (n) } > 0 DETACH DELETE n"
+    query: "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Monica]
+        - [Richard]
+
+  - name: a_delete_after_a_part_without_a_quantifier_in_a_subquery_takes_the_right_nodes
+    setup:
+      - "INSERT (richard:Person {name: 'Richard'}), (:Person {name: 'Monica'}), (jared:Person {name: 'Jared'}), (richard)-[:KNOWS]->(jared)"
+      - "MATCH (n:Person) WHERE COUNT { MATCH () ((s)-[:KNOWS]->(g)) (n) } > 0 DETACH DELETE n"
+    query: "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Monica]
+        - [Richard]
+
+  - name: the_condition_of_a_quantified_edge_inside_a_part_holds_for_each_of_its_edges
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS WHERE r.w > 1]->{1,2}(b)){1,2} RETURN count(*) AS c"
+    expect:
+      rows:
+        - [4]
+
+  - name: the_condition_of_a_quantified_edge_inside_a_part_reads_the_node_of_the_part
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS WHERE a.name = 'Jared' AND r.w > 1]->{1,2}(b)){1} RETURN b[0].name AS b"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Monica]
+
+  - name: the_condition_of_a_questioned_edge_inside_a_part_holds_for_the_edge_there_is
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS WHERE r.w > 1]->?(b)){1} RETURN count(*) AS c"
+    expect:
+      rows:
+        - [6]
+
+  - name: a_property_of_a_quantified_edge_inside_a_part_holds_for_each_of_its_edges
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS {w: 2}]->{1,2}(b)){1,2} RETURN count(*) AS c"
+    expect:
+      rows:
+        - [1]
+
+  - name: a_delete_behind_a_condition_of_a_quantified_edge_inside_a_part_once
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+      - "MATCH (n:Person) WHERE NOT EXISTS { MATCH (n) ((a)-[r:KNOWS WHERE r.w > 1]->{1,2}(b)){1} (m) } DETACH DELETE n"
+    query: "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Dinesh]
+
+  - name: a_delete_behind_a_condition_of_a_quantified_edge_inside_a_part_repeated
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+      - "MATCH (n:Person) WHERE NOT EXISTS { MATCH (n) ((a)-[r:KNOWS WHERE r.w > 1]->{1,2}(b)){1,2} (m) } DETACH DELETE n"
+    query: "MATCH (n:Person) RETURN n.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Dinesh]
+
+  - name: the_condition_of_a_part_reads_a_quantified_edge_as_a_list
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS]->{1,2}(b) WHERE r.w > 1){1,2} RETURN count(*) AS c"
+    expect:
+      error: "Variable 'r' is a list here"
+
+  - name: each_repetition_asks_the_nodes_between_for_their_label
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+      - "MATCH (d:Person {name: 'Dinesh'}) REMOVE d:Person SET d:Contractor"
+      - "INSERT (:Person {name: 'Gilfoyle'})"
+      - "MATCH (m:Person {name: 'Monica'}), (g:Person {name: 'Gilfoyle'}) INSERT (m)-[:KNOWS]->(g)"
+    query: "MATCH ((:Person)-[:KNOWS]->(:Person)){1,3} RETURN count(*) AS c"
+    expect:
+      rows:
+        - [2]
+
+  - name: an_edge_repeated_once_is_a_list_in_the_condition_of_its_part
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS]->{1}(b) WHERE size(r) = 1 AND r[0].w > 1){1,3} RETURN count(*) AS c"
+    expect:
+      rows:
+        - [3]
+
+  - name: an_edge_repeated_once_keeps_its_properties_in_the_condition_of_its_part
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS]->{1}(b) WHERE r.w > 1){1,3} RETURN count(*) AS c"
+    expect:
+      rows:
+        - [3]
+
+  - name: an_edge_repeated_once_keeps_its_properties_in_parentheses
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH ((a)-[r:KNOWS]->{1}(b) WHERE r.w > 1 AND size(r) = 1) RETURN a.name AS a, r[0].w AS w"
+    expect:
+      rows:
+        - [Jared, 2]
+        - [Dinesh, 3]
+
+  - name: a_questioned_edge_and_a_repeated_edge_with_one_name_are_refused
+    setup:
+      - "INSERT (a:Person {name: 'Richard'})-[:KNOWS {w: 1}]->(b:Person {name: 'Jared'})-[:KNOWS {w: 2}]->(c:Person {name: 'Dinesh'})-[:KNOWS {w: 3}]->(d:Person {name: 'Monica'})"
+    query: "MATCH (a)-[k:KNOWS]->?(m)-[k:KNOWS]->{1,2}(b) RETURN 1 AS one"
+    expect:
+      error: "Variable 'k' is in a repeated pattern"

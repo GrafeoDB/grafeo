@@ -43,6 +43,8 @@ impl GqlTranslator {
     /// the edges `e` of a quantified edge pattern, is computed for each row
     /// over the variable's list (horizontal aggregation, ISO/IEC 39075:2024
     /// 20.9 <aggregate function>; a group variable, 16.7): not over the rows.
+    /// One over the nodes (`avg(y.age)`) stays an aggregate over the rows, which
+    /// the check of the plan refuses (see [`group_variables::check`]).
     /// Each one becomes a [`HorizontalAggregateOp`] on `plan`, into a column
     /// of its own that the returned items read instead, so the items keep a
     /// regular aggregate only where they have one beside it, and group by
@@ -62,7 +64,7 @@ impl GqlTranslator {
         having: Option<&ast::Expression>,
         mut plan: LogicalOperator,
     ) -> Result<WithoutHorizontalAggregates> {
-        if self.group_list_variables.borrow().is_empty() {
+        if !self.makes_lists.get() {
             return Ok(WithoutHorizontalAggregates {
                 items: items.to_vec(),
                 order_by: order_by.cloned(),
@@ -168,12 +170,10 @@ impl GqlTranslator {
                             .rev()
                             .find(|(name, _)| name == variable)
                             .map_or_else(|| Some(variable.clone()), |(_, target)| target.clone());
-                        variable
-                            .filter(|variable| {
-                                self.group_list_variables.borrow().contains_key(variable)
-                                    && binds_edge_list(plan, variable)
-                            })
-                            .map(|variable| (variable, property.clone()))
+                        variable.and_then(|variable| {
+                            let kind = group_variables::list_in(plan, &variable)?;
+                            (kind == EntityKind::Edge).then(|| (variable, property.clone()))
+                        })
                     }
                     _ => None,
                 }
@@ -363,11 +363,13 @@ impl GqlTranslator {
     /// node and edge ids back as nodes and edges (without it, `RETURN n,
     /// count(n)` gave `n`'s id), unwraps a wrapped aggregate (`count(n) > 0 AS
     /// exists`), renames, restores the item order, and leaves out GROUP BY keys
-    /// that are not returned.
+    /// that are not returned. The keys that have a subquery go to
+    /// `subqueries`.
     pub(super) fn extract_aggregates_and_groups(
         &self,
         items: &[ast::ReturnItem],
         input: &mut LogicalOperator,
+        subqueries: &mut SubqueryKeys<'_>,
     ) -> Result<(Vec<AggregateExpr>, Vec<LogicalExpression>, Vec<ReturnItem>)> {
         let mut aggregates = Vec::new();
         let mut group_by = Vec::new();
@@ -398,6 +400,7 @@ impl GqlTranslator {
                     &mut aggregates,
                     input,
                 )?;
+                subqueries.note_read(&substitute);
                 // Unaliased, the column is named after the written expression
                 // (`sum(n.v) + 1`), not the substitute (`_agg_0 + 1`).
                 let alias = item.alias.clone().or_else(|| {
@@ -417,11 +420,13 @@ impl GqlTranslator {
                 // Keys come first in the Aggregate's output; the post-Return
                 // restores the item order.
                 let expr = self.translate_expression(&item.expression)?;
-                group_by.push(expr.clone());
+                let name = subqueries.column_name(item.alias.as_ref(), &expr);
+                let key = subqueries.take(expr);
                 post_return_items.push(ReturnItem {
-                    expression: crate::query::translators::common::group_key_reference(&expr),
-                    alias: item.alias.clone(),
+                    expression: crate::query::translators::common::group_key_reference(&key),
+                    alias: name,
                 });
+                group_by.push(key);
             }
         }
 
@@ -436,22 +441,26 @@ impl GqlTranslator {
     /// Grafeo also takes an expression over the incoming variables (`GROUP BY
     /// c.name`), as Microsoft Fabric does. A name that is the alias of a
     /// RETURN item groups by that item's value (`RETURN c.id AS cityId ...
-    /// GROUP BY cityId`, Fabric's documented example); any other name, and
+    /// GROUP BY cityId`, Fabric's documented example), also where an incoming
+    /// variable has that name (14.11 SR 10 a, GR 3 a); any other name, and
     /// every expression, reads the incoming variables. A key that repeats an
-    /// earlier one is left out.
+    /// earlier one is left out, and one that has a subquery goes to
+    /// `subqueries`.
     ///
     /// # Errors
     ///
     /// Returns a semantic error for the alias of an aggregate (it is computed
     /// per group, so it is no key), for an alias that also names an incoming
-    /// variable of another value (the two make different groups), and for
-    /// an alias inside an expression (an alias stands for its item's value
-    /// only on its own).
+    /// variable which another RETURN item reads (that item would read the
+    /// group's value there; one that is a key by its own alias has its value
+    /// per row, before the grouping), and for an alias inside an expression (an
+    /// alias stands for its item's value only on its own).
     pub(super) fn translate_group_by(
         &self,
         group_by: &[ast::Expression],
         items: &[ast::ReturnItem],
         plan: &LogicalOperator,
+        subqueries: &mut SubqueryKeys<'_>,
     ) -> Result<Vec<LogicalExpression>> {
         let incoming = plan.bound_variables(None);
         let is_incoming = |name: &str| incoming.as_ref().is_some_and(|names| names.contains(name));
@@ -461,6 +470,21 @@ impl GqlTranslator {
             items.iter().find(|item| {
                 item.alias.as_deref() == Some(name)
                     && !matches!(&item.expression, ast::Expression::Variable(v) if v == name)
+            })
+        };
+        // Whether an item reads the variable `name`, also in a subquery (one that
+        // cannot be read here may).
+        let reads = |item: &ast::ReturnItem, name: &str| -> Result<bool> {
+            let expression = self.translate_expression(&item.expression)?;
+            let mut names = HashSet::new();
+            collect_expression_variables(&expression, &mut names);
+            Ok(names.contains(name)
+                || super::super::common::subquery_reads(&expression)
+                    .is_none_or(|names| names.contains(name)))
+        };
+        let is_key = |item: &ast::ReturnItem| {
+            group_by.iter().any(|key| {
+                matches!(key, ast::Expression::Variable(name) if item.alias.as_ref() == Some(name))
             })
         };
         let mut keys = Vec::new();
@@ -474,17 +498,21 @@ impl GqlTranslator {
                              computed per group, so it cannot be a grouping key"
                         )));
                     }
-                    Some(item) if is_incoming(name) => {
-                        let value = crate::query::planner::common::expression_to_string(
-                            &self.translate_expression(&item.expression)?,
-                        );
-                        return Err(grouping_error(format!(
-                            "GROUP BY {name} is ambiguous: '{name}' is a variable of the grouped \
-                             rows and the alias of the RETURN item {value} AS {name}, and the two \
-                             make different groups; give that RETURN item another alias"
-                        )));
+                    Some(item) => {
+                        if is_incoming(name) {
+                            for other in items.iter().filter(|other| !is_key(other)) {
+                                if reads(other, name)? {
+                                    return Err(grouping_error(format!(
+                                        "GROUP BY {name} is ambiguous: it groups by the RETURN \
+                                         item with the alias '{name}', and another RETURN item \
+                                         reads the variable '{name}' of the grouped rows; give \
+                                         the first item another alias"
+                                    )));
+                                }
+                            }
+                        }
+                        self.translate_expression(&item.expression)?
                     }
-                    Some(item) => self.translate_expression(&item.expression)?,
                     None => self.translate_expression(element)?,
                 },
                 _ => {
@@ -505,6 +533,7 @@ impl GqlTranslator {
                     key
                 }
             };
+            let key = subqueries.take(key);
             if key_texts.insert(crate::query::planner::common::expression_to_string(&key)) {
                 keys.push(key);
             }
@@ -516,7 +545,8 @@ impl GqlTranslator {
     /// `keys`, read the output of the Aggregate. `post_return` holds what
     /// [`extract_aggregates_and_groups`](Self::extract_aggregates_and_groups)
     /// made of them (one item each, in order), and `aggregates` are their
-    /// aggregates.
+    /// aggregates; `subqueries` are the keys that have a subquery, and `plan`
+    /// gives the grouped rows.
     ///
     /// The result has one row per group, so an item may read the grouping
     /// keys, the aggregates and constants, which have one value per group:
@@ -540,6 +570,8 @@ impl GqlTranslator {
         post_return: &mut [ReturnItem],
         keys: &[LogicalExpression],
         aggregates: &[AggregateExpr],
+        subqueries: &SubqueryKeys<'_>,
+        plan: &LogicalOperator,
     ) -> Result<Vec<String>> {
         let scope = HavingScope::new(keys, None);
         let key_texts: Vec<String> = keys
@@ -550,6 +582,9 @@ impl GqlTranslator {
             .iter()
             .filter_map(|aggregate| aggregate.alias.as_deref())
             .collect();
+        let kept = |name: &str| {
+            key_texts.iter().any(|key| key == name) || self.call_imports.contains(name)
+        };
         let mut imports_read = Vec::new();
         for (item, returned) in items.iter().zip(post_return.iter_mut()) {
             // A key or a direct aggregate already reads its column.
@@ -568,14 +603,16 @@ impl GqlTranslator {
                 });
                 expression
             };
-            let resolved = scope.resolve(expression);
-            let mut names = HashSet::new();
+            let resolved = scope.resolve(subqueries.resolve(expression));
+            let mut names = grouped_subquery_reads(&resolved, &kept, || {
+                plan.bound_variables(self.call_scope.borrow().as_ref())
+            });
             collect_expression_variables(&resolved, &mut names);
             let mut read: Vec<&String> = names
                 .iter()
                 .filter(|name| self.call_imports.contains(name) && !imports_read.contains(*name))
                 .collect();
-            read.sort();
+            grafeo_common::utils::sorting::sort_rarely_by(&mut read, Ord::cmp);
             imports_read.extend(read.into_iter().cloned());
             if let Some(name) = names
                 .iter()
@@ -601,13 +638,69 @@ impl GqlTranslator {
                     "RETURN item {item_text} reads {name}, which is not a grouping key: with \
                      GROUP BY {}, a RETURN item may read the grouping keys, aggregates and \
                      constants, which have one value per group; add {name} to GROUP BY or \
-                     aggregate it",
-                    key_texts.join(", ")
+                     aggregate it{}",
+                    subqueries.texts(keys),
+                    if crate::query::plan::has_subquery(&resolved) {
+                        " (a subquery is a grouping key when GROUP BY repeats it with the \
+                         same names, or has its alias)"
+                    } else {
+                        ""
+                    }
                 )));
             }
             returned.expression = resolved;
         }
         Ok(imports_read)
+    }
+
+    /// Checks that the subqueries of the `HAVING` condition `having`, which
+    /// reads the output of the Aggregate of the rows of `plan` by `keys`,
+    /// read no variable of those rows that is not a grouping key, and gives
+    /// the imports of a `CALL` body the condition reads that are no column of
+    /// that output, whose `aggregates` these are: it must have them back (see
+    /// `with_imports`) before the condition reads them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a semantic error naming such a variable: it has a value per
+    /// grouped row, not per group.
+    pub(super) fn check_having_subqueries(
+        &self,
+        having: &LogicalExpression,
+        keys: &[LogicalExpression],
+        aggregates: &[AggregateExpr],
+        subqueries: &SubqueryKeys<'_>,
+        plan: &LogicalOperator,
+    ) -> Result<Vec<String>> {
+        let is_key = |name: &str| {
+            keys.iter()
+                .any(|key| crate::query::planner::common::expression_to_string(key) == name)
+        };
+        let is_aggregate = |name: &str| {
+            aggregates
+                .iter()
+                .any(|aggregate| aggregate.alias.as_deref() == Some(name))
+        };
+        let kept =
+            |name: &str| is_key(name) || is_aggregate(name) || self.call_imports.contains(name);
+        let mut names = grouped_subquery_reads(having, &kept, || {
+            plan.bound_variables(self.call_scope.borrow().as_ref())
+        });
+        if let Some(name) = names.iter().filter(|name| !kept(name)).min() {
+            return Err(grouping_error(format!(
+                "HAVING reads {name}, which is not a grouping key: the grouping keys are \
+                 ({}), and HAVING may read only them, aggregates and constants, which have one \
+                 value per group; add {name} to GROUP BY or aggregate it",
+                subqueries.texts(keys)
+            )));
+        }
+        collect_expression_variables(having, &mut names);
+        let mut imports: Vec<String> = names
+            .into_iter()
+            .filter(|name| self.call_imports.contains(name) && !is_key(name) && !is_aggregate(name))
+            .collect();
+        imports.sort_unstable();
+        Ok(imports)
     }
 
     /// Extracts all aggregates from a wrapping expression, assigning each a
@@ -648,9 +741,7 @@ impl GqlTranslator {
         mode: AggregateSubstitutionMode,
     ) -> Result<()> {
         let take_aggregates = matches!(mode, AggregateSubstitutionMode::Scalar);
-        if take_aggregates
-            && matches!(expr, ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
-        {
+        if take_aggregates && is_aggregate_call(expr) {
             if let ast::Expression::FunctionCall { args, .. } = expr {
                 for arg in args {
                     if let Some(name) = self.aggregate_local_origin(arg, bindings, locals)? {
@@ -936,6 +1027,7 @@ impl GqlTranslator {
                             }],
                             pass_through_input: true,
                             input: Box::new(previous),
+                            group_variables: Vec::new(),
                         });
                         scope
                             .projected
@@ -962,7 +1054,7 @@ impl GqlTranslator {
         let mut reads = HashSet::new();
         collect_expression_variables(&self.translate_expression(expr)?, &mut reads);
         let mut reads: Vec<_> = reads.into_iter().collect();
-        reads.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut reads, Ord::cmp);
         for name in reads {
             if let Some(binding) = bindings.iter().rev().find(|binding| binding.name == name) {
                 if let Some(origin) = &binding.local_origin {
@@ -1091,62 +1183,6 @@ fn grouping_error(message: String) -> Error {
     Error::from(QueryError::new(QueryErrorKind::Semantic, message))
 }
 
-/// Whether the rows of `plan` hold `variable` as the edge list of a quantified
-/// edge pattern (a group variable): the nearest clause that binds the name is
-/// such a pattern, or passes its list on unchanged (`WITH b, e`). A later
-/// pattern, UNWIND or WITH that binds the name to something else hides it.
-fn binds_edge_list(plan: &LogicalOperator, variable: &str) -> bool {
-    let named = |name: &Option<String>| name.as_deref() == Some(variable);
-    match plan {
-        LogicalOperator::Expand(expand) if named(&expand.edge_variable) => {
-            !expand.binds_one_edge()
-        }
-        LogicalOperator::ShortestPath(search) if named(&search.edge_variable) => {
-            search.quantified
-        }
-        LogicalOperator::ShortestPath(search)
-            if search.steps.iter().any(|step| named(&step.edge_variable)) =>
-        {
-            search
-                .steps
-                .iter()
-                .any(|step| named(&step.edge_variable) && step.quantified)
-        }
-        LogicalOperator::Project(project) => {
-            match project
-                .projections
-                .iter()
-                .find(|projection| match (&projection.alias, &projection.expression) {
-                    (Some(alias), _) => alias == variable,
-                    (None, LogicalExpression::Variable(name)) => name == variable,
-                    _ => false,
-                }) {
-                Some(projection) => {
-                    matches!(&projection.expression, LogicalExpression::Variable(name) if name == variable)
-                        && binds_edge_list(&project.input, variable)
-                }
-                None => project.pass_through_input && binds_edge_list(&project.input, variable),
-            }
-        }
-        LogicalOperator::Return(ret) => ret.items.iter().any(|item| {
-            matches!(&item.expression, LogicalExpression::Variable(name) if name == variable || name == "*")
-                && item.alias.as_deref().is_none_or(|alias| alias == variable)
-        }) && binds_edge_list(&ret.input, variable),
-        LogicalOperator::Aggregate(aggregate) => {
-            aggregate.group_by.iter().any(
-                |key| matches!(key, LogicalExpression::Variable(name) if name == variable),
-            ) && binds_edge_list(&aggregate.input, variable)
-        }
-        LogicalOperator::NodeScan(scan) if scan.variable == variable => false,
-        LogicalOperator::Unwind(unwind) if unwind.variable == variable => false,
-        LogicalOperator::Bind(bind) if bind.variable == variable => false,
-        other => other
-            .children()
-            .into_iter()
-            .any(|child| binds_edge_list(child, variable)),
-    }
-}
-
 /// A RETURN or WITH clause whose horizontal aggregates are computed by its
 /// input `plan` (see `GqlTranslator::take_horizontal_aggregates`): its
 /// items, ORDER BY and HAVING read their columns instead.
@@ -1159,6 +1195,11 @@ pub(super) struct WithoutHorizontalAggregates {
     pub(super) having: Option<ast::Expression>,
     /// The input of the clause, with the horizontal aggregates.
     pub(super) plan: LogicalOperator,
+}
+
+/// Checks if an AST expression is an aggregate function call itself.
+pub(super) fn is_aggregate_call(expr: &ast::Expression) -> bool {
+    matches!(expr, ast::Expression::FunctionCall { name, .. } if is_aggregate_function(name))
 }
 
 /// Checks if an AST expression contains an aggregate function call.

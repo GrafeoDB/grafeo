@@ -511,7 +511,7 @@ impl RowGroupStore {
             .into_iter()
             .filter_map(|name| self.graph(&name).map(|graph| (name, graph)))
             .collect();
-        graphs.sort_by(|a, b| a.0.cmp(&b.0));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut graphs, |a, b| a.0.cmp(&b.0));
         let all = || {
             std::iter::once(("", self))
                 .chain(graphs.iter().map(|(name, graph)| (name.as_str(), &**graph)))
@@ -529,8 +529,12 @@ impl RowGroupStore {
         for (graph, store) in all() {
             store.add_search_index_memory(graph, indexes, counted);
         }
-        indexes.vector_indexes.sort_by(|a, b| a.name.cmp(&b.name));
-        indexes.text_indexes.sort_by(|a, b| a.name.cmp(&b.name));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut indexes.vector_indexes, |a, b| {
+            a.name.cmp(&b.name)
+        });
+        grafeo_common::utils::sorting::sort_rarely_by(&mut indexes.text_indexes, |a, b| {
+            a.name.cmp(&b.name)
+        });
     }
 
     /// Adds the vector and text indexes of this store, the graph `graph` of

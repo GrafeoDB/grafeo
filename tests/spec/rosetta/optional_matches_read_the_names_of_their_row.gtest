@@ -1,0 +1,190 @@
+# An OPTIONAL MATCH from a node with a new name, a name given again and a missing
+# node, and with conditions on the row alone.
+
+meta:
+  language: gql
+  model: lpg
+  title: Optional matches read the names of their row
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: optional_match_of_a_renamed_node
+    variants:
+      gql: "MATCH (x:Person) WITH x AS p OPTIONAL MATCH (p)-[:KNOWS]->(q) RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (x:Person) WITH x AS p OPTIONAL MATCH (p)-[:KNOWS]->(q) RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle]
+        - [Erlich, null]
+        - [Gilfoyle, Richard]
+        - [Jared, Jared]
+        - [Jared, Dinesh]
+        - [Richard, Dinesh]
+        - [Richard, Dinesh]
+
+  - name: optional_match_with_a_condition_on_a_renamed_node
+    variants:
+      gql: "MATCH (x:Person) WITH x AS p OPTIONAL MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (x:Person) WITH x AS p OPTIONAL MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, Dinesh]
+        - [Richard, Dinesh]
+        - [Richard, Dinesh]
+
+  - name: optional_match_of_a_name_given_to_another_node
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(x) WITH p AS boss, x AS p OPTIONAL MATCH (p)-[:KNOWS]->(q) RETURN boss.name AS boss, q.name AS q"
+      cypher: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(x) WITH p AS boss, x AS p OPTIONAL MATCH (p)-[:KNOWS]->(q) RETURN boss.name AS boss, q.name AS q"
+    expect:
+      rows:
+        - [Richard, Gilfoyle]
+        - [Jared, Gilfoyle]
+
+  - name: optional_match_of_two_names_that_change_places
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(q) WITH p AS q, q AS p OPTIONAL MATCH (p)-[k:KNOWS]->(x) RETURN q.name AS q, x.name AS x"
+      cypher: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(q) WITH p AS q, q AS p OPTIONAL MATCH (p)-[k:KNOWS]->(x) RETURN q.name AS q, x.name AS x"
+    expect:
+      rows:
+        - [Richard, Gilfoyle]
+        - [Jared, Gilfoyle]
+
+  - name: optional_match_of_a_missing_node
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) OPTIONAL MATCH (c)<-[:WORKS_AT]-(q) RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) OPTIONAL MATCH (c)<-[:WORKS_AT]-(q) RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, Richard]
+        - [Dinesh, Dinesh]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, null]
+        - [Richard, Richard]
+        - [Richard, Dinesh]
+
+  - name: optional_match_of_a_missing_node_that_is_renamed
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c AS firm OPTIONAL MATCH (firm)<-[:WORKS_AT]-(q) RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c AS firm OPTIONAL MATCH (firm)<-[:WORKS_AT]-(q) RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, Richard]
+        - [Dinesh, Dinesh]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, null]
+        - [Richard, Richard]
+        - [Richard, Dinesh]
+
+  - name: optional_match_of_a_loop
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[k:KNOWS]->(p) RETURN p.name AS p, k.since AS since"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[k:KNOWS]->(p) RETURN p.name AS p, k.since AS since"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, 2014]
+        - [Richard, null]
+
+  - name: optional_match_of_two_patterns
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q), (q)-[:WORKS_AT]->(c) RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q), (q)-[:WORKS_AT]->(c) RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, Richard]
+        - [Jared, Dinesh]
+        - [Richard, Dinesh]
+        - [Richard, Dinesh]
+
+  - name: optional_match_whose_condition_reads_only_the_row
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q) WHERE p.age > 29 RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q) WHERE p.age > 29 RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, Jared]
+        - [Jared, Dinesh]
+        - [Richard, Dinesh]
+        - [Richard, Dinesh]
+
+  - name: optional_match_whose_name_is_bound_again_after_it
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c) WITH p, c MATCH (q:Person)-[:WORKS_AT]->(c) RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c) WITH p, c MATCH (q:Person)-[:WORKS_AT]->(c) RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Richard, Richard]
+        - [Richard, Dinesh]
+        - [Dinesh, Richard]
+        - [Dinesh, Dinesh]
+
+  - name: optional_match_before_a_match_of_its_node_alone
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c) WITH p, c MATCH (c) RETURN p.name AS p, c.name AS c"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c) WITH p, c MATCH (c) RETURN p.name AS p, c.name AS c"
+    expect:
+      rows:
+        - [Richard, Pied Piper]
+        - [Dinesh, Pied Piper]
+
+  - name: optional_match_whose_property_map_reads_the_row
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q {age: p.age}) RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q {age: p.age}) RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, Jared]
+        - [Richard, null]
+
+  - name: optional_match_whose_property_map_reads_the_row_at_its_start
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (q {age: p.age})-[:KNOWS]->(p) RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (q {age: p.age})-[:KNOWS]->(p) RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, null]
+        - [Jared, Jared]
+        - [Richard, null]
+
+  - name: optional_match_after_an_exists_on_the_same_node
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } OPTIONAL MATCH (p)-[:KNOWS]->(q) RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } OPTIONAL MATCH (p)-[:KNOWS]->(q) RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, Gilfoyle]
+        - [Erlich, null]
+        - [Gilfoyle, Richard]
+
+  - name: optional_match_with_an_exists_on_the_new_node
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q) WHERE EXISTS { MATCH (q)-[:WORKS_AT]->() } RETURN p.name AS p, q.name AS q"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q) WHERE EXISTS { MATCH (q)-[:WORKS_AT]->() } RETURN p.name AS p, q.name AS q"
+    expect:
+      rows:
+        - [Dinesh, null]
+        - [Erlich, null]
+        - [Gilfoyle, Richard]
+        - [Jared, Dinesh]
+        - [Richard, Dinesh]
+        - [Richard, Dinesh]

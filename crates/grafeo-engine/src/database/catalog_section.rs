@@ -278,7 +278,7 @@ impl GraphIndexes {
     /// The indexes of `store`, the graph `graph`.
     fn of<S: CatalogStore>(store: &S, graph: Option<String>) -> Self {
         let mut property = store.property_index_keys();
-        property.sort();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut property, Ord::cmp);
 
         #[cfg(feature = "vector-index")]
         let mut vector: Vec<VectorIndexDefinition> = store
@@ -299,7 +299,9 @@ impl GraphIndexes {
             .collect();
         #[cfg(not(feature = "vector-index"))]
         let mut vector: Vec<VectorIndexDefinition> = Vec::new();
-        vector.sort_by(|a, b| (&a.label, &a.property).cmp(&(&b.label, &b.property)));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut vector, |a, b| {
+            (&a.label, &a.property).cmp(&(&b.label, &b.property))
+        });
 
         #[cfg(feature = "text-index")]
         let mut text: Vec<TextIndexDefinition> = store
@@ -313,7 +315,9 @@ impl GraphIndexes {
             .collect();
         #[cfg(not(feature = "text-index"))]
         let mut text: Vec<TextIndexDefinition> = Vec::new();
-        text.sort_by(|a, b| (&a.label, &a.property).cmp(&(&b.label, &b.property)));
+        grafeo_common::utils::sorting::sort_rarely_by(&mut text, |a, b| {
+            (&a.label, &a.property).cmp(&(&b.label, &b.property))
+        });
 
         Self {
             graph,
@@ -490,6 +494,9 @@ pub struct CatalogSection<S: CatalogStore = RowGroupStore> {
     loaded_epoch: u64,
     /// The caps the record stream is cut at, taken when the section is built.
     caps: ChunkCaps,
+    /// Optional stored-config fallback used when writing an image of an
+    /// in-memory database without mutating the shared catalog.
+    fallback_stored_config: Option<grafeo_common::storage::catalog_record::StoredConfigRecord>,
 }
 
 impl<S: CatalogStore> CatalogSection<S> {
@@ -511,7 +518,19 @@ impl<S: CatalogStore> CatalogSection<S> {
             loaded_indexes: Vec::new(),
             loaded_epoch: 0,
             caps: ChunkCaps::current(),
+            fallback_stored_config: None,
         }
+    }
+
+    /// Supply a fallback [`StoredConfigRecord`] to emit when the catalog has
+    /// none (for example, saving an in-memory database to a file without
+    /// mutating the live catalog).
+    pub(crate) fn with_fallback_stored_config(
+        mut self,
+        config: Option<grafeo_common::storage::catalog_record::StoredConfigRecord>,
+    ) -> Self {
+        self.fallback_stored_config = config;
+        self
     }
 
     /// The index definitions of every graph that the last load read, for the
@@ -549,7 +568,7 @@ impl<S: CatalogStore> CatalogSection<S> {
     fn collect_graph_indexes(&self) -> Vec<GraphIndexes> {
         let mut graphs = vec![GraphIndexes::of(&*self.store, None)];
         let mut names = self.store.graph_names();
-        names.sort();
+        names.sort_unstable();
         for name in names {
             if let Some(graph) = self.store.graph(&name) {
                 let indexes = GraphIndexes::of(&*graph, Some(name));
@@ -610,7 +629,13 @@ impl<S: CatalogStore> CatalogSection<S> {
             stream,
             buffer: Vec::new(),
         };
-        for record in catalog_records(&self.catalog, indexes, &index_names, with_config)? {
+        for record in catalog_records_with_fallback(
+            &self.catalog,
+            indexes,
+            &index_names,
+            with_config,
+            self.fallback_stored_config.as_ref(),
+        )? {
             writer.write(&record)?;
         }
         for record in label_index_records(&graphs) {
@@ -861,7 +886,7 @@ pub(crate) fn index_names_of(catalog: &Catalog) -> Vec<IndexName> {
             })
         })
         .collect();
-    names.sort_by(|a, b| a.key().cmp(&b.key()));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut names, |a, b| a.key().cmp(&b.key()));
     names
 }
 
@@ -882,6 +907,16 @@ pub(crate) fn catalog_records(
     index_names: &[IndexName],
     with_config: bool,
 ) -> Result<Vec<CatalogRecord>> {
+    catalog_records_with_fallback(catalog, indexes, index_names, with_config, None)
+}
+
+fn catalog_records_with_fallback(
+    catalog: &Catalog,
+    indexes: Vec<IndexRecord>,
+    index_names: &[IndexName],
+    with_config: bool,
+    fallback_stored_config: Option<&grafeo_common::storage::catalog_record::StoredConfigRecord>,
+) -> Result<Vec<CatalogRecord>> {
     // The constraint names and the node types that enforce them, from one
     // moment, as version 1 reads them.
     let (mut schema, constraints) = catalog.with_constraints(|constraints| {
@@ -897,12 +932,20 @@ pub(crate) fn catalog_records(
             constraints,
         )
     });
-    schema.schemas.sort();
-    schema.node_types.sort_by(|a, b| a.name.cmp(&b.name));
-    schema.edge_types.sort_by(|a, b| a.name.cmp(&b.name));
-    schema.graph_types.sort_by(|a, b| a.name.cmp(&b.name));
-    schema.graph_type_bindings.sort();
-    schema.procedures.sort_by(|a, b| a.name.cmp(&b.name));
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.schemas, Ord::cmp);
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.node_types, |a, b| {
+        a.name.cmp(&b.name)
+    });
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.edge_types, |a, b| {
+        a.name.cmp(&b.name)
+    });
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.graph_types, |a, b| {
+        a.name.cmp(&b.name)
+    });
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.graph_type_bindings, Ord::cmp);
+    grafeo_common::utils::sorting::sort_rarely_by(&mut schema.procedures, |a, b| {
+        a.name.cmp(&b.name)
+    });
     // `DROP GRAPH TYPE` leaves the bindings to the type, which then bind
     // nothing (and a version 1 load dropped them, as binding them failed).
     // They are left out, so every binding written names a graph type
@@ -949,7 +992,11 @@ pub(crate) fn catalog_records(
     for def in &schema.procedures {
         records.push(CatalogRecord::Procedure(procedure_record(def)));
     }
-    if with_config && let Some(config) = catalog.stored_config() {
+    if with_config
+        && let Some(config) = catalog
+            .stored_config()
+            .or_else(|| fallback_stored_config.cloned())
+    {
         records.push(CatalogRecord::StoredConfig(config));
     }
     if with_config {

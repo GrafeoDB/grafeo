@@ -7,8 +7,8 @@
 //! | `int` | `Int64` | Past 64 bits an exact `Decimal` (scale 0), past 38 digits an error |
 //! | `float` | `Float64` | |
 //! | `str` | `String` | |
-//! | `list[float]` | `Vector` | Lists where every element is a Python float (not int) |
-//! | `list` | `List` | All other lists converted recursively |
+//! | `list` | `List` | Converted recursively; a list of floats keeps their 64 bits |
+//! | `grafeo.vector([...])` | `Vector` | 32-bit floats; read back as a `list` |
 //! | `dict` | `Map` | Keys must be strings |
 //! | `bytes` | `Bytes` | |
 //! | `datetime` | `Timestamp` | Naive values are UTC; returned as naive UTC |
@@ -133,6 +133,24 @@ fn py_term(obj: &Bound<'_, PyAny>) -> PyGrafeoResult<Option<grafeo_common::types
         ));
     }
     Ok(None)
+}
+
+/// The class of what [`vector`] returns, a `list` that is stored as a vector.
+fn vector_class(py: Python<'_>) -> PyResult<&Bound<'_, pyo3::types::PyType>> {
+    static VECTOR_CLASS: pyo3::sync::PyOnceLock<Py<pyo3::types::PyType>> =
+        pyo3::sync::PyOnceLock::new();
+    VECTOR_CLASS.import(py, "grafeo.vectors", "Vector")
+}
+
+/// Whether a sequence is what [`vector`] returned.
+fn is_vector(obj: &Bound<'_, PyAny>) -> PyGrafeoResult<bool> {
+    // Almost every list is a plain one: no class to look at.
+    if obj.is_exact_instance_of::<PyList>() || !obj.is_instance_of::<PyList>() {
+        return Ok(false);
+    }
+    vector_class(obj.py())
+        .and_then(|class| obj.is_instance(class))
+        .map_err(|e| PyGrafeoError::Type(format!("grafeo.vectors unavailable: {e}")))
 }
 
 #[pymethods]
@@ -313,19 +331,25 @@ impl PyValue {
         }
 
         if let Ok(v) = obj.extract::<Vec<Bound<'_, PyAny>>>() {
-            // Only convert to Vector when ALL elements are Python floats (not ints
-            // coerced to float). This prevents [1, 2, 3] from being stored as an
-            // embedding vector instead of a general-purpose list.
-            if !v.is_empty() && v.iter().all(|item| item.is_instance_of::<PyFloat>()) {
-                let floats: Result<Vec<f32>, _> =
-                    v.iter().map(|item| item.extract::<f32>()).collect();
-                if let Ok(floats) = floats {
-                    return Ok(Value::Vector(floats.into()));
-                }
+            if !v.is_empty() && is_vector(obj)? {
+                let components: Vec<f32> = v
+                    .iter()
+                    .map(|item| item.extract::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| PyGrafeoError::Type(format!("a vector holds numbers: {e}")))?;
+                return Ok(Value::Vector(components.into()));
             }
-
             if depth >= MAX_PROPERTY_VALUE_DEPTH {
                 return Err(too_deep());
+            }
+            // A list of only floats, such as an embedding, without the checks per item.
+            if v.iter().all(|item| item.is_instance_of::<PyFloat>())
+                && let Ok(floats) = v
+                    .iter()
+                    .map(|item| item.extract::<f64>().map(Value::Float64))
+                    .collect::<Result<Vec<_>, _>>()
+            {
+                return Ok(Value::List(floats.into()));
             }
             let mut items = Vec::new();
             for item in v {
@@ -474,8 +498,15 @@ impl PyValue {
             Value::Bytes(bytes) => PyBytes::new(py, bytes.as_ref()).unbind().into_any(),
             // A temporal comes back as Python's own type where that holds it
             // exactly, and as a Grafeo type where it does not.
-            Value::Time(t) if t.nanosecond() % 1000 != 0 => {
-                crate::temporal::PyGrafeoTime(*t).into_py_any(py)?
+            Value::Time(t)
+                if t.nanosecond() % 1000 != 0
+                    || t.offset_seconds().is_some_and(|s| s % 60 != 0) =>
+            {
+                grafeo_temporal(py, value)?
+            }
+            // `utc_offset_seconds` refuses such an offset on the way back in.
+            Value::ZonedDatetime(zdt) if zdt.offset_seconds() % 60 != 0 => {
+                grafeo_temporal(py, value)?
             }
             Value::Timestamp(_) | Value::Date(_) | Value::Time(_) | Value::ZonedDatetime(_) => {
                 match native_temporal(py, value) {
@@ -854,23 +885,24 @@ impl From<PyValue> for Value {
     }
 }
 
-/// Creates a vector value from a list of floats.
+/// Makes a vector of a list, a tuple or an array of numbers: a `list` of
+/// 32-bit floats that is stored as a vector, the small and fast form for
+/// embeddings.
 ///
-/// Use this for explicit vector construction:
 /// ```python
 /// import grafeo
 /// vec = grafeo.vector([0.1, 0.2, 0.3])
 /// db.create_node(['Doc'], {'embedding': vec})
 /// ```
 ///
-/// Note: All-float Python lists are automatically converted to vectors,
-/// so `[0.1, 0.2, 0.3]` works directly in most cases.
+/// A plain list of floats is stored as a list of 64-bit floats. A property
+/// with a vector index stores either as a vector, so it needs no `vector()`.
 #[pyfunction]
-pub fn vector(values: Vec<f32>) -> PyResult<Vec<f32>> {
+pub fn vector(py: Python<'_>, values: Vec<f32>) -> PyResult<Bound<'_, PyAny>> {
     if values.is_empty() {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "vector() requires at least one element",
         ));
     }
-    Ok(values)
+    vector_class(py)?.call1((values,))
 }

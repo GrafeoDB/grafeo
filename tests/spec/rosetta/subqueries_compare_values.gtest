@@ -1,0 +1,171 @@
+# The body of an EXISTS compares two values of its row, beside a row where they are
+# equal: null, numbers of two kinds, lists, dates and times.
+
+meta:
+  language: gql
+  model: lpg
+  title: Subqueries compare values
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: exists_of_null_and_a_number
+    variants:
+      gql: "FOR r IN [[1, null, 1], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, null, 1], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [2]
+
+  - name: not_exists_of_null_and_a_number
+    variants:
+      gql: "FOR r IN [[1, null, 1], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, null, 1], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]
+
+  - name: exists_of_null_and_null
+    variants:
+      gql: "FOR r IN [[1, null, null], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, null, null], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [2]
+
+  - name: not_exists_of_null_and_null
+    variants:
+      gql: "FOR r IN [[1, null, null], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, null, null], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]
+
+  - name: exists_of_an_integer_and_a_float
+    variants:
+      gql: "FOR r IN [[1, 1, 1.0], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, 1, 1.0], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]
+        - [2]
+
+  - name: not_exists_of_an_integer_and_a_float
+    variants:
+      gql: "FOR r IN [[1, 1, 1.0], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, 1, 1.0], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      empty: true
+
+  - name: exists_of_zero_and_negative_zero
+    variants:
+      gql: "FOR r IN [[1, 0.0, -0.0], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, 0.0, -0.0], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]
+        - [2]
+
+  - name: not_exists_of_zero_and_negative_zero
+    variants:
+      gql: "FOR r IN [[1, 0.0, -0.0], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, 0.0, -0.0], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      empty: true
+
+  - name: exists_of_a_number_and_its_text
+    variants:
+      gql: "FOR r IN [[1, 1, '1'], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, 1, '1'], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [2]
+
+  - name: not_exists_of_a_number_and_its_text
+    variants:
+      gql: "FOR r IN [[1, 1, '1'], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, 1, '1'], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]
+
+  - name: exists_of_a_date_and_a_number
+    variants:
+      gql: "FOR r IN [[1, date('1970-01-06'), 5], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, date('1970-01-06'), 5], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [2]
+
+  - name: not_exists_of_a_date_and_a_number
+    variants:
+      gql: "FOR r IN [[1, date('1970-01-06'), 5], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, date('1970-01-06'), 5], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]
+
+  - name: exists_of_lists_of_an_integer_and_a_float
+    variants:
+      gql: "FOR r IN [[1, [1], [1.0]], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, [1], [1.0]], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]
+        - [2]
+
+  - name: not_exists_of_lists_of_an_integer_and_a_float
+    variants:
+      gql: "FOR r IN [[1, [1], [1.0]], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, [1], [1.0]], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      empty: true
+
+  - name: exists_of_lists_of_other_lengths
+    variants:
+      gql: "FOR r IN [[1, [1], [1, 1]], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, [1], [1, 1]], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [2]
+
+  - name: not_exists_of_lists_of_other_lengths
+    variants:
+      gql: "FOR r IN [[1, [1], [1, 1]], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, [1], [1, 1]], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]
+
+  - name: exists_of_two_dates
+    variants:
+      gql: "FOR r IN [[1, date('2014-04-06'), date('2014-04-06')], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, date('2014-04-06'), date('2014-04-06')], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]
+        - [2]
+
+  - name: not_exists_of_two_dates
+    variants:
+      gql: "FOR r IN [[1, date('2014-04-06'), date('2014-04-06')], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, date('2014-04-06'), date('2014-04-06')], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      empty: true
+
+  - name: exists_of_two_times_with_other_offsets
+    variants:
+      gql: "FOR r IN [[1, time('12:00:00+02:00'), time('12:00:00Z')], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, time('12:00:00+02:00'), time('12:00:00Z')], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [2]
+
+  - name: not_exists_of_two_times_with_other_offsets
+    variants:
+      gql: "FOR r IN [[1, time('12:00:00+02:00'), time('12:00:00Z')], [2, 7, 7]] LET i = r[0], x = r[1], y = r[2] MATCH (p:Company) FILTER NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+      cypher: "UNWIND [[1, time('12:00:00+02:00'), time('12:00:00Z')], [2, 7, 7]] AS r WITH r[0] AS i, r[1] AS x, r[2] AS y WHERE NOT EXISTS { MATCH (c:Company) WHERE x = y } RETURN i"
+    expect:
+      rows:
+        - [1]

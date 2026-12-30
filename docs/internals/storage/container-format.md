@@ -487,8 +487,9 @@ in the window tells apart:
 A reader rebuilds the versions from them, so a reader at any epoch from H to
 E reads what it read before the checkpoint. A checkpoint writes only what
 changed since the image it follows: a row group without changes keeps that
-image's chunks, and one whose rows did not change gets new chunks for its
-changed columns only, within that image's chunk ranges.
+image's chunks. In a changed one the rows around those created or deleted get
+new chunks, and elsewhere only the changed columns do, within that image's
+chunk ranges.
 
 **Streams (version 5).** Each graph has three
 streams, which an open reads in place of its data chunks: counts (stream 1),
@@ -927,9 +928,9 @@ id) and its column (an id the metadata gives the index), are:
   node: `[hash u64]` (FNV-1a over its vector's bits), `[levels u8]` (at least
   1), then per level `[count u32]` and that many `[neighbor u64]` raw ids,
   never the node itself. Tag 1 is an exact duplicate of another member's
-  vector: `[representative u64]`, never the node itself. A quantized index
-  then gives each node `[code length u32]` and its code, of the length its
-  quantization fixes.
+  vector: `[representative u64]`, never the node itself. An index with a
+  fitted quantizer then gives each node `[code length u32]` and its code, of
+  the length its quantization fixes.
 - **The list stream** (`chunk_kind` 4, the index's column): `[count u64]`,
   then the raw ids of the listed nodes, ascending, as LEB128 deltas (the
   first from 0). A node is listed when it was written after the section's
@@ -943,6 +944,9 @@ id) and its column (an id the metadata gives the index), are:
   [subvector dimensions u32]` and the centroid values (`f32`); a quantizer not
   fitted yet `[samples u64]` and the raw ids of its training samples in insert
   order (`u64`). Binary quantization has nothing to fit and is always fitted.
+  Scalar quantization fits nothing either and is written as not fitted, without
+  samples and without codes in its pieces; only 0.6.4 wrote a fitted one, whose
+  codes a restore checks and drops.
 - **The metadata chunk** (`chunk_kind` 1), last, which vouches for every
   chunk before it: the bincode encoding (bincode 2, standard configuration)
   of a layout byte (`1`), the epoch of the image's LPG section, the byte cap,
@@ -982,15 +986,17 @@ graph nodes, a graph node with the top level or a listed node.
 
 ### Memory
 
-A checkpoint writes one section at a time and holds, besides the database,
-about one chunk per column of a table's row group, or one piece of a stream,
-plus the 48-byte directory entries of the chunks written so far. An open chunk
-holds its rows as decoded values until it is cut, so a column of small values
-(such as node labels) fills at the 65,536-row cap rather than the 1 MiB byte
-cap: at the default caps a checkpoint of a large store holds about 14 MiB above
-the database, bounded by the caps, not by the database. An open reads one chunk
-at a time (the three chunks of one range for the columns that come together),
-holds what it builds from them, and reads the same 48-byte directory entries.
+A checkpoint writes one section at a time and holds, besides the database, about
+one chunk per column of a table's row group and the rows it read last (2,048, or
+fewer once their values pass 4 MiB; all of them for a run of cuts beside one it
+keeps), or one piece of a stream, plus the 48-byte directory entries of the
+chunks written so far. An open chunk holds its rows as decoded values until it
+is cut, so a column of small values (such as node labels) fills at the
+65,536-row cap rather than the 1 MiB byte cap: at the default caps a checkpoint
+of a large store holds about 14 MiB above the database, bounded by the caps, not
+by the database. An open reads one chunk at a time (the three chunks of one
+range for the columns that come together), holds what it builds from them, and
+reads the same 48-byte directory entries.
 These sections hold more, in proportion to their data:
 
 | Section | Writing | Reading |
@@ -999,15 +1005,16 @@ These sections hold more, in proportion to their data:
 | `LPG_STORE` | The ids of the rows of one of the store's row groups being written (16 bytes per node or edge, at most 1 MiB) | |
 | `RDF_STORE` | A reference to every triple, sorted (8 bytes per triple) | |
 | `VECTOR_STORE` | A reference to every node of an in-memory topology, sorted by id (16 bytes per node) | |
-| `TEXT_INDEX` | References to the terms (16 bytes per term), a copy of the document lengths (16 bytes per document) and, for a posting list not held in node order, a sorted copy of it (16 bytes per posting) | Each document's length and the part of it the term frequencies read so far leave uncovered (16 bytes per document) |
+| `TEXT_INDEX` | References to the terms (16 bytes per term) and a copy of the document lengths (16 bytes per document) | Each document's length and the part of it the term frequencies read so far leave uncovered (16 bytes per document) |
 | `RDF_RING` | The packed term dictionary, built whole before it is written | Each of the six streams in one buffer, which becomes that part of the ring |
 
 **Locks.** A checkpoint holds commits off while it takes its snapshot and
 writes the catalog, the RDF sections and the time index, and so does a copy
 (see [Copies and Full Backups](#copies-and-full-backups)). It then holds a
-graph store's read lock while it gathers the values of one file row group,
-never while it encodes them or writes to the file: a write to that store
-waits for one row group's values to be read at most.
+graph store's read lock while it gathers the values of 2,048 rows (fewer once
+they pass 4 MiB), one direction of the adjacency of one file row group, or the
+rows of a run of cuts beside one it keeps, never while it encodes them or writes
+to the file: a write to that store waits for one of these at most.
 
 ### Encryption
 
@@ -1061,24 +1068,33 @@ Checkpoint:
 **Commits during a checkpoint:** commits wait for steps 1 and 2 and for the
 sections without versions. While the `LPG_STORE` section is written, they go
 on: it is written as a reader at E sees the store, a file row group at a
-time, its values gathered under the store's read lock and encoded and written
-once the lock is released, and the pinned read keeps every version it reads.
+time, its values gathered in batches under the store's read lock and encoded
+and written once the lock is released, and the pinned read keeps every version
+it reads.
 So the image holds the committed state at E exactly, and the commits after E
 are in the WAL after the checkpoint LSN.
 
 **Incremental checkpoints:** a write marks what it changes in its row group as
 it takes effect (at its commit, or at once for a write outside a transaction):
-rows created or deleted, the property keys and labels it changed (per vector
-of 2,048 rows), the nodes' outgoing and incoming adjacency. The snapshot takes
-the marks, and per file row group of the `LPG_STORE` section the checkpoint:
+the runs of 64 rows in which rows were created or deleted, the property keys and
+labels it changed (each per vector of 2,048 rows), the nodes' outgoing and
+incoming adjacency. A key or label changed in a row of a marked run needs no
+mark of its own. The snapshot takes the marks, and per file row group of the
+`LPG_STORE` section the checkpoint:
 
 - reuses every chunk of a row group without marks, its row count from the
   active image's metadata;
-- for a row group whose rows did not change (and with no history kept), writes
-  the changed columns again within the chunk boundaries of the active image,
-  the chunks of the vectors that changed, and the adjacency of a direction
-  that changed, reusing every other chunk;
-- writes any other row group anew.
+- takes a changed row group (with no history kept) a cut at a time. A cut is
+  the chunks of one run of rows, one per column; its territory runs from its
+  first row to the next cut's, the first one's from the start of the row group
+  and the last one's to its end. A territory with a row of a marked run is cut
+  anew from its rows, with all columns; new cuts take in a cut beside them that
+  fits with them in one, so a row group holds at most about twice the cuts its
+  rows need. Of every other cut the
+  chunks of the changed columns are written again over the same rows, those of
+  the vectors that changed, and the others are reused;
+- writes the adjacency of a direction that changed again for the row group;
+- writes a changed row group with history anew.
 
 The sections encoded in step 1 reuse every chunk the active image holds with
 the same description and bytes, so a catalog that did not change is not
@@ -1097,11 +1113,31 @@ file when no gap is large enough, so a checkpoint reuses the pages of the image
 before the active one. While a checkpoint runs, the file can hold the active
 image and the new one; the chunks they share take their pages once, and become
 free only when no image uses them any more. A reused chunk stays where it is,
-unless at least half of the pages the active image spans are free: then each
-chunk the checkpoint reuses that fits a free run before it is copied there as
-stored (its CRC, and for an encrypted file its nonce and tag, stay valid), so
-the image packs toward the start of the file and the file shrinks after its
-data did.
+unless at least half of the pages the active image spans are free: then the
+checkpoint moves chunks down, that is, each reused chunk that ends past the
+pages the image would span without free ones, and fits a free run before it, is
+copied there as stored (its CRC, and for an encrypted file its nonce and tag,
+stay valid), and the file is cut after the new image. With less free, the next
+checkpoint fills those pages.
+
+**Giving free space back:** a chunk cannot move to a page the active image
+uses, so after a checkpoint that wrote most of the data anew the file holds
+about twice its live size. A `close()` of a database that wrote a checkpoint
+then writes up to two more that move chunks down, while the free pages are worth
+more than a quarter of the used ones. `compact()` writes up to three more while
+they are worth more than a tenth: one that moves chunks down, and then two that
+keep the chunks at the start of the file as long as the gaps between them are
+small (1/32 of the chunks' pages) and move all others behind them in one block,
+or past the end of the file first when the block does not fit there. So after
+`compact()` the file is at most 1.10 times its live data, or at most 256 KiB
+above it: neither call packs for less. A copy past the end needs disk space for
+itself and for the longer file the next checkpoint reckons with, so without room
+for two more copies the last two move chunks down too, which never makes the
+file longer. Each of
+these is an ordinary checkpoint, so a crash during one opens the image before
+it. One that the disk has no room for, or that fails before its header is
+written, is only logged: the checkpoint before it is complete. A `close()` of a
+database that met damage in the file writes none.
 
 **Crash safety:** steps 3 to 5 write only pages the active image does not use,
 so a crash before the new header is on disk opens the previous image, intact. A

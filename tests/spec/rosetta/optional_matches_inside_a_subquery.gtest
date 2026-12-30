@@ -1,0 +1,104 @@
+# A WHERE after an OPTIONAL MATCH in the body of a subquery belongs to the OPTIONAL
+# MATCH: it keeps every row before it.
+
+meta:
+  language: gql
+  model: lpg
+  title: Optional matches inside a subquery
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: count_with_a_condition_of_the_new_node
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c.name = 'Hooli' } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c.name = 'Hooli' } AS c"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 2]
+        - [Richard, 2]
+
+  - name: exists_with_a_condition_of_the_new_node
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c.name = 'Hooli' } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c.name = 'Hooli' } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_with_a_condition_of_the_new_node
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c.name = 'Hooli' } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c.name = 'Hooli' } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+
+  - name: count_with_a_condition_of_a_missing_node
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c IS NULL } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c IS NULL } AS c"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 2]
+        - [Richard, 2]
+
+  - name: exists_with_a_condition_of_a_missing_node
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c IS NULL } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c IS NULL } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_with_a_condition_of_a_missing_node
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c IS NULL } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE c IS NULL } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+
+  - name: count_with_a_condition_of_the_row
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE p.age > 100 } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE p.age > 100 } AS c"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 2]
+        - [Richard, 2]
+
+  - name: exists_with_a_condition_of_the_row
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE p.age > 100 } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE p.age > 100 } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_with_a_condition_of_the_row
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE p.age > 100 } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:WORKS_AT]->(c) WHERE p.age > 100 } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]

@@ -877,3 +877,16 @@ tests:
       rows:
         - [Alix, 30]
         - [Gus, 25]
+
+  # Two \u escapes that hold a surrogate pair are one character.
+  # Reported by Meehai in #858.
+  - name: a_surrogate_pair_escape_is_one_character
+    query: |
+      SELECT * FROM GRAPH_TABLE (
+        MATCH (n:Person)
+        WHERE n.name = 'Gus' AND '\ud83d\ude00' = '😀'
+        COLUMNS (n.name AS name)
+      )
+    expect:
+      rows:
+        - [Gus]

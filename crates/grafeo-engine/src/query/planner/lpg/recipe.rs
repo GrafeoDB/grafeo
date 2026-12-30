@@ -16,20 +16,20 @@ use grafeo_common::utils::error::{Error, Result};
 use super::Planner;
 use super::aggregate::{self, EdgeCountShape, RangeRead, Route, RouteInputs, route};
 use super::expand::HopTarget;
-use super::filter::{FilterRoute, FilterRouteReads, filter_route};
+use super::filter::{FilterRoute, FilterRouteReads, filter_route, zone_maps_come_first};
 use super::project::{limit_over, sort_input, takes_top_k};
 use crate::query::optimizer::PlannerRule;
 use crate::query::plan::{AggregateOp, RangeFoldShape};
 use crate::query::plan::{
     BinaryOp, CountClauses, CountExpr, FilterOp, LimitOp, LogicalExpression, LogicalOperator,
-    LogicalPlan, SkipOp,
+    LogicalPlan, ProjectOp, SkipOp,
 };
 use crate::query::planner::PhysicalPlan;
 use grafeo_common::types::StatementLanguage;
 
 /// The kinds a recipe covers, by name: the set a test pins, so it grows only on purpose.
 #[cfg(test)]
-pub(crate) const COVERED: [&str; 10] = [
+pub(crate) const COVERED: [&str; 11] = [
     "Return",
     "Expand",
     "Filter",
@@ -37,13 +37,14 @@ pub(crate) const COVERED: [&str; 10] = [
     "Seek",
     "NodeScan",
     "Sort",
+    "Project",
     "Limit",
     "Skip",
     "Aggregate",
 ];
 
 /// A prepared plan's recipe: what the physical planner builds for each operator, and the
-/// plan's variable names, which the column names it makes up must skip.
+/// plan's variable names that the column names it makes up must skip.
 #[derive(Debug)]
 pub(crate) struct Recipe {
     root: Step,
@@ -86,6 +87,9 @@ enum Step {
     /// An ORDER BY of properties and variables, over the step of its input's plan
     /// ([`sort_input`]: the RETURN's input when the sort adds its keys to that RETURN).
     Sort(Box<Step>),
+    /// The columns a sort reads, below it, where a LIMIT leaves the other items of a RETURN to
+    /// its own rows (see `optimizer::top_k_projection`): plain properties and variables.
+    Project(Box<Step>),
     /// A LIMIT over its input: over a sort, a top-k when the count takes one
     /// ([`takes_top_k`]).
     Limit(Box<Step>),
@@ -111,6 +115,7 @@ impl Step {
             Self::Seek => "Seek",
             Self::NodeScan => "NodeScan",
             Self::Sort(_) => "Sort",
+            Self::Project(_) => "Project",
             Self::Limit(_) => "Limit",
             Self::Skip(_) => "Skip",
             Self::Aggregate { .. } => "Aggregate",
@@ -126,6 +131,7 @@ impl Step {
         | Self::Filter { input, .. }
         | Self::Closing(input)
         | Self::Sort(input)
+        | Self::Project(input)
         | Self::Limit(input)
         | Self::Skip(input)
         | Self::Aggregate {
@@ -325,14 +331,12 @@ pub(crate) fn recipe_of(
         return Err(Uncovered { kind: "PlanGraph" });
     }
     let root = step_of(&plan.root, inputs)?;
-    let mut names = GrafeoSet::default();
-    crate::query::optimizer::plan_names(&plan.root, &mut names);
     let mut parameters = Vec::new();
     let mut counts = Vec::new();
     parameters_of(&plan.root, plan.count_clauses, &mut parameters, &mut counts)?;
     Ok(Recipe {
         root,
-        names,
+        names: super::edge_names_of(&plan.root),
         parameters,
         counts,
         inputs,
@@ -396,7 +400,12 @@ fn step_of(op: &LogicalOperator, inputs: RouteInputs) -> std::result::Result<Ste
             {
                 return uncovered("ReturnItems");
             }
-            Ok(Step::Sort(below(sort_input(sort))?))
+            Ok(Step::Sort(match sort_input(sort) {
+                LogicalOperator::Project(project) if projects_plainly(project) => {
+                    Box::new(Step::Project(below(&project.input)?))
+                }
+                input => below(input)?,
+            }))
         }
         LogicalOperator::Limit(limit) => Ok(Step::Limit(below(&limit.input)?)),
         LogicalOperator::Skip(skip) => Ok(Step::Skip(below(&skip.input)?)),
@@ -459,14 +468,11 @@ fn step_of(op: &LogicalOperator, inputs: RouteInputs) -> std::result::Result<Ste
                     input: below(&filter.input)?,
                 })
             };
-            match filter_route(&reads, filter, None) {
+            let checked = super::seek::checked_scan(filter);
+            match filter_route(&reads, filter, checked.as_ref(), None) {
                 Ok(FilterRoute::IntersectionClosing) => Ok(Step::Closing(below(&filter.input)?)),
-                Ok(FilterRoute::Generic) => filter_step(false),
-                Ok(FilterRoute::ZoneMapEmpty) => {
-                    match filter_route(&reads, filter, Some(&FilterRoute::ZoneMapEmpty)) {
-                        Ok(FilterRoute::Generic) => filter_step(true),
-                        other => uncovered(kind(&other)),
-                    }
+                Ok(route @ FilterRoute::Generic) => {
+                    filter_step(zone_maps_come_first(&reads, filter, &route))
                 }
                 other => uncovered(kind(&other)),
             }
@@ -489,6 +495,16 @@ fn returns_plainly(ret: &crate::query::plan::ReturnOp) -> bool {
     !ret.items.is_empty()
         && !ret.distinct
         && ret.items.iter().all(|item| is_plain(&item.expression))
+}
+
+/// Whether `project` gives plain properties and variables, and nothing else.
+fn projects_plainly(project: &ProjectOp) -> bool {
+    !project.pass_through_input
+        && project.group_variables.is_empty()
+        && project
+            .projections
+            .iter()
+            .all(|item| is_plain(&item.expression))
 }
 
 /// Whether `filter` equates a property of the node its input scans, with no input of its
@@ -591,8 +607,15 @@ impl Recipe {
             self.inputs,
             "a recipe opened by a planner that reads other route inputs than it was made with"
         );
-        planner.plan_names.borrow_mut().clone_from(&self.names);
-        planner.session_context.warnings.raise_all(plan.warnings);
+        planner
+            .taken_edge_names
+            .borrow_mut()
+            .clone_from(&self.names);
+        planner
+            .written_names
+            .borrow_mut()
+            .clone_from(&plan.written_names);
+        planner.warnings().raise_all(plan.warnings);
         let Some((operator, columns)) = open_step(&self.root, &plan.root, plan.count_clauses, ctx)?
         else {
             return Ok(None);
@@ -715,26 +738,30 @@ fn open_step(
             let Some(filled) = with_the_calls_key(filter, ctx.values)? else {
                 return Ok(None);
             };
-            // As today's route takes it, the zone maps first (`FilterRoute::ZoneMapEmpty`): a
-            // key they exclude gives no rows and no operators past the scan.
-            if planner.rules.has(PlannerRule::ZoneMaps)
-                && planner.reads_the_store_as_planned()
+            let below = super::seek::checked_scan(&filled);
+            let Some(Ok(route)) = Planner::property_index_route(planner, &filled, below.as_ref())
+            else {
+                return Ok(None);
+            };
+            let FilterRoute::PropertyIndex {
+                checked,
+                conditions,
+            } = &route
+            else {
+                return Ok(None);
+            };
+            // As today's route takes it: the zone maps first, unless an index answers. A key they
+            // exclude gives no rows and no operators past the scan.
+            if zone_maps_come_first(planner, &filled, &route)
                 && let Some(empty) = planner.plan_filter_with_zone_maps(&filled)?
             {
                 #[cfg(debug_assertions)]
                 assert_the_seeks_route(planner, &filled, true);
                 return Ok(Some(empty));
             }
-            let Some(Ok(super::filter::FilterRoute::PropertyIndex {
-                checked,
-                conditions,
-            })) = Planner::property_index_route(planner, &filled)
-            else {
-                return Ok(None);
-            };
             #[cfg(debug_assertions)]
             assert_the_seeks_route(planner, &filled, false);
-            planner.plan_filter_with_property_index(&filled, &checked, &conditions)
+            planner.plan_filter_with_property_index(&filled, checked, conditions)
         }
         (Step::NodeScan, LogicalOperator::NodeScan(scan)) => planner.plan_node_scan(scan).map(Some),
         (Step::Sort(input), LogicalOperator::Sort(sort)) => {
@@ -742,6 +769,12 @@ fn open_step(
                 return Ok(None);
             };
             planner.sort_over(sort, None, input_op, columns).map(Some)
+        }
+        (Step::Project(input), LogicalOperator::Project(project)) => {
+            let Some((input_op, columns)) = open(input, &project.input)? else {
+                return Ok(None);
+            };
+            planner.project_over(project, input_op, columns).map(Some)
         }
         (Step::Limit(input), LogicalOperator::Limit(limit)) => {
             let count = count_of(&limit.count, clauses.limit())?;
@@ -806,26 +839,13 @@ fn assert_the_planners_route(
         pushdown_hint: filter.pushdown_hint.clone(),
         input: filter.input.clone(),
     };
-    let Ok(first) = filter_route(planner, &filled, None);
+    let checked = super::seek::checked_scan(&filled);
+    let Ok(first) = filter_route(planner, &filled, checked.as_ref(), None);
     let holds = match (step, &first) {
-        (Step::Closing(_), FilterRoute::IntersectionClosing)
-        | (
-            Step::Filter {
-                zone_maps: false, ..
-            },
-            FilterRoute::Generic,
-        ) => true,
-        (
-            Step::Filter {
-                zone_maps: true, ..
-            },
-            FilterRoute::ZoneMapEmpty,
-        ) => {
-            excluded
-                || matches!(
-                    filter_route(planner, &filled, Some(&first)),
-                    Ok(FilterRoute::Generic)
-                )
+        (Step::Closing(_), FilterRoute::IntersectionClosing) => true,
+        (Step::Filter { zone_maps, .. }, route) => {
+            *zone_maps == zone_maps_come_first(planner, &filled, route)
+                && (excluded || matches!(route, FilterRoute::Generic))
         }
         _ => false,
     };
@@ -836,28 +856,16 @@ fn assert_the_planners_route(
     );
 }
 
-/// That a seek opened with the call's key (`filled`) takes today's route: the zone maps first
-/// when the rule is on and the store is read as planned, empty exactly when they exclude the
-/// key (the seek gave the empty tree when `excluded`), else the property index.
+/// That a seek opened with the call's key (`filled`) takes today's route: the property lookup,
+/// after the zone maps where today's planner checks them (see `zone_maps_come_first`), empty
+/// exactly when they exclude the key (the seek gave the empty tree when `excluded`).
 #[cfg(debug_assertions)]
 fn assert_the_seeks_route(planner: &Planner, filled: &FilterOp, excluded: bool) {
-    let Ok(first) = filter_route(planner, filled, None);
-    let holds = match &first {
-        // Today's planner checks the zone maps itself here: the seek must agree.
-        FilterRoute::ZoneMapEmpty => {
-            let today_excludes = planner
-                .check_zone_map_for_predicate(&filled.predicate, &filled.input)
-                == Some(false);
-            excluded == today_excludes
-                && (today_excludes
-                    || matches!(
-                        filter_route(planner, filled, Some(&first)),
-                        Ok(FilterRoute::PropertyIndex { .. })
-                    ))
-        }
-        FilterRoute::PropertyIndex { .. } => !excluded,
-        _ => false,
-    };
+    let checked = super::seek::checked_scan(filled);
+    let Ok(first) = filter_route(planner, filled, checked.as_ref(), None);
+    let today_excludes = zone_maps_come_first(planner, filled, &first)
+        && planner.check_zone_map_for_predicate(&filled.predicate, &filled.input) == Some(false);
+    let holds = matches!(first, FilterRoute::PropertyIndex { .. }) && excluded == today_excludes;
     assert!(
         holds,
         "a recipe's seek takes another route than today's planner ({}, excluded {excluded}): \

@@ -3,11 +3,12 @@
 #[allow(clippy::wildcard_imports)]
 use super::ast::*;
 use super::lexer::{Lexer, Token, TokenKind};
+use crate::query::float_words::FloatWords;
 use crate::query::keywords::unescape_string;
 use crate::query::limits::{
     Chain, DEFAULT_MAX_IDENTIFIER_LENGTH, NameLimit, Nesting, nesting_error_message,
 };
-use crate::query::schema::IndexOptionValue;
+use crate::query::schema::{IndexOptionValue, element_type_names};
 use grafeo_common::types::{Decimal, DecimalError, DecimalType, MAX_DECIMAL_DIGITS};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result, SourceSpan};
 
@@ -41,23 +42,6 @@ fn string_literal_value(text: &str) -> String {
 /// element types it declares, and whether it is open.
 type GraphTypeBody = (Vec<String>, Vec<String>, Vec<InlineElementType>, bool);
 
-/// The names of the node types and of the edge types among `elements`, in
-/// order of their first occurrence, each once.
-fn element_type_names(elements: &[InlineElementType]) -> (Vec<String>, Vec<String>) {
-    let mut node_types: Vec<String> = Vec::new();
-    let mut edge_types: Vec<String> = Vec::new();
-    for element in elements {
-        let (names, name) = match element {
-            InlineElementType::Node { name, .. } => (&mut node_types, name),
-            InlineElementType::Edge { name, .. } => (&mut edge_types, name),
-        };
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
-    (node_types, edge_types)
-}
-
 /// GQL Parser.
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
@@ -75,6 +59,8 @@ pub struct Parser<'a> {
     /// the lexer reads `"..."` as a string, and only the parser knows where
     /// one stands as a name (see [`Self::note_double_quoted_name`]).
     double_quoted: std::cell::Cell<NameLimit>,
+    /// The variables read so far that are called `inf`, `infinity` or `nan`.
+    float_words: FloatWords,
 }
 
 impl<'a> Parser<'a> {
@@ -97,6 +83,7 @@ impl<'a> Parser<'a> {
             nesting: Nesting::default(),
             name_quote: '`',
             double_quoted: std::cell::Cell::new(NameLimit::new(max)),
+            float_words: FloatWords::default(),
         }
     }
 
@@ -128,6 +115,7 @@ impl<'a> Parser<'a> {
             nesting: *nesting,
             name_quote: '"',
             double_quoted: std::cell::Cell::new(names.cleared()),
+            float_words: FloatWords::default(),
         };
         let clause = parser.parse_match_clause();
         *nesting = parser.nesting;
@@ -473,8 +461,10 @@ impl<'a> Parser<'a> {
         // Check for composite query operators (UNION, EXCEPT, INTERSECT,
         // OTHERWISE). A run of one associative operator is a balanced tree:
         // a UNION of any number of queries stays shallow.
+        // The operands of a set operator see none of each other's variables.
         let mut pending = self.parse_composite_op();
         while let Some(op) = pending {
+            self.float_words.leave(0);
             if !is_associative(op) {
                 let right = self.parse_single_statement()?;
                 self.link_chain()?;
@@ -494,6 +484,7 @@ impl<'a> Parser<'a> {
                 if pending != Some(op) {
                     break;
                 }
+                self.float_words.leave(0);
             }
             left = self
                 .nesting
@@ -793,9 +784,11 @@ impl<'a> Parser<'a> {
 
         // Parse the inner query body (MATCH ... RETURN ...)
         self.enter_subquery()?;
+        let outside = self.float_words.enter();
         let subquery = self.parse_query()?;
         let mut combined = Vec::new();
         while let Some(op) = self.parse_composite_op() {
+            self.float_words.leave(outside);
             combined.push((op, self.parse_query()?));
         }
         self.exit_subquery();
@@ -811,11 +804,13 @@ impl<'a> Parser<'a> {
 
     /// A named optional call uses the same null extension as an optional
     /// inline call. Its empty import scope preserves named calls' constant
-    /// arguments; the enclosing Apply keeps the outer columns itself.
+    /// arguments, but the WHERE after its YIELD may name any variable of the
+    /// row; the enclosing Apply keeps the outer columns itself.
     /// The wildcard returns the procedure's actual output columns, including
     /// defaults when no YIELD was given, in their declared order.
     fn optional_procedure_call(call: CallStatement) -> QueryClause {
         let span = call.span;
+        let scope = call.where_clause.is_none().then(Vec::new);
         QueryClause::InlineCall {
             subquery: QueryStatement {
                 match_clauses: Vec::new(),
@@ -844,7 +839,7 @@ impl<'a> Parser<'a> {
             },
             combined: Vec::new(),
             optional: true,
-            scope: Some(Vec::new()),
+            scope,
         }
     }
 
@@ -877,6 +872,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.float_words
+            .bind(alias.as_deref().unwrap_or(&field_name));
         Ok(YieldItem {
             field_name,
             alias,
@@ -1105,13 +1102,7 @@ impl<'a> Parser<'a> {
                     remove_clauses.push(clause);
                 }
                 TokenKind::With => {
-                    let mut clause = self.parse_with_clause()?;
-                    // LET bindings right after a WITH belong to it.
-                    if self.is_identifier()
-                        && self.get_identifier_name().eq_ignore_ascii_case("LET")
-                    {
-                        clause.let_bindings = self.parse_let_clause()?;
-                    }
+                    let clause = self.parse_with_clause()?;
                     ordered_clauses.push(QueryClause::With(clause.clone()));
                     with_clauses.push(clause);
                 }
@@ -1285,6 +1276,19 @@ impl<'a> Parser<'a> {
         } else {
             (None, None)
         };
+        // ISO/IEC 39075, 14.8 SR 10 c: the two names differ.
+        if ordinality_var.as_ref() == Some(&alias) || offset_var.as_ref() == Some(&alias) {
+            return Err(self.error(&format!(
+                "The position of a FOR needs another name than its item, '{alias}'"
+            )));
+        }
+
+        for name in [Some(&alias), ordinality_var.as_ref(), offset_var.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            self.float_words.bind(name);
+        }
 
         Ok(UnwindClause {
             expression,
@@ -1299,9 +1303,7 @@ impl<'a> Parser<'a> {
         let span_start = self.current.span.start;
         self.expect(TokenKind::Set)?;
 
-        let mut assignments = Vec::new();
-        let mut map_assignments = Vec::new();
-        let mut label_operations = Vec::new();
+        let mut items = Vec::new();
 
         loop {
             // Parse variable name
@@ -1324,7 +1326,7 @@ impl<'a> Parser<'a> {
                     labels.push(self.get_identifier_name());
                     self.advance();
                 }
-                label_operations.push(LabelOperation { variable, labels });
+                items.push(SetItem::Labels(LabelOperation { variable, labels }));
             } else if self.current.kind == TokenKind::Dot {
                 // Property assignment: SET n.prop = value
                 self.advance();
@@ -1339,30 +1341,30 @@ impl<'a> Parser<'a> {
 
                 let value = self.parse_expression()?;
 
-                assignments.push(PropertyAssignment {
+                items.push(SetItem::Property(PropertyAssignment {
                     variable,
                     property,
                     value,
-                });
+                }));
             } else if self.current.kind == TokenKind::Eq {
                 // Map replace: SET n = {key: value, ...}
                 self.advance();
                 let map_expr = self.parse_expression()?;
-                map_assignments.push(MapAssignment {
+                items.push(SetItem::Map(MapAssignment {
                     variable,
                     map_expr,
                     replace: true,
-                });
+                }));
             } else if self.current.kind == TokenKind::Plus {
                 // Map merge: SET n += {key: value, ...}
                 self.advance();
                 self.expect(TokenKind::Eq)?;
                 let map_expr = self.parse_expression()?;
-                map_assignments.push(MapAssignment {
+                items.push(SetItem::Map(MapAssignment {
                     variable,
                     map_expr,
                     replace: false,
-                });
+                }));
             } else {
                 return Err(self.error("Expected '.', ':', '=', or '+=' after variable in SET"));
             }
@@ -1375,9 +1377,7 @@ impl<'a> Parser<'a> {
         }
 
         Ok(SetClause {
-            assignments,
-            map_assignments,
-            label_operations,
+            items,
             span: Some(SourceSpan::new(span_start, self.current.span.end, 1, 1)),
         })
     }
@@ -1455,6 +1455,7 @@ impl<'a> Parser<'a> {
         }
         let alias = self.get_identifier_name();
         self.advance();
+        self.float_words.bind(&alias);
 
         Ok(UnwindClause {
             expression,
@@ -1473,6 +1474,7 @@ impl<'a> Parser<'a> {
             let var = self.parse_binding_name("variable name in LET clause")?;
             self.expect(TokenKind::Eq)?;
             let expr = self.parse_expression()?;
+            self.float_words.bind(&var);
             bindings.push((var, expr));
             if self.current.kind != TokenKind::Comma {
                 break;
@@ -1549,6 +1551,7 @@ impl<'a> Parser<'a> {
         }
         let variable = self.get_identifier_name();
         self.advance();
+        self.float_words.bind(&variable);
 
         // Optional: FIELDTERMINATOR 'char'
         let field_terminator = self.parse_optional_field_terminator()?;
@@ -1594,6 +1597,7 @@ impl<'a> Parser<'a> {
         }
         let variable = self.get_identifier_name();
         self.advance();
+        self.float_words.bind(&variable);
 
         // Optional: FIELDTERMINATOR 'char'
         let field_terminator = self.parse_optional_field_terminator()?;
@@ -1981,7 +1985,9 @@ impl<'a> Parser<'a> {
 
         // Check for pattern alias: identifier = ...
         if self.is_identifier() && self.peek_kind() == TokenKind::Eq {
-            alias = Some(self.get_identifier_name());
+            let name = self.get_identifier_name();
+            self.float_words.bind(&name);
+            alias = Some(name);
             self.advance(); // consume identifier
             self.advance(); // consume =
 
@@ -2076,15 +2082,11 @@ impl<'a> Parser<'a> {
             false
         };
 
-        let mut items = Vec::new();
-        if !is_wildcard {
-            items.push(self.parse_return_item()?);
-
-            while self.current.kind == TokenKind::Comma {
-                self.advance();
-                items.push(self.parse_return_item()?);
-            }
-        }
+        let items = if is_wildcard {
+            Vec::new()
+        } else {
+            self.parse_return_items()?
+        };
 
         // Optional WHERE after WITH
         let where_clause = if self.current.kind == TokenKind::Where {
@@ -2098,7 +2100,6 @@ impl<'a> Parser<'a> {
             items,
             is_wildcard,
             where_clause,
-            let_bindings: Vec::new(),
             span: Some(SourceSpan::new(span_start, self.current.span.end, 1, 1)),
         })
     }
@@ -2186,97 +2187,132 @@ impl<'a> Parser<'a> {
             }))
         } else if self.current.kind == TokenKind::LParen {
             // G047: Parenthesized quantified path continuation: (a)(-[]->(x)){2,5}(b)
-            // The `(` after a node starts a parenthesized subpattern with a quantifier.
-            let sub = self.parse_parenthesized_pattern()?;
-
-            if let Pattern::Quantified {
-                pattern: inner,
-                min,
-                max,
-                subpath_var,
-                path_mode,
-                where_clause,
-                ..
-            } = sub
-            {
-                // Parse optional trailing target node: ...{2,5}(b)
-                let trailing_target = if self.current.kind == TokenKind::LParen {
+            // The `(` after a node starts a parenthesized subpattern.
+            let parenthesized = self.parse_parenthesized_pattern()?;
+            let parts = match &parenthesized {
+                Pattern::Quantified {
+                    pattern, anchors, ..
+                } if anchors.source.is_none() && anchors.target.is_none() => pattern.as_ref(),
+                plain => plain,
+            };
+            if !matches!(parts, Pattern::Path(_) | Pattern::Node(_)) {
+                let is_a_union = matches!(parts, Pattern::Union(_) | Pattern::MultisetUnion(_));
+                let after = if self.current.kind == TokenKind::LParen {
                     Some(self.parse_node_pattern()?)
                 } else {
                     None
                 };
-
-                // A path pattern repeats as a whole: its anchors are the
-                // first and the last node only, and its own end nodes stay
-                // the ends of each repetition.
-                if matches!(inner.as_ref(), Pattern::Path(_)) {
-                    return Ok(Pattern::Quantified {
-                        pattern: inner,
-                        min,
-                        max,
-                        subpath_var,
-                        path_mode,
-                        where_clause,
-                        anchors: QuantifiedAnchors {
-                            source: Some(node),
-                            target: trailing_target,
-                        },
-                    });
+                if ![Some(&node), after.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .all(|node| self.asks_nothing(node))
+                {
+                    return Err(self.node_beside_parts(is_a_union));
                 }
-                // Merge outer anchors into the inner pattern:
-                // Replace inner source with `node`, replace inner last target with trailing_target.
-                let merged = self.merge_quantified_anchors(node, *inner, trailing_target);
-
-                Ok(Pattern::Quantified {
-                    pattern: Box::new(merged),
-                    min,
-                    max,
+                return Ok(parenthesized);
+            }
+            let (pattern, quantifier, subpath_var, path_mode, where_clause) = match parenthesized {
+                Pattern::Quantified {
+                    pattern,
+                    quantifier,
                     subpath_var,
                     path_mode,
                     where_clause,
-                    anchors: QuantifiedAnchors::default(),
-                })
+                    anchors,
+                } if anchors.source.is_none() && anchors.target.is_none() => {
+                    (pattern, quantifier, subpath_var, path_mode, where_clause)
+                }
+                plain => (Box::new(plain), None, None, None, None),
+            };
+            // Parse optional trailing target node: ...{2,5}(b)
+            let trailing_target = if self.current.kind == TokenKind::LParen {
+                Some(self.parse_node_pattern()?)
             } else {
-                // Non-quantified parenthesized pattern after a node: treat the
-                // leading node as a standalone pattern (the parenthesized pattern
-                // is a separate element in the pattern list, not a continuation).
-                Ok(Pattern::Node(node))
-            }
+                None
+            };
+
+            // A path pattern repeats as a whole: its anchors are the first and
+            // the last node only, and its own end nodes stay the ends of each
+            // repetition.
+            Ok(Pattern::Quantified {
+                pattern,
+                quantifier,
+                subpath_var,
+                path_mode,
+                where_clause,
+                anchors: QuantifiedAnchors {
+                    source: Some(node),
+                    target: trailing_target,
+                },
+            })
         } else {
             Ok(Pattern::Node(node))
         }
     }
 
-    /// Merges outer anchor nodes into a quantified inner pattern.
-    ///
-    /// For `(a)(-[r:KNOWS]->(x)){2,5}(b)`, this replaces the inner pattern's
-    /// source with `(a)` and the last target with `(b)`.
-    fn merge_quantified_anchors(
-        &self,
-        source: NodePattern,
-        inner: Pattern,
-        trailing_target: Option<NodePattern>,
-    ) -> Pattern {
-        match inner {
-            Pattern::Path(mut path) => {
-                path.source = source;
-                if let (Some(target), Some(last_edge)) = (trailing_target, path.edges.last_mut()) {
-                    last_edge.target = target;
+    /// Whether `node`, beside a parenthesized pattern whose own first or last node it is, asks
+    /// nothing of that node and gives it no name that the statement reads: the pattern is the same
+    /// without it.
+    fn asks_nothing(&self, node: &NodePattern) -> bool {
+        node.labels.is_empty()
+            && node.label_expression.is_none()
+            && node.properties.is_empty()
+            && node.where_clause.is_none()
+            && node
+                .variable
+                .as_ref()
+                .is_none_or(|name| self.stands_once(name) && !self.returns_every_name())
+    }
+
+    /// Whether `name` stands in the statement once. Text in a string or a comment counts too, and
+    /// a name that holds a quote, which the text may write in another way, never stands once.
+    fn stands_once(&self, name: &str) -> bool {
+        let in_a_name = |c: char| c.is_alphanumeric() || c == '_';
+        !name.contains(['`', '"'])
+            && self
+                .source
+                .match_indices(name)
+                .filter(|(at, _)| {
+                    !self.source[..*at].ends_with(in_a_name)
+                        && !self.source[at + name.len()..].starts_with(in_a_name)
+                })
+                .count()
+                == 1
+    }
+
+    /// Whether a `RETURN *`, `WITH *` or GQL `SELECT *` of the statement passes every name on.
+    fn returns_every_name(&self) -> bool {
+        let mut lexer = Lexer::new(self.source);
+        let mut after_clause = false;
+        loop {
+            let token = lexer.next_token();
+            after_clause = match token.kind {
+                TokenKind::Eof => return false,
+                TokenKind::Star if after_clause => return true,
+                TokenKind::Distinct | TokenKind::All => after_clause,
+                TokenKind::Return | TokenKind::With => true,
+                // The star of a SQL/PGQ SELECT is of the table's columns
+                TokenKind::Identifier => {
+                    self.name_quote == '`' && token.text.eq_ignore_ascii_case("SELECT")
                 }
-                Pattern::Path(path)
-            }
-            Pattern::Node(_) => {
-                // Degenerate case: inner is just a node, not a path.
-                // Wrap source and inner into a path if we have a trailing target.
-                if trailing_target.is_some() {
-                    // Can't meaningfully merge, return source as-is
-                    Pattern::Node(source)
-                } else {
-                    Pattern::Node(source)
-                }
-            }
-            other => other,
+                _ => false,
+            };
         }
+    }
+
+    /// The error for a node beside a parenthesized union, or beside a parenthesized pattern of
+    /// more than one part, that is more than [nothing](Self::asks_nothing).
+    fn node_beside_parts(&self, is_a_union: bool) -> Error {
+        self.error(if is_a_union {
+            "A node beside a parenthesized union cannot have a label, properties, a WHERE or a \
+             name used elsewhere yet: write the node in each branch, without a quantifier on the \
+             union, as in \
+             '((s:A)-[:F]->() | (s:A)-[:F]->()-[:F]->())'"
+        } else {
+            "A node beside a repeated pattern in parentheses of its own cannot have a label, \
+             properties, a WHERE or a name used elsewhere yet: where the outer parentheses repeat \
+             once, leave them out, as in '(s:A) (()-[:F]->()){2} (t)'"
+        })
     }
 
     /// The error for `|` and `|+|` beside each other: a path pattern
@@ -2326,6 +2362,7 @@ impl<'a> Parser<'a> {
         // and the next token is `=` (assignment).
         let subpath_var = if self.is_identifier() && self.peek_kind() == TokenKind::Eq {
             let name = self.get_identifier_name();
+            self.float_words.bind(&name);
             self.advance(); // consume identifier
             self.advance(); // consume `=`
             Some(name)
@@ -2377,8 +2414,7 @@ impl<'a> Parser<'a> {
             self.advance();
             Ok(Pattern::Quantified {
                 pattern: Box::new(inner),
-                min,
-                max: None,
+                quantifier: Some((min, None)),
                 subpath_var,
                 path_mode,
                 where_clause,
@@ -2388,19 +2424,16 @@ impl<'a> Parser<'a> {
             let (min, max) = self.parse_path_quantifier()?;
             Ok(Pattern::Quantified {
                 pattern: Box::new(inner),
-                min: min.unwrap_or(1),
-                max,
+                quantifier: Some((min.unwrap_or(1), max)),
                 subpath_var,
                 path_mode,
                 where_clause,
                 anchors: QuantifiedAnchors::default(),
             })
         } else if subpath_var.is_some() || path_mode.is_some() || where_clause.is_some() {
-            // Has parenthesized-pattern features but no quantifier: treat as {1,1}
             Ok(Pattern::Quantified {
                 pattern: Box::new(inner),
-                min: 1,
-                max: Some(1),
+                quantifier: None,
                 subpath_var,
                 path_mode,
                 where_clause,
@@ -2425,6 +2458,7 @@ impl<'a> Parser<'a> {
         let variable = if self.is_identifier() && !is_starts_labels {
             let name = self.get_identifier_name();
             self.advance();
+            self.float_words.bind(&name);
             Some(name)
         } else if self.is_reserved_word_name() {
             return Err(self.not_a_name_error("node variable"));
@@ -2643,6 +2677,7 @@ impl<'a> Parser<'a> {
                             ) {
                                 let name = self.get_identifier_name();
                                 self.advance();
+                                self.float_words.bind(&name);
                                 Some(name)
                             } else {
                                 None
@@ -2718,6 +2753,7 @@ impl<'a> Parser<'a> {
                             ) {
                                 let name = self.get_identifier_name();
                                 self.advance();
+                                self.float_words.bind(&name);
                                 Some(name)
                             } else {
                                 None
@@ -2823,6 +2859,7 @@ impl<'a> Parser<'a> {
                             ) {
                                 let name = self.get_identifier_name();
                                 self.advance();
+                                self.float_words.bind(&name);
                                 Some(name)
                             } else {
                                 None
@@ -3224,15 +3261,11 @@ impl<'a> Parser<'a> {
             false
         };
 
-        let mut items = Vec::new();
-        if !is_wildcard {
-            items.push(self.parse_return_item()?);
-
-            while self.current.kind == TokenKind::Comma {
-                self.advance();
-                items.push(self.parse_return_item()?);
-            }
-        }
+        let items = if is_wildcard {
+            Vec::new()
+        } else {
+            self.parse_return_items()?
+        };
 
         // Parse optional GROUP BY
         let group_by = if self.current.kind == TokenKind::Group {
@@ -3446,12 +3479,7 @@ impl<'a> Parser<'a> {
             false
         };
 
-        let mut items = Vec::new();
-        items.push(self.parse_return_item()?);
-        while self.current.kind == TokenKind::Comma {
-            self.advance();
-            items.push(self.parse_return_item()?);
-        }
+        let items = self.parse_return_items()?;
 
         // Parse optional GROUP BY
         let group_by = if self.current.kind == TokenKind::Group {
@@ -3500,6 +3528,19 @@ impl<'a> Parser<'a> {
             is_finish: false,
             span: None,
         })
+    }
+
+    fn parse_return_items(&mut self) -> Result<Vec<ReturnItem>> {
+        let mut items = vec![self.parse_return_item()?];
+        while self.current.kind == TokenKind::Comma {
+            self.advance();
+            items.push(self.parse_return_item()?);
+        }
+        // An alias is no name for the items beside it.
+        for alias in items.iter().filter_map(|item| item.alias.as_deref()) {
+            self.float_words.bind(alias);
+        }
+        Ok(items)
     }
 
     fn parse_return_item(&mut self) -> Result<ReturnItem> {
@@ -3617,6 +3658,8 @@ impl<'a> Parser<'a> {
         self.advance(); // consume variable
         self.expect(TokenKind::In)?;
         let list_expr = self.parse_expression()?;
+        let scope = self.float_words.enter();
+        self.float_words.bind(&variable);
 
         // Optional WHERE filter
         let filter_expr = if self.current.kind == TokenKind::Where {
@@ -3636,6 +3679,7 @@ impl<'a> Parser<'a> {
         };
 
         self.expect(TokenKind::RBracket)?;
+        self.float_words.leave(scope);
         Ok(Expression::ListComprehension {
             variable,
             list_expr: Box::new(list_expr),
@@ -3657,7 +3701,10 @@ impl<'a> Parser<'a> {
         let list_expr = self.parse_expression()?;
         // WHERE is required for list predicates
         self.expect(TokenKind::Where)?;
+        let scope = self.float_words.enter();
+        self.float_words.bind(&variable);
         let predicate = self.parse_expression()?;
+        self.float_words.leave(scope);
         self.expect(TokenKind::RParen)?;
         Ok(Expression::ListPredicate {
             kind,
@@ -3687,7 +3734,11 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::In)?;
         let list = self.parse_expression()?;
         self.expect(TokenKind::Pipe)?;
+        let scope = self.float_words.enter();
+        self.float_words.bind(&accumulator);
+        self.float_words.bind(&variable);
         let expression = self.parse_expression()?;
+        self.float_words.leave(scope);
         self.expect(TokenKind::RParen)?;
         Ok(Expression::Reduce {
             accumulator,
@@ -4395,6 +4446,7 @@ impl<'a> Parser<'a> {
 
     /// Parses the bindings and the body of `LET ... IN ... END`, after `LET`.
     fn parse_let_in_expression(&mut self) -> Result<Expression> {
+        let scope = self.float_words.enter();
         let mut bindings = Vec::new();
         loop {
             if !self.is_identifier() {
@@ -4407,6 +4459,7 @@ impl<'a> Parser<'a> {
             // comparison-level operator) so the LET's own IN keyword
             // is not consumed by the binding expression.
             let expr = self.parse_additive_expression()?;
+            self.float_words.bind(&var);
             bindings.push((var, expr));
             if self.current.kind != TokenKind::Comma {
                 break;
@@ -4420,6 +4473,7 @@ impl<'a> Parser<'a> {
         self.advance(); // consume IN
         let body = self.parse_expression()?;
         self.expect(TokenKind::End)?;
+        self.float_words.leave(scope);
         Ok(Expression::LetIn {
             bindings,
             body: Box::new(body),
@@ -4601,16 +4655,13 @@ impl<'a> Parser<'a> {
             _ if self.is_identifier() => {
                 let name = self.get_identifier_name();
 
-                // IEEE 754 special float literals (only when not a function call)
-                if name.eq_ignore_ascii_case("NaN") && self.peek_kind() != TokenKind::LParen {
-                    self.advance();
-                    return Ok(Expression::Literal(Literal::Float(f64::NAN)));
-                }
-                if (name.eq_ignore_ascii_case("Inf") || name.eq_ignore_ascii_case("Infinity"))
+                // `inf`, `infinity` and `nan`: numbers, unless a variable has
+                // the name or a call follows
+                if let Some(number) = self.float_words.read(&name)
                     && self.peek_kind() != TokenKind::LParen
                 {
                     self.advance();
-                    return Ok(Expression::Literal(Literal::Float(f64::INFINITY)));
+                    return Ok(Expression::Literal(Literal::Float(number)));
                 }
 
                 // SESSION_USER: ISO GQL system value expression
@@ -4862,6 +4913,7 @@ impl<'a> Parser<'a> {
                 self.advance();
 
                 // Typed temporal literals: DATE 'str', TIME 'str', DURATION 'str', DATETIME 'str'
+                // (or TIMESTAMP 'str', the same literal: ISO/IEC 39075 21.2)
                 if self.current.kind == TokenKind::String {
                     let upper = name.to_uppercase();
                     let make_val = |parser: &Self| string_literal_value(&parser.current.text);
@@ -4869,7 +4921,7 @@ impl<'a> Parser<'a> {
                         "DATE" => Some(Literal::Date(make_val(self))),
                         "TIME" => Some(Literal::Time(make_val(self))),
                         "DURATION" => Some(Literal::Duration(make_val(self))),
-                        "DATETIME" => Some(Literal::Datetime(make_val(self))),
+                        "DATETIME" | "TIMESTAMP" => Some(Literal::Datetime(make_val(self))),
                         _ => None,
                     };
                     if let Some(lit) = typed_lit {
@@ -5062,8 +5114,10 @@ impl<'a> Parser<'a> {
                     "STRING" | "VARCHAR" | "TEXT" => ("toString", None),
                     "BOOLEAN" | "BOOL" => ("toBoolean", None),
                     "DATE" => ("toDate", None),
-                    "TIME" | "LOCALTIME" => ("toTime", None),
-                    "DATETIME" | "TIMESTAMP" | "LOCALDATETIME" => ("toDatetime", None),
+                    "TIME" => ("toTime", None),
+                    "LOCALTIME" => ("localtime", None),
+                    "DATETIME" | "TIMESTAMP" => ("toDatetime", None),
+                    "LOCALDATETIME" => ("localdatetime", None),
                     "DURATION" => ("toDuration", None),
                     "ZONED DATETIME" => ("toZonedDatetime", None),
                     "ZONED TIME" => ("toZonedTime", None),
@@ -5174,6 +5228,7 @@ impl<'a> Parser<'a> {
     /// Parses the inner query of an EXISTS subquery.
     /// Handles: EXISTS { MATCH (n)-[:REL]->() [WHERE ...] }
     fn parse_exists_inner_query(&mut self) -> Result<QueryStatement> {
+        let scope = self.float_words.enter();
         let mut match_clauses = Vec::new();
 
         // Parse MATCH clauses
@@ -5213,6 +5268,7 @@ impl<'a> Parser<'a> {
         };
 
         // EXISTS doesn't need RETURN - create empty return clause
+        self.float_words.leave(scope);
         Ok(QueryStatement {
             match_clauses,
             where_clause,
@@ -5243,6 +5299,7 @@ impl<'a> Parser<'a> {
     /// Parses the inner query of a VALUE subquery.
     /// Handles: VALUE { MATCH ... [WHERE ...] RETURN expr }
     fn parse_value_subquery_inner(&mut self) -> Result<QueryStatement> {
+        let scope = self.float_words.enter();
         let mut match_clauses = Vec::new();
 
         // Parse MATCH clauses
@@ -5268,6 +5325,7 @@ impl<'a> Parser<'a> {
             return Err(self.error("VALUE subquery requires a RETURN clause"));
         };
 
+        self.float_words.leave(scope);
         Ok(QueryStatement {
             match_clauses,
             where_clause,
@@ -6802,6 +6860,7 @@ impl<'a> Parser<'a> {
         Ok(Statement::Schema(SchemaStatement::AlterGraphType(
             AlterGraphTypeStatement {
                 name,
+                inline_types: Vec::new(),
                 alterations,
                 span,
             },
@@ -8048,6 +8107,12 @@ impl<'a> Parser<'a> {
     }
 
     fn error(&self, message: &str) -> Error {
+        // The lexer's error token of a comment without its end.
+        let message = if self.current.text.starts_with("/*") {
+            "The comment is not closed: '*/' is missing"
+        } else {
+            message
+        };
         Error::from(
             QueryError::new(QueryErrorKind::Syntax, format!("[GQL] {message}"))
                 .with_span(self.current.span)
@@ -8735,6 +8800,31 @@ mod tests {
         }
     }
 
+    /// A SET clause keeps its items in the order written, whatever their kind.
+    #[test]
+    fn the_items_of_a_set_keep_their_order() {
+        let statement = Parser::new(
+            "MATCH (n), (m) SET n:A, n = {id: 9}, n.name = 'x', m += $more, n:B:C, m.age = 3",
+        )
+        .parse()
+        .unwrap();
+        let Statement::Query(query) = statement else {
+            panic!("expected a query");
+        };
+        let items: Vec<String> = query.set_clauses[0]
+            .items
+            .iter()
+            .map(|item| match item {
+                SetItem::Property(set) => format!("{}.{}", set.variable, set.property),
+                SetItem::Map(map) => {
+                    format!("{} {}", map.variable, if map.replace { "=" } else { "+=" })
+                }
+                SetItem::Labels(add) => format!("{}:{}", add.variable, add.labels.join(":")),
+            })
+            .collect();
+        assert_eq!(items, ["n:A", "n =", "n.name", "m +=", "n:B:C", "m.age"]);
+    }
+
     #[test]
     fn test_parse_remove_label() {
         let mut parser = Parser::new("MATCH (n:Person) REMOVE n:Employee RETURN n");
@@ -9066,6 +9156,32 @@ mod tests {
             "MATCH (n) RETURN n -- trailing comment",
             "MATCH (n) RETURN n /* trailing comment */ ;",
             "INSERT (:Person {name: 'Alix'});",
+        ] {
+            assert!(Parser::new(query).parse().is_ok(), "{query}");
+        }
+    }
+
+    /// Reported by weeksie in #881.
+    #[test]
+    fn a_comment_that_is_not_closed_is_a_syntax_error() {
+        for query in [
+            "MATCH (a:Person) RETURN a.name /* LIMIT 1",
+            "MATCH (a:Person) RETURN a.name; /* the end",
+            "MATCH (a:Person) RETURN a.name /*/ LIMIT 1",
+            "MATCH (a:Person) /* RETURN a.name",
+            "MATCH (a:Person) WHERE a.age > /* 30 RETURN a.name",
+            "MATCH (a:Person) DETACH DELETE a /* WHERE a.age > 30",
+            "/* MATCH (a:Person) RETURN a.name",
+        ] {
+            let err = parse_err(query);
+            assert!(err.contains("The comment is not closed"), "{query}: {err}");
+        }
+        for query in [
+            "/**/ MATCH (a:Person) /* a\nb */ RETURN a.name /* c */ ; /* d */",
+            "RETURN '/* text' AS t",
+            "RETURN 1 AS `/* name`",
+            "RETURN 1 AS x // /* one line",
+            "RETURN 1 AS x -- /* one line",
         ] {
             assert!(Parser::new(query).parse().is_ok(), "{query}");
         }
@@ -11345,14 +11461,12 @@ mod tests {
         if let Statement::Query(q) = result.unwrap() {
             let pat = &q.match_clauses[0].patterns[0].pattern;
             if let Pattern::Quantified {
-                min,
-                max,
+                quantifier,
                 path_mode,
                 ..
             } = pat
             {
-                assert_eq!(*min, 2);
-                assert_eq!(*max, Some(5));
+                assert_eq!(*quantifier, Some((2, Some(5))));
                 assert_eq!(*path_mode, Some(PathMode::Trail));
             } else {
                 panic!("Expected Quantified pattern, got {pat:?}");
@@ -11376,14 +11490,12 @@ mod tests {
         if let Statement::Query(q) = result.unwrap() {
             let pat = &q.match_clauses[0].patterns[0].pattern;
             if let Pattern::Quantified {
-                min,
-                max,
+                quantifier,
                 where_clause,
                 ..
             } = pat
             {
-                assert_eq!(*min, 1);
-                assert_eq!(*max, Some(3));
+                assert_eq!(*quantifier, Some((1, Some(3))));
                 assert!(where_clause.is_some(), "WHERE clause should be present");
             } else {
                 panic!("Expected Quantified pattern, got {pat:?}");
@@ -11408,16 +11520,14 @@ mod tests {
         if let Statement::Query(q) = result.unwrap() {
             let pat = &q.match_clauses[0].patterns[0].pattern;
             if let Pattern::Quantified {
-                min,
-                max,
+                quantifier,
                 path_mode,
                 where_clause,
                 subpath_var,
                 ..
             } = pat
             {
-                assert_eq!(*min, 2);
-                assert_eq!(*max, Some(4));
+                assert_eq!(*quantifier, Some((2, Some(4))));
                 assert_eq!(*path_mode, Some(PathMode::Acyclic));
                 assert!(where_clause.is_some());
                 assert!(subpath_var.is_none());
@@ -12512,21 +12622,18 @@ mod tests {
 
     #[test]
     fn test_parse_datetime_literal() {
-        let mut parser = Parser::new("RETURN DATETIME '2024-01-15T14:30:00'");
-        let result = parser.parse().unwrap();
-        if let Statement::Query(query) = result {
-            if let Expression::Literal(Literal::Datetime(s)) =
-                &query.return_clause.items[0].expression
-            {
-                assert_eq!(s, "2024-01-15T14:30:00");
-            } else {
-                panic!(
-                    "Expected Datetime literal, got: {:?}",
-                    query.return_clause.items[0].expression
-                );
-            }
-        } else {
-            panic!("Expected Query statement");
+        for query in [
+            "RETURN DATETIME '2024-01-15T14:30:00'",
+            "RETURN timestamp '2024-01-15T14:30:00'",
+        ] {
+            let Statement::Query(statement) = Parser::new(query).parse().unwrap() else {
+                panic!("{query}: expected a query");
+            };
+            let expression = &statement.return_clause.items[0].expression;
+            assert!(
+                matches!(expression, Expression::Literal(Literal::Datetime(text)) if text == "2024-01-15T14:30:00"),
+                "{query}: {expression:?}"
+            );
         }
     }
 

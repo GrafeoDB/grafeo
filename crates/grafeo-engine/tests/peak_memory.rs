@@ -557,6 +557,44 @@ fn checkpoint_and_open_memory_does_not_grow_with_the_lpg_store() {
     );
 }
 
+/// A full backup gathers a row group a batch of rows at a time: of four times
+/// the people, all in one row group at the default caps, it holds less than half
+/// of the biographies that come with them. What grows is the ids, the adjacency
+/// and the open chunk of the edges, whose values are small. It held the values
+/// of the whole row group.
+#[test]
+fn a_full_backup_holds_a_batch_of_a_row_group() {
+    let _turn = measuring();
+    let held = |people: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peak.grafeo");
+        let config = || Config::persistent(&path).with_wal_durability(DurabilityMode::NoSync);
+        let db = GrafeoDB::with_config(config()).unwrap();
+        add_people(&db, people, 1_024);
+        db.close().unwrap();
+        drop(db);
+        let db = GrafeoDB::with_config(config()).unwrap();
+        // The first one reads the database from its file.
+        db.backup_full(&dir.path().join("first")).unwrap();
+        let (backup, held) = measure(|| db.backup_full(&dir.path().join("second")));
+        backup.unwrap();
+        db.close().unwrap();
+        held.above_before()
+    };
+    let (small, large) = (held(10_000), held(40_000));
+    eprintln!(
+        "a full backup of 10,000 people held {}, of 40,000 {}",
+        mib(small),
+        mib(large)
+    );
+    assert!(
+        large.saturating_sub(small) < 30_000 * 1_024 / 2,
+        "a full backup of 40,000 people held {}, of 10,000 {}",
+        mib(large),
+        mib(small)
+    );
+}
+
 /// The same with the default chunk caps: 131,072 people against 1,310,720,
 /// with biographies of 200 bytes (a row group of 65,536 people is then about
 /// 13 MiB of biographies, 13 chunks of the byte cap). The larger database
@@ -1248,6 +1286,89 @@ fn first_statement(mut body: &str) -> &str {
             return body;
         };
         body = &body[end + 1..];
+    }
+}
+
+// --- Rows held before a write -----------------------------------------------------
+
+/// Writes that hold their rows, which come one at a time from a lookup.
+const HELD: [&str; 2] = [
+    "UNWIND range(1, ROWS) AS i MATCH (n:W {i: i}) MERGE (:W {i: i + ROWS})",
+    "UNWIND range(1, ROWS) AS i MATCH (n:W {i: i}) SET n.v = i WITH n, i WHERE n.v > 0 \
+     MERGE (:Y {i: i})",
+];
+
+/// Runs `query` over `rows` indexed nodes and measures it.
+fn write_of_held_rows(
+    query: &str,
+    rows: usize,
+    config: Config,
+) -> (Result<(), grafeo_common::utils::error::Error>, Measured) {
+    let db = GrafeoDB::with_config(config).unwrap();
+    db.execute(&format!(
+        "UNWIND range(1, {rows}) AS i INSERT (:W {{i: i, v: 1}})"
+    ))
+    .unwrap();
+    db.create_property_index("i").unwrap();
+    let query = query.replace("ROWS", &rows.to_string());
+    let (result, measured) = measure(|| db.execute(&query).map(drop));
+    eprintln!(
+        "{rows} rows held, `{query}`: extra peak {}",
+        mib(measured.above_before())
+    );
+    (result, measured)
+}
+
+/// A held row costs its values, not the room of the chunk it came in: a lookup
+/// gives a chunk per row, and one with room for 2,048 rows takes 170 KiB. With
+/// what the write itself makes, 700 to 900 bytes a row were measured.
+#[test]
+fn rows_held_before_a_write_cost_their_values() {
+    let _turn = measuring();
+    for query in HELD {
+        let peak = |rows| {
+            let (result, measured) = write_of_held_rows(query, rows, Config::in_memory());
+            result.unwrap_or_else(|error| panic!("{query}: {error}"));
+            measured.above_before()
+        };
+        let (few, many) = (peak(2_000), peak(20_000));
+        assert!(
+            many.saturating_sub(few) <= 18_000 * 1_536,
+            "{query}: from {} to {}",
+            mib(few),
+            mib(many)
+        );
+    }
+}
+
+/// The query memory limit stops such a statement near the limit: what it counts
+/// for a held row is what the row takes, a list of 10,000 values included.
+#[test]
+fn rows_held_before_a_write_stop_at_the_query_limit() {
+    let _turn = measuring();
+    const KIB: usize = 1024;
+    const LARGE_VALUES: &str = "UNWIND range(1, ROWS) AS i MATCH (n:W {i: i}) \
+         WITH n, i, range(1, 10000 + i) AS big SET n.v = i \
+         WITH n, i, big WHERE n.v > 0 MERGE (:Y {i: i, s: size(big)})";
+    for (query, rows, limit, allowed) in [
+        (HELD[0], 20_000, 256 * KIB, 1024 * KIB),
+        (HELD[1], 20_000, 256 * KIB, 1024 * KIB),
+        (LARGE_VALUES, 2_000, 16 * 1024 * KIB, 32 * 1024 * KIB),
+    ] {
+        let config = Config::in_memory().with_query_memory_limit(limit);
+        let (result, measured) = write_of_held_rows(query, rows, config);
+        let error = result.expect_err(query);
+        assert_eq!(
+            error.error_code().as_str(),
+            "GRAFEO-S001",
+            "{query}: {error}"
+        );
+        assert!(
+            measured.above_before() <= allowed,
+            "{query}: {} against a limit of {}",
+            mib(measured.above_before()),
+            mib(limit)
+        );
     }
 }
 

@@ -55,9 +55,9 @@ fn explain(db: &GrafeoDB, language: Language, query: &str) -> Result<String, Str
 }
 
 /// The output 0.6.2 gave before EXPLAIN planned physically (54beb354), statement by statement,
-/// with one entry changed since on purpose: 0.6.4 drops a last `RETURN` that gives its
+/// with two entries changed since on purpose: 0.6.4 drops a last `RETURN` that gives its
 /// aggregates as they are, so the count no longer has 0.6.2's `Return (cities AS cities)` over
-/// its `LabelCount`.
+/// its `LabelCount`, and 0.6.5 marks a write that reads all its rows before its first change.
 const TODAY: &[(Language, &str, &str)] = &[
     (
         Language::Gql,
@@ -99,6 +99,12 @@ const TODAY: &[(Language, &str, &str)] = &[
         Language::Gql,
         "MATCH (c:City {name: 'Utrecht'}) SET c.pop = 361",
         "Return ()\n  SetProperty (c.pop)\n    Filter (c.name Eq \"Utrecht\") [index: name]\n      NodeScan (c:City)\n",
+    ),
+    (
+        Language::Gql,
+        "MATCH (c:City) UNWIND [1, 2] AS i WITH c, i, c.pop AS pop SET c.pop = pop + i",
+        // Not 0.6.2's output: `[rows first]` is new in 0.6.5.
+        "Return ()\n  SetProperty (c.pop) [rows first]\n    Project (c, i, c.pop AS pop)\n      Unwind (i)\n        NodeScan (c:City)\n",
     ),
     (
         Language::Gql,

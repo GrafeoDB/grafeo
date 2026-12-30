@@ -196,8 +196,9 @@ pub(crate) fn answers(db: &GrafeoDB) -> Vec<String> {
 /// The account against the walk: each component `memory_usage` reports equals the walk.
 #[track_caller]
 pub(crate) fn assert_account_matches_walk(db: &GrafeoDB, what: &str) {
-    let (store, indexes, mvcc, strings) = db.store().unwrap().memory_breakdown();
+    // First: it reads the rows of a text or vector index that waits, to count its items.
     let usage = db.memory_usage();
+    let (store, indexes, mvcc, strings) = db.store().unwrap().memory_breakdown();
     assert_eq!(
         [
             usage.store.total_bytes,
@@ -216,9 +217,10 @@ pub(crate) fn assert_account_matches_walk(db: &GrafeoDB, what: &str) {
     );
 }
 
-/// What the property, the vector and the text indexes hold in memory.
+/// What the property, the vector and the text indexes hold in memory, by the store's account:
+/// `memory_usage` reads rows to count the items of an index that waits.
 pub(crate) fn index_bytes(db: &GrafeoDB) -> [usize; 3] {
-    let indexes = db.memory_usage().indexes;
+    let (_, indexes, ..) = db.store().unwrap().counted_breakdown();
     [
         indexes.property_index_bytes,
         indexes.vector_indexes.iter().map(|index| index.bytes).sum(),

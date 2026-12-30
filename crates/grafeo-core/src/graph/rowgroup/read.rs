@@ -33,8 +33,10 @@ use super::column::Columns;
 use super::index::TextLimit;
 use super::residency::Missing;
 use super::{Inner, ROWS_PER_GROUP, Read, RowGroupStore, StoreIdentity, locate};
+use crate::execution::operators::value_utils::holds_vector;
 use crate::graph::Direction;
 use crate::graph::lpg::{CompareOp, Edge, Node};
+use crate::graph::property_filter::is_other_form;
 use crate::graph::traits::GraphStore;
 use crate::graph::traits::{
     CommonEdge, EdgeTypeFilter, FilteredHop, HopFrom, IdCursor, KeyColumnGroup, ListLengths,
@@ -111,6 +113,77 @@ fn for_each_row_with_labels(
     rows.dedup();
     rows.into_iter().for_each(seen);
     Ok(())
+}
+
+/// The range test of one group's column, the one rule of the range scans and the range fold: in
+/// place on the column's numbers when it is a hot column of integers or floats without update
+/// chains and the range's bounds are numbers
+/// ([`Column::numbers`](super::column::Column::numbers),
+/// [`ValueRange::numbers`](crate::graph::ValueRange::numbers)); otherwise on each row's value
+/// read at the view. A row whose number a bound gives no order (a NaN) is tested by the range
+/// itself.
+struct RangeTest<'a> {
+    range: &'a crate::graph::ValueRange,
+    numbers: Option<(
+        super::column::Numbers<'a>,
+        crate::graph::traits::NumberRange,
+    )>,
+}
+
+impl<'a> RangeTest<'a> {
+    /// The test of `range`, whose bounds as numbers are `bounds`, on `column` (`None` for a
+    /// column only the file holds, or none).
+    fn new(
+        range: &'a crate::graph::ValueRange,
+        bounds: Option<crate::graph::traits::NumberRange>,
+        column: Option<&'a super::column::Column>,
+    ) -> Self {
+        let numbers = bounds.and_then(|bounds| Some((column?.numbers()?, bounds)));
+        Self { range, numbers }
+    }
+
+    /// Whether the value at `row` lies in the range; off the numbers, the value `read_value`
+    /// reads (and counts).
+    #[inline]
+    fn holds<E>(
+        &self,
+        row: usize,
+        read_value: impl FnOnce() -> std::result::Result<Option<Value>, E>,
+    ) -> std::result::Result<bool, E> {
+        if let Some((numbers, bounds)) = &self.numbers {
+            grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
+            return Ok(numbers
+                .in_range(row, bounds)
+                .unwrap_or_else(|| self.range.contains(&numbers.value(row))));
+        }
+        Ok(read_value()?.is_some_and(|value| self.range.contains(&value)))
+    }
+
+    /// The value at `row` when it lies in the range, `None` when it does not or the row holds
+    /// none: on the numbers, made only for a row in range; off them, the value `read_value`
+    /// reads (and counts), kept when the range holds it.
+    #[inline]
+    fn value_in<E>(
+        &self,
+        row: usize,
+        read_value: impl FnOnce() -> std::result::Result<Option<Value>, E>,
+    ) -> std::result::Result<Option<Value>, E> {
+        let found = match &self.numbers {
+            Some((numbers, bounds)) => {
+                grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
+                match numbers.in_range(row, bounds) {
+                    Some(true) => return Ok(Some(numbers.value(row))),
+                    Some(false) => return Ok(None),
+                    None => Some(numbers.value(row)),
+                }
+            }
+            None => read_value()?,
+        };
+        Ok(match found {
+            Some(value) if self.range.contains(&value) => Some(value),
+            _ => None,
+        })
+    }
 }
 
 /// A hop an intersection reads, its edge types as ids: `None` for every type, empty for
@@ -324,16 +397,16 @@ impl Inner {
         let Some(key) = self.keys.get_id(property) else {
             return Ok(Vec::new());
         };
+        let bounds = range.numbers();
         let mut ids = Vec::new();
         for (index, group) in self.node_groups() {
             let base = index * ROWS_PER_GROUP;
+            let test = RangeTest::new(range, bounds, group.columns.column(key));
             let mut on_file = None;
             for_each_row_with_labels(group, &[label], read, |row| {
-                match group.columns.get_at(key, row, read) {
-                    Ok(value) if value.as_ref().is_some_and(|value| range.contains(value)) => {
-                        ids.push(NodeId::new(base + row as u64));
-                    }
-                    Ok(_) => {}
+                match test.holds(row, || group.columns.get_at(key, row, read)) {
+                    Ok(true) => ids.push(NodeId::new(base + row as u64)),
+                    Ok(false) => {}
                     Err(missing) => {
                         on_file.get_or_insert(missing);
                     }
@@ -520,19 +593,21 @@ impl Inner {
         Ok(false)
     }
 
-    /// Every node row `read` sees whose values meet `conditions`, ascending.
-    fn nodes_matching_at(
+    /// Every node row `read` sees whose value of each key of `conditions` `is` the one wanted,
+    /// ascending.
+    fn nodes_matching_at<T>(
         &self,
-        conditions: &[(&str, Value)],
+        conditions: &[(&str, T)],
         read: Read,
+        is: impl Fn(&Value, &T) -> bool,
     ) -> std::result::Result<Vec<NodeId>, Missing> {
         // The first chunk on file a condition meets: the read loads it and runs again.
         let mut on_file = None;
         let found = self.node_rows(|versions, group, row| {
             versions.get(row).visible(read)
-                && conditions.iter().all(|(key, value)| {
+                && conditions.iter().all(|(key, wanted)| {
                     match self.value_at(&group.columns, row, key, read) {
-                        Ok(seen) => seen.as_ref() == Some(value),
+                        Ok(seen) => seen.is_some_and(|seen| is(&seen, wanted)),
                         Err(missing) => {
                             on_file.get_or_insert(missing);
                             false
@@ -575,6 +650,7 @@ impl Inner {
             return Ok(());
         };
         let keys: Vec<Option<u32>> = read_keys.iter().map(|key| self.keys.get_id(key)).collect();
+        let bounds = range.numbers();
         let mut values: Vec<Option<Value>> = Vec::with_capacity(keys.len());
         let mut stopped = false;
         for (index, group) in self.node_groups() {
@@ -603,6 +679,7 @@ impl Inner {
                 .iter()
                 .map(|read_key| read_key.and_then(|read_key| group.columns.column(read_key)))
                 .collect();
+            let test = RangeTest::new(range, bounds, Some(column));
             // The rows ascend and only this visit moves `resume`, so the
             // group's rows before it are those before its value now.
             let from = resume.get();
@@ -614,19 +691,20 @@ impl Inner {
                 }
                 // A read counts once it found its chunk: a load between
                 // runs counts nothing twice.
-                let found = match column.value_at(row, read) {
-                    Ok(found) => found,
+                let found = test.value_in(row, || {
+                    let found = column.value_at(row, read)?;
+                    count(Work::ColumnRead, 1);
+                    Ok(found)
+                });
+                let value = match found {
+                    Ok(Some(value)) => value,
+                    Ok(None) => {
+                        resume.set(at + 1);
+                        return;
+                    }
                     Err(chunk) => {
                         on_file = Some(group.columns.missing(key, chunk));
                         stopped = true;
-                        return;
-                    }
-                };
-                count(Work::ColumnRead, 1);
-                let value = match found {
-                    Some(value) if range.contains(&value) => value,
-                    _ => {
-                        resume.set(at + 1);
                         return;
                     }
                 };
@@ -693,16 +771,16 @@ impl Inner {
         let Some(key) = self.keys.get_id(property) else {
             return Ok(Vec::new());
         };
+        let bounds = range.numbers();
         let mut ids = Vec::new();
         for (index, group) in self.node_groups() {
             let base = index * ROWS_PER_GROUP;
+            let test = RangeTest::new(range, bounds, group.columns.column(key));
             let mut on_file = None;
             group.versions()?.for_each_visible_row(read, |row| {
-                match group.columns.get_at(key, row, read) {
-                    Ok(value) if value.as_ref().is_some_and(|value| range.contains(value)) => {
-                        ids.push(NodeId::new(base + row as u64));
-                    }
-                    Ok(_) => {}
+                match test.holds(row, || group.columns.get_at(key, row, read)) {
+                    Ok(true) => ids.push(NodeId::new(base + row as u64)),
+                    Ok(false) => {}
                     Err(missing) => {
                         on_file.get_or_insert(missing);
                     }
@@ -1706,6 +1784,19 @@ impl Inner {
     }
 }
 
+/// Reads the row of each id behind those `rows` holds already: a read that met a part on file goes
+/// on with the row that met it.
+fn read_rest<Id, Row>(
+    ids: &[Id],
+    rows: &mut Vec<Row>,
+    mut read: impl FnMut(&Id) -> std::result::Result<Row, Missing>,
+) -> std::result::Result<(), Missing> {
+    for id in &ids[rows.len()..] {
+        rows.push(read(id)?);
+    }
+    Ok(())
+}
+
 /// The reads at a view: existence from the rows' versions, values and
 /// labels from the columns and bitmaps and their update chains, lookups
 /// through a property index from its entries of every version, each one
@@ -1802,6 +1893,16 @@ impl GraphStore for RowGroupStore {
         })
     }
 
+    fn edge_ends(&self, id: EdgeId, view: ReadView) -> Result<Option<(NodeId, NodeId)>> {
+        self.read_with(|inner| {
+            let Some((group, row)) = inner.edge_seen(id.as_u64(), Read::view(view))? else {
+                return Ok(None);
+            };
+            let (start, end, _) = group.ends(row)?;
+            Ok(Some((NodeId::new(start), NodeId::new(end))))
+        })
+    }
+
     fn node_property_batch(
         &self,
         ids: &[NodeId],
@@ -1826,15 +1927,15 @@ impl GraphStore for RowGroupStore {
         }
         let read = Read::view(view);
         self.read_with(|inner| {
-            // Cleared inside `read_with` so a cold-part retry starts empty.
-            out.clear();
+            // Behind the rows it has read before it met a part on file.
+            let rest = &ids[out.len()..];
             // The key's id once for the batch: no node has a key the store has
             // no id for.
             let Some(key) = inner.keys.get_id(key.as_str()) else {
                 out.resize(ids.len(), None);
                 return Ok(());
             };
-            out.reserve(ids.len());
+            out.reserve(rest.len());
             // Cache the last group, its versions and target column across
             // consecutive ids in the same row group.
             let mut cached: Option<(
@@ -1847,8 +1948,8 @@ impl GraphStore for RowGroupStore {
             )> = None;
             // The chunk of the last row read in the target column, and where its dictionary walk
             // is: kept for the ids that follow in the same chunk.
-            let mut cursor = super::column::ColumnCursor::new(ids.len());
-            for id in ids {
+            let mut cursor = super::column::ColumnCursor::new(rest.len());
+            for id in rest {
                 grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
                 let (index, row) = locate(id.as_u64());
                 let entry = match cached {
@@ -1913,12 +2014,13 @@ impl GraphStore for RowGroupStore {
         }
         let read = Read::view(view);
         self.read_with(|inner| {
-            out.clear();
+            // Behind the rows it has read before it met a part on file.
+            let rest = &ids[out.len()..];
             let Some(key) = inner.keys.get_id(key.as_str()) else {
                 out.resize(ids.len(), None);
                 return Ok(());
             };
-            out.reserve(ids.len());
+            out.reserve(rest.len());
             let mut cached: Option<(
                 u64,
                 Option<(
@@ -1927,7 +2029,7 @@ impl GraphStore for RowGroupStore {
                     Option<&super::column::Column>,
                 )>,
             )> = None;
-            for id in ids {
+            for id in rest {
                 grafeo_common::work::count(grafeo_common::work::Work::RowGroupLookup, 1);
                 let (index, row) = locate(id.as_u64());
                 let entry = match cached {
@@ -1973,11 +2075,11 @@ impl GraphStore for RowGroupStore {
         view: ReadView,
     ) -> Result<Vec<FxHashMap<PropertyKey, Value>>> {
         let read = Read::view(view);
+        let mut rows = Vec::with_capacity(ids.len());
         self.read_with(|inner| {
-            ids.iter()
-                .map(|id| inner.node_values_at(*id, None, read))
-                .collect()
-        })
+            read_rest(ids, &mut rows, |id| inner.node_values_at(*id, None, read))
+        })?;
+        Ok(rows)
     }
 
     fn node_properties_selective_batch(
@@ -1987,11 +2089,13 @@ impl GraphStore for RowGroupStore {
         view: ReadView,
     ) -> Result<Vec<FxHashMap<PropertyKey, Value>>> {
         let read = Read::view(view);
+        let mut rows = Vec::with_capacity(ids.len());
         self.read_with(|inner| {
-            ids.iter()
-                .map(|id| inner.node_values_at(*id, Some(keys), read))
-                .collect()
-        })
+            read_rest(ids, &mut rows, |id| {
+                inner.node_values_at(*id, Some(keys), read)
+            })
+        })?;
+        Ok(rows)
     }
 
     fn edge_properties_selective_batch(
@@ -2001,11 +2105,11 @@ impl GraphStore for RowGroupStore {
         view: ReadView,
     ) -> Result<Vec<FxHashMap<PropertyKey, Value>>> {
         let read = Read::view(view);
+        let mut rows = Vec::with_capacity(ids.len());
         self.read_with(|inner| {
-            ids.iter()
-                .map(|id| inner.edge_values_at(*id, keys, read))
-                .collect()
-        })
+            read_rest(ids, &mut rows, |id| inner.edge_values_at(*id, keys, read))
+        })?;
+        Ok(rows)
     }
 
     fn edges(
@@ -2487,7 +2591,12 @@ impl GraphStore for RowGroupStore {
         self.read_with(
             |inner| match inner.indexed_equal_at(property, value, read)? {
                 Some(found) => Ok(found),
-                None => inner.nodes_matching_at(&[(property, value.clone())], read),
+                None => {
+                    let has_vector = holds_vector(value);
+                    inner.nodes_matching_at(&[(property, value)], read, |seen, value| {
+                        seen == *value || is_other_form(seen, value, has_vector)
+                    })
+                }
             },
         )
     }
@@ -2513,7 +2622,7 @@ impl GraphStore for RowGroupStore {
         self.read_with(
             |inner| match inner.indexed_matching_at(labels, conditions, read)? {
                 Some(found) => Ok(found),
-                None => inner.nodes_matching_at(conditions, read),
+                None => inner.nodes_matching_at(conditions, read, |seen, value| seen == value),
             },
         )
     }

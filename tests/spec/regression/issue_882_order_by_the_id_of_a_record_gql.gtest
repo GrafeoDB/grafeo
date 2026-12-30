@@ -1,0 +1,74 @@
+# ORDER BY m._id with a LIMIT (#882): the sort read a property no node has, so the LIMIT kept any row.
+# Reported by Threadwise in #882.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: ORDER BY the id of a returned node with a LIMIT
+  dataset: empty
+
+tests:
+
+  - name: a_limit_after_the_id_of_a_returned_node
+    setup:
+      - "INSERT (:Note {id: 1, text: 'b'}), (:Note {id: 2, text: 'a'})"
+    query: "MATCH (n:Note) RETURN n AS m, n.text AS text ORDER BY m._id DESC LIMIT 1"
+    expect:
+      values: |
+        | m                          | text |
+        | (:Note {id: 2, text: 'a'}) | 'a'  |
+
+  - name: the_id_of_a_returned_node_without_a_limit
+    setup:
+      - "INSERT (:Note {id: 1, text: 'b'}), (:Note {id: 2, text: 'a'})"
+    query: "MATCH (n:Note) RETURN n AS m, n.text AS text ORDER BY m._id DESC"
+    expect:
+      ordered: true
+      values: |
+        | m                          | text |
+        | (:Note {id: 2, text: 'a'}) | 'a'  |
+        | (:Note {id: 1, text: 'b'}) | 'b'  |
+
+  - name: the_id_of_a_node_a_call_body_returns
+    setup:
+      - "INSERT (:Note {id: 1, text: 'b'}), (:Note {id: 2, text: 'a'})"
+    query: "CALL { MATCH (n:Note) RETURN n AS m ORDER BY m._id DESC LIMIT 1 } RETURN m.id AS id, labels(m) AS l"
+    expect:
+      rows:
+        - [2, [Note]]
+
+  - name: delete_the_node_a_call_body_found_by_its_id
+    setup:
+      - "INSERT (:Note {id: 1, text: 'b'}), (:Note {id: 2, text: 'a'})"
+      - "CALL { MATCH (n:Note) RETURN n AS m ORDER BY m._id DESC LIMIT 1 } DELETE m"
+    query: "MATCH (n:Note) RETURN n.id AS id"
+    expect:
+      rows:
+        - [1]
+
+  - name: delete_after_next_the_node_a_limit_found_by_its_id
+    setup:
+      - "INSERT (:P {name: 'Gus'})-[:R]->(:Q), (:P {name: 'Alix'})-[:R]->(:Q), (:P {name: 'Mia'})-[:R]->(:Q)"
+    statements:
+      - "MATCH (p:P) RETURN p AS m ORDER BY m._id DESC LIMIT 1 NEXT DETACH DELETE m"
+      - "MATCH (p:P) RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]
+
+  - name: delete_after_next_the_edge_a_limit_found_by_its_source
+    setup:
+      - "INSERT (:P {name: 'Gus'})-[:R]->(:Q), (:P {name: 'Alix'})-[:R]->(:Q), (:P {name: 'Mia'})-[:R]->(:Q)"
+    statements:
+      - "MATCH (p:P)-[e:R]->(q) RETURN e AS f ORDER BY f._source DESC LIMIT 1 NEXT DELETE f"
+      - "MATCH (p:P)-[:R]->() RETURN p.name AS name ORDER BY name"
+    expect:
+      ordered: true
+      columns: [name]
+      rows:
+        - [Alix]
+        - [Gus]

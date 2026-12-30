@@ -7,10 +7,11 @@ use super::{
     UnionOp, Value, common,
 };
 use crate::query::plan::{
-    DelimScanOp, LimitOp, MarkJoinOp, ParameterScanOp, ProjectOp, Projection, ReturnOp, SkipOp,
-    SortKey, SortOp,
+    DelimScanOp, DistinctColumns, HIDDEN_COLUMN, LimitOp, ParameterScanOp, ProjectOp, Projection,
+    ReturnOp, SkipOp, SortOp, SubqueryJoinOp, SubquerySide, SubqueryTest,
 };
-use grafeo_common::types::LogicalType;
+use grafeo_common::types::{LogicalType, STAR};
+use grafeo_core::execution::operators::{DelimBuffer, DelimReplayOperator, Steps};
 
 impl super::Planner {
     /// Plans a JOIN operator.
@@ -19,11 +20,6 @@ impl super::Planner {
     /// columns by projecting out the right-side copies (whose values are equal
     /// to the left-side copies due to the join condition).
     pub(super) fn plan_join(&self, join: &JoinOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        if matches!(join.join_type, JoinType::Semi | JoinType::Anti)
-            && let Some(shared) = delim_columns(&join.right)
-        {
-            return self.plan_delim_join(join, shared);
-        }
         let (left_op, left_columns) = self.plan_operator(&join.left)?;
         // After a write the right side reads the store as the write left it.
         let left_writes = super::after_write::right_side_runs_after_a_write(&join.left);
@@ -32,6 +28,24 @@ impl super::Planner {
             JoinType::Semi | JoinType::Anti => self.plan_aside(plan_right)?,
             _ => self.plan_beside(&left_columns, plan_right)?,
         };
+
+        // One name is one element: a pattern that binds a name the other side has must meet
+        // it there (`close_cycles`), else a write after it changes what no match gave.
+        debug_assert!(
+            left_columns
+                .iter()
+                .filter(|column| right_columns.contains(column))
+                .all(|shared| {
+                    let is_it = |side: &LogicalExpression| {
+                        matches!(side, LogicalExpression::Variable(name) if name == shared)
+                    };
+                    join.conditions
+                        .iter()
+                        .any(|condition| is_it(&condition.left) && is_it(&condition.right))
+                        || crate::query::optimizer::given_by_the_row(join).contains(shared)
+                }),
+            "a join of {left_columns:?} with {right_columns:?} does not compare each name both have"
+        );
 
         // Full column list before deduplication (HashJoin produces all columns)
         let mut all_columns = left_columns.clone();
@@ -85,12 +99,9 @@ impl super::Planner {
         let join_op: Box<dyn Operator> = Box::new(hash_join);
 
         // Deduplicate shared variable columns: right-side columns that also
-        // appear on the left are redundant (the join guarantees equality).
-        // Skip deduplication for CROSS joins (no equality guarantee).
+        // appear on the left are redundant (the join guarantees equality, or
+        // both are the row's).
         // For RIGHT/FULL joins, use COALESCE to prefer the non-NULL side.
-        if matches!(join.join_type, JoinType::Cross) || join.conditions.is_empty() {
-            return Ok((join_op, all_columns));
-        }
         let needs_coalesce = matches!(join.join_type, JoinType::Right | JoinType::Full);
 
         let left_count = left_columns.len();
@@ -153,6 +164,19 @@ impl super::Planner {
             input_ops.push(op);
             input_columns.push(cols);
         }
+
+        debug_assert!(
+            input_columns.iter().enumerate().all(|(input, columns)| {
+                columns.iter().all(|name| {
+                    mwj.shared_variables.contains(name)
+                        || !input_columns[..input]
+                            .iter()
+                            .any(|other| other.contains(name))
+                })
+            }),
+            "a join of {input_columns:?} on {:?} does not compare each name two inputs have",
+            mwj.shared_variables
+        );
 
         // For each input, find the column indices of the shared variables (join keys)
         let mut join_key_indices: Vec<Vec<usize>> = Vec::with_capacity(mwj.inputs.len());
@@ -289,7 +313,8 @@ impl super::Planner {
         Ok(common::build_distinct(
             input_op,
             columns,
-            distinct.columns.as_deref(),
+            &distinct.columns,
+            &self.written_names.borrow(),
             self.session_context.temporal_comparison,
         ))
     }
@@ -341,105 +366,92 @@ impl super::Planner {
         Ok(common::build_otherwise(left_op, right_op, columns))
     }
 
-    /// Plans the scan that starts a correlated subquery from the outer row.
-    /// The state holds what the Apply imports (`*` expanded to the outer
-    /// columns in `plan_apply`); a scan that names some of them (a `UNION`
-    /// branch that imports less than another) passes on only those, so the
-    /// others stay free names in its plan.
-    /// Plans a semi or anti join whose right side is a decorrelated subquery
-    /// (see `optimizer::delim`): the left input is read once into a
-    /// [`DelimBuffer`](grafeo_core::execution::operators::DelimBuffer), the
-    /// right side starts from its distinct values of the `shared` columns
-    /// (its `DelimScan`), and the join keeps the left rows whose values the
-    /// right side gives (semi) or does not (anti).
-    fn plan_delim_join(
+    /// Plans the joins of a filter with its decorrelated subqueries (see
+    /// `optimizer::delim`), in a loop: each side is a step over the rows the
+    /// side before it keeps (see [`Steps`]).
+    pub(super) fn plan_subquery_join(
         &self,
-        join: &JoinOp,
-        shared: &[String],
+        join: &SubqueryJoinOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let sides = self.plan_delim_sides(&join.left, &join.right, shared)?;
-        let join_type = if join.join_type == JoinType::Anti {
-            PhysicalJoinType::Anti
-        } else {
-            PhysicalJoinType::Semi
-        };
-        let schema = self.derive_schema_from_columns(&sides.left_columns);
-        let operator: Box<dyn Operator> = Box::new(HashJoinOperator::new(
-            sides.rows,
-            sides.subquery,
-            sides.probe_keys,
-            sides.build_keys,
-            join_type,
-            schema,
-        ));
-        Ok((operator, sides.left_columns))
+        let (rows, mut columns) = self.plan_operator(&join.left)?;
+        let mut steps = Steps::over(rows);
+        // PROFILE has a line per side when there are more; one alone is the
+        // operator's own.
+        let listed = join.sides.len() > 1 && self.profiling.get();
+        for side in &join.sides {
+            if self.names_beside_calls.borrow().is_some() {
+                let mut names = std::collections::HashSet::new();
+                super::subquery::names_given(&side.plan, &mut names);
+                Self::check_pattern_names(names, &columns)?;
+            }
+            steps.add(true, |rows| {
+                let step = self.plan_subquery_side(side, rows, &mut columns)?;
+                Ok::<_, Error>(if listed {
+                    self.profiled(step, side.display_label())
+                } else {
+                    step
+                })
+            })?;
+        }
+        Ok((steps.into_operator(), columns))
     }
 
-    /// Plans a mark join (see [`MarkJoinOp`]): the delim join of
-    /// [`Self::plan_delim_join`], which keeps every left row and adds
-    /// whether the subquery matched it as `column`.
-    pub(super) fn plan_mark_join(
+    /// The join of `rows` with one decorrelated subquery: the rows are read
+    /// once into a [`DelimBuffer`], the subquery starts from their distinct
+    /// values of the shared columns (its `DelimScan`), and the join keeps the
+    /// rows whose values the subquery gives (`EXISTS`) or does not (`NOT
+    /// EXISTS`), or keeps them all and adds whether it does to `columns`.
+    fn plan_subquery_side(
         &self,
-        mark: &MarkJoinOp,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let sides = self.plan_delim_sides(&mark.left, &mark.right, &mark.shared)?;
-        let mut schema = self.derive_schema_from_columns(&sides.left_columns);
-        schema.push(LogicalType::Bool);
-        let mut columns = sides.left_columns;
-        columns.push(mark.column.clone());
-        self.set_column_entity(&mark.column, None);
-        let operator: Box<dyn Operator> = Box::new(HashJoinOperator::new(
-            sides.rows,
-            sides.subquery,
-            sides.probe_keys,
-            sides.build_keys,
-            PhysicalJoinType::Mark,
-            schema,
-        ));
-        Ok((operator, columns))
-    }
-
-    /// The two sides of a delim join: `left` read once into a
-    /// [`DelimBuffer`](grafeo_core::execution::operators::DelimBuffer) and
-    /// replayed, and `right` planned with its `DelimScan` reading the
-    /// buffer's distinct values of the `shared` columns.
-    fn plan_delim_sides(
-        &self,
-        left: &LogicalOperator,
-        right: &LogicalOperator,
-        shared: &[String],
-    ) -> Result<DelimSides> {
-        use grafeo_core::execution::operators::{DelimBuffer, DelimReplayOperator};
-
-        let (left_op, left_columns) = self.plan_operator(left)?;
-        let position = |columns: &[String], name: &String| {
-            columns
+        side: &SubquerySide,
+        rows: Box<dyn Operator>,
+        columns: &mut Vec<String>,
+    ) -> Result<Box<dyn Operator>> {
+        let keys_among = |columns: &[String]| {
+            side.shared
                 .iter()
-                .position(|column| column == name)
-                .ok_or_else(|| Error::Internal(format!("a delim join without the column '{name}'")))
+                .map(|name| {
+                    columns
+                        .iter()
+                        .position(|column| column == name)
+                        .ok_or_else(|| {
+                            Error::Internal(format!("a delim join without the column '{name}'"))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()
         };
-        let probe_keys = shared
-            .iter()
-            .map(|name| position(&left_columns, name))
-            .collect::<Result<Vec<_>>>()?;
-        let buffer = DelimBuffer::new(left_op, probe_keys.clone());
+        let probe_keys = keys_among(columns)?;
+        let rows = self.check_elements(rows, columns, &side.elements, side.guard.as_ref())?;
+        let buffer = DelimBuffer::new(rows, probe_keys.clone());
         self.delim_buffers
             .borrow_mut()
             .push((std::sync::Arc::clone(&buffer), self.column_kinds()));
-        let right = self.plan_aside(|| self.plan_operator(right));
+        let subquery = self.plan_aside(|| self.plan_operator(&side.plan));
         self.delim_buffers.borrow_mut().pop();
-        let (subquery, right_columns) = right?;
-        let build_keys = shared
-            .iter()
-            .map(|name| position(&right_columns, name))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(DelimSides {
-            rows: Box::new(DelimReplayOperator::new(buffer)),
-            left_columns,
-            subquery,
-            probe_keys,
-            build_keys,
-        })
+        let (subquery, subquery_columns) = subquery?;
+        let build_keys = keys_among(&subquery_columns)?;
+        let mut schema = self.derive_schema_from_columns(columns);
+        let join_type = match &side.test {
+            SubqueryTest::Exists => PhysicalJoinType::Semi,
+            SubqueryTest::NotExists => PhysicalJoinType::Anti,
+            SubqueryTest::Mark(column) => {
+                schema.push(LogicalType::Bool);
+                columns.push(column.clone());
+                self.set_column_entity(column, None);
+                PhysicalJoinType::Mark
+            }
+        };
+        Ok(Box::new(
+            HashJoinOperator::new(
+                Box::new(DelimReplayOperator::new(buffer)),
+                subquery,
+                probe_keys,
+                build_keys,
+                join_type,
+                schema,
+            )
+            .with_row_keys(),
+        ))
     }
 
     /// Plans the `DelimScan` of the innermost delim join being planned.
@@ -462,6 +474,11 @@ impl super::Planner {
         ))
     }
 
+    /// Plans the scan that starts a correlated subquery from the outer row.
+    /// The state holds what the Apply imports (`*` expanded to the outer
+    /// columns in `plan_apply`); a scan that names some of them (a `UNION`
+    /// branch that imports less than another) passes on only those, so the
+    /// others stay free names in its plan.
     pub(super) fn plan_parameter_scan(
         &self,
         scan: &ParameterScanOp,
@@ -473,11 +490,13 @@ impl super::Planner {
         let columns = state.columns.clone();
         self.set_kinds_of(&columns, kinds);
         let operator: Box<dyn Operator> = Box::new(ParameterScanOperator::new(state));
-        if scan.columns.iter().any(|name| name == "*") || scan.columns == columns {
+        if scan.columns.iter().any(|name| name == STAR) || scan.columns == columns {
             return Ok((operator, columns));
         }
-        let projections = scan
-            .columns
+        let own = (scan.columns.iter()).filter(|name| !name.starts_with(HIDDEN_COLUMN));
+        let mut wanted: Vec<String> = own.cloned().collect();
+        wanted.extend(self.call_columns_around(&scan.columns));
+        let projections = wanted
             .iter()
             .map(|name| {
                 columns
@@ -494,7 +513,7 @@ impl super::Planner {
         let types = vec![LogicalType::Any; projections.len()];
         Ok((
             Box::new(ProjectOperator::new(operator, projections, types)),
-            scan.columns.clone(),
+            wanted,
         ))
     }
 
@@ -504,15 +523,25 @@ impl super::Planner {
     /// injects outer row values into the inner plan via [`ParameterState`].
     /// Below a write, the Apply reads its whole input before the subquery
     /// runs, so that the subquery sees what all the rows wrote (as a scan
-    /// after a write does, see `plan_node_scan`). A unit Apply (`FOREACH`,
-    /// see [`ApplyOp::unit`]) passes its input's rows on with their own
-    /// columns only.
+    /// after a write does, see `plan_node_scan`). So it does when a later row
+    /// could read what the subquery writes for an earlier one (see
+    /// [`reads_its_rows_first`](super::after_write::reads_its_rows_first)); the
+    /// subquery itself sees what it wrote for the rows before. A unit Apply
+    /// (`FOREACH`, see [`ApplyOp::unit`]) passes its input's rows on with their
+    /// own columns only.
     pub(super) fn plan_apply(&self, apply: &ApplyOp) -> Result<(Box<dyn Operator>, Vec<String>)> {
         // A subquery that comes first runs once, on one empty row.
         let (outer_op, outer_columns) = self.plan_input(&apply.input)?;
         // An input a clause read whole already is not read again (see
         // `after_write`).
         let input_writes = super::after_write::writes_pending(&apply.input);
+        let rows_first =
+            self.reads_rows_first(|| super::after_write::body_reads_its_rows_first(apply));
+        let outer_op = if rows_first {
+            self.read_whole(outer_op)
+        } else {
+            outer_op
+        };
         // After a write the subquery reads the store as the write left it.
         let after_a_write = super::after_write::subquery_runs_after_a_write(apply);
         let output = subquery_output(&apply.subplan);
@@ -526,7 +555,7 @@ impl super::Planner {
             if unit {
                 op = op.with_unit();
             }
-            if input_writes {
+            if input_writes && !rows_first {
                 op = op.with_outer_first();
             }
             op
@@ -566,7 +595,8 @@ impl super::Planner {
         }
 
         // Expand wildcard: WITH * imports all outer-scope variables
-        let shared_vars = if apply.shared_variables.len() == 1 && apply.shared_variables[0] == "*" {
+        let shared_vars = if apply.shared_variables.len() == 1 && apply.shared_variables[0] == STAR
+        {
             outer_columns.clone()
         } else {
             apply.shared_variables.clone()
@@ -610,23 +640,20 @@ impl super::Planner {
 /// nodes and edges stay references, so the outer query can match from them,
 /// compare them and take their ids, and resolves them when it returns them.
 /// An `ORDER BY`, `SKIP`, `LIMIT` or `DISTINCT` after the `RETURN` stays on
-/// top. `None` when the subquery does not end in such a `RETURN`, or when its
-/// `ORDER BY` reads a variable the `RETURN` leaves out (only the `RETURN`'s
-/// own planning keeps those for the sort).
-fn subquery_output(subplan: &LogicalOperator) -> Option<LogicalOperator> {
+/// top; an `ORDER BY` may read what the `RETURN` leaves out, so the sort plans
+/// the `RETURN` itself (see [`SortOp::passes_on`]). `None` when no `RETURN` ends the subquery.
+pub(super) fn subquery_output(subplan: &LogicalOperator) -> Option<LogicalOperator> {
     match subplan {
-        LogicalOperator::Return(ret) => return_as_projection(ret),
-        LogicalOperator::Sort(sort) => {
-            if let LogicalOperator::Return(ret) = sort.input.as_ref()
-                && !sort_reads_only_returned(&sort.keys, ret)
-            {
-                return None;
-            }
-            Some(LogicalOperator::Sort(SortOp {
-                keys: sort.keys.clone(),
-                input: Box::new(subquery_output(&sort.input)?),
-            }))
-        }
+        LogicalOperator::Return(ret) => Some(return_as_projection(ret)),
+        LogicalOperator::Sort(sort) => Some(LogicalOperator::Sort(SortOp {
+            keys: sort.keys.clone(),
+            input: if matches!(sort.input.as_ref(), LogicalOperator::Return(_)) {
+                sort.input.clone()
+            } else {
+                Box::new(subquery_output(&sort.input)?)
+            },
+            passes_on: true,
+        })),
         LogicalOperator::Limit(limit) => Some(LogicalOperator::Limit(LimitOp {
             count: limit.count.clone(),
             input: Box::new(subquery_output(&limit.input)?),
@@ -641,60 +668,63 @@ fn subquery_output(subplan: &LogicalOperator) -> Option<LogicalOperator> {
         })),
         // A UNION of such subqueries passes on what each branch returns.
         LogicalOperator::Union(union) => Some(LogicalOperator::Union(UnionOp {
-            inputs: union
-                .inputs
-                .iter()
-                .map(subquery_output)
-                .collect::<Option<_>>()?,
+            inputs: branch_outputs(&union.inputs)?,
         })),
         // So does an OTHERWISE (a MERGE's match, or else its create).
-        LogicalOperator::Otherwise(otherwise) => Some(LogicalOperator::Otherwise(OtherwiseOp {
-            left: Box::new(subquery_output(&otherwise.left)?),
-            right: Box::new(subquery_output(&otherwise.right)?),
-        })),
+        LogicalOperator::Otherwise(otherwise) => {
+            let (left, right) = side_outputs(&otherwise.left, &otherwise.right)?;
+            Some(LogicalOperator::Otherwise(OtherwiseOp { left, right }))
+        }
         // An EXCEPT or INTERSECT of such subqueries passes on what its left branch returns,
         // comparing the elements themselves.
-        LogicalOperator::Except(except) => Some(LogicalOperator::Except(ExceptOp {
-            left: Box::new(subquery_output(&except.left)?),
-            right: Box::new(subquery_output(&except.right)?),
-            all: except.all,
-        })),
-        LogicalOperator::Intersect(intersect) => Some(LogicalOperator::Intersect(IntersectOp {
-            left: Box::new(subquery_output(&intersect.left)?),
-            right: Box::new(subquery_output(&intersect.right)?),
-            all: intersect.all,
-        })),
+        LogicalOperator::Except(except) => {
+            let (left, right) = side_outputs(&except.left, &except.right)?;
+            Some(LogicalOperator::Except(ExceptOp {
+                left,
+                right,
+                all: except.all,
+            }))
+        }
+        LogicalOperator::Intersect(intersect) => {
+            let (left, right) = side_outputs(&intersect.left, &intersect.right)?;
+            Some(LogicalOperator::Intersect(IntersectOp {
+                left,
+                right,
+                all: intersect.all,
+            }))
+        }
         _ => None,
     }
 }
 
-/// Whether every variable the sort `keys` read is a column `ret` returns.
-fn sort_reads_only_returned(keys: &[SortKey], ret: &ReturnOp) -> bool {
-    let returned: Vec<&str> = ret
-        .items
-        .iter()
-        .filter_map(|item| match (&item.alias, &item.expression) {
-            (Some(alias), _) => Some(alias.as_str()),
-            (None, LogicalExpression::Variable(name)) => Some(name.as_str()),
-            _ => None,
+/// The branches of a set operation, each as [`subquery_output`] gives it, and one
+/// without a `RETURN` (the call of a procedure) as it is. `None` when no branch has one.
+fn branch_outputs<'a>(
+    branches: impl IntoIterator<Item = &'a LogicalOperator>,
+) -> Option<Vec<LogicalOperator>> {
+    let mut found = false;
+    let outputs = branches
+        .into_iter()
+        .map(|branch| {
+            let output = subquery_output(branch);
+            found |= output.is_some();
+            output.unwrap_or_else(|| branch.clone())
         })
         .collect();
-    let mut read = Vec::new();
-    for key in keys {
-        super::project::collect_vars(&key.expression, &mut read);
-    }
-    read.iter().all(|name| returned.contains(&name.as_str()))
+    found.then_some(outputs)
+}
+
+/// [`branch_outputs`] of a set operation with two sides.
+fn side_outputs(
+    left: &LogicalOperator,
+    right: &LogicalOperator,
+) -> Option<(Box<LogicalOperator>, Box<LogicalOperator>)> {
+    let mut sides = branch_outputs([left, right])?.into_iter().map(Box::new);
+    Some((sides.next()?, sides.next()?))
 }
 
 /// A `RETURN` as the projection that passes its values on.
-fn return_as_projection(ret: &ReturnOp) -> Option<LogicalOperator> {
-    if ret
-        .items
-        .iter()
-        .any(|item| matches!(&item.expression, LogicalExpression::Variable(name) if name == "*"))
-    {
-        return None;
-    }
+fn return_as_projection(ret: &ReturnOp) -> LogicalOperator {
     let project = LogicalOperator::Project(ProjectOp {
         projections: ret
             .items
@@ -706,36 +736,14 @@ fn return_as_projection(ret: &ReturnOp) -> Option<LogicalOperator> {
             .collect(),
         input: ret.input.clone(),
         pass_through_input: false,
+        group_variables: Vec::new(),
     });
-    Some(if ret.distinct {
+    if ret.distinct {
         LogicalOperator::Distinct(DistinctOp {
             input: Box::new(project),
-            columns: None,
+            columns: DistinctColumns::All,
         })
     } else {
         project
-    })
-}
-
-/// The planned sides of a delim join (see `Planner::plan_delim_sides`).
-struct DelimSides {
-    /// The left rows, replayed from the buffer.
-    rows: Box<dyn Operator>,
-    /// Their columns.
-    left_columns: Vec<String>,
-    /// The subquery, from the buffer's distinct values.
-    subquery: Box<dyn Operator>,
-    /// The shared columns among the rows' columns.
-    probe_keys: Vec<usize>,
-    /// The shared columns among the subquery's columns.
-    build_keys: Vec<usize>,
-}
-
-/// The columns of the `DelimScan` in `plan`, the right side of a delim join,
-/// when it has one.
-fn delim_columns(plan: &LogicalOperator) -> Option<&[String]> {
-    if let LogicalOperator::DelimScan(scan) = plan {
-        return Some(&scan.columns);
     }
-    plan.children().into_iter().find_map(delim_columns)
 }

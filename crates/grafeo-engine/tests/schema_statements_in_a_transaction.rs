@@ -1226,6 +1226,538 @@ fn a_claim_is_released_by_what_undoes_it() {
     }
 }
 
+/// Statements that change one definition, or a rule that a node type holds as well, by definition.
+const ON_ONE_NAME: [&[(Language, &str)]; 4] = [
+    &[
+        (
+            Gql,
+            "CREATE OR REPLACE NODE TYPE Stop (name STRING, zone INT64)",
+        ),
+        (Gql, "ALTER NODE TYPE Stop ADD line INT64"),
+        (Gql, "ALTER NODE TYPE Stop ADD zone FLOAT64"),
+        (Gql, "CREATE GRAPH TYPE t { (:Stop {name STRING}) }"),
+        (
+            Gql,
+            "CREATE OR REPLACE GRAPH TYPE net { (:Stop {name STRING})-[:NEAR]->(:Halt) }",
+        ),
+        (
+            Cypher,
+            "ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING}) }",
+        ),
+        (Gql, "CREATE CONSTRAINT q FOR (s:Stop) ON (s.zone) UNIQUE"),
+        (Gql, "DROP CONSTRAINT r"),
+    ],
+    // A type without a constraint, which can be dropped
+    &[
+        (
+            Gql,
+            "CREATE OR REPLACE NODE TYPE Quay (name STRING, zone INT64)",
+        ),
+        (Gql, "ALTER NODE TYPE Quay ADD line INT64"),
+        (Gql, "DROP NODE TYPE Quay"),
+        (Gql, "CREATE GRAPH TYPE t { (:Quay {name STRING}) }"),
+        (
+            Cypher,
+            "ALTER CURRENT GRAPH TYPE SET { (:Stop {name STRING})-[:NEAR]->(:Quay {name STRING}) }",
+        ),
+        (Gql, "CREATE CONSTRAINT q FOR (s:Quay) ON (s.zone) UNIQUE"),
+    ],
+    &[
+        (Gql, "ALTER EDGE TYPE LEG ADD line INT64"),
+        (Gql, "ALTER EDGE TYPE LEG ADD zone INT64"),
+        (Gql, "CREATE OR REPLACE EDGE TYPE LEG (track INT64)"),
+        (Gql, "DROP EDGE TYPE LEG"),
+    ],
+    &[
+        (Gql, "ALTER GRAPH TYPE net ADD NODE TYPE Quay"),
+        (Gql, "ALTER GRAPH TYPE net ADD NODE TYPE Pier"),
+        (Gql, "ALTER GRAPH TYPE net ADD EDGE TYPE LEG"),
+        (Gql, "CREATE OR REPLACE GRAPH TYPE net { (:Quay) }"),
+        (Gql, "DROP GRAPH TYPE net"),
+    ],
+];
+const OTHER_TYPE: (Language, &str) = (Gql, "CREATE NODE TYPE Other (k INT64)");
+
+/// A database with the types those statements change, and the rule `r` on `Stop`.
+fn with_types() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    for statement in [
+        "CREATE NODE TYPE Stop (name STRING)",
+        "CREATE NODE TYPE Quay (name STRING)",
+        "CREATE NODE TYPE Pier (name STRING)",
+        "CREATE EDGE TYPE LEG (km INT64)",
+        "CREATE GRAPH TYPE net { (:Harbour {name STRING}) }",
+        "CREATE CONSTRAINT r FOR (s:Stop) ON (s.name) UNIQUE",
+    ] {
+        db.session().execute(statement).unwrap();
+    }
+    db
+}
+
+fn types_and_rules(db: &GrafeoDB) -> [Vec<String>; 4] {
+    [NODE_TYPES, EDGE_TYPES, GRAPH_TYPES, CONSTRAINTS].map(|read| catalog(&db.session(), read))
+}
+
+/// What `statements` leave, each on its own; `None` when one fails.
+fn one_by_one(statements: &[(Language, &str)]) -> Option<[Vec<String>; 4]> {
+    let db = with_types();
+    for (language, statement) in statements {
+        run(&db.session(), *language, statement).ok()?;
+    }
+    Some(types_and_rules(&db))
+}
+
+/// Two changes of one definition end as if they ran one after the other, or one of them fails.
+/// A transaction that had its view of the schema put its own copy of the definition in the place
+/// of what another commit made of it since: a property, a listed type or a rule was gone.
+#[test]
+fn a_change_of_a_type_beside_an_open_transaction_is_not_lost() {
+    let mut wrong = Vec::new();
+    // The first transaction's change comes before the second's or after it, the second is on its
+    // own or in a transaction, and the first had its view of the schema before both or not.
+    for way in 0..8 {
+        let [first_begins, alone, viewed] = [1, 2, 4].map(|bit| way & bit != 0);
+        for statements in ON_ONE_NAME {
+            for mine in statements {
+                for theirs in statements {
+                    let db = with_types();
+                    let (mut first, mut second) = (db.session(), db.session());
+                    let mut done = Vec::new();
+                    first.begin_transaction().unwrap();
+                    if viewed {
+                        run(&first, OTHER_TYPE.0, OTHER_TYPE.1).unwrap();
+                    }
+                    if first_begins {
+                        run(&first, mine.0, mine.1).unwrap();
+                    }
+                    let case = format!(
+                        "first begins {first_begins}, alone {alone}, viewed {viewed}: `{}` \
+                         beside `{}`",
+                        mine.1, theirs.1
+                    );
+                    if !alone {
+                        second.begin_transaction().unwrap();
+                    }
+                    if run(&second, theirs.0, theirs.1).is_ok() {
+                        if !alone {
+                            second
+                                .commit()
+                                .unwrap_or_else(|error| panic!("{case}: {error}"));
+                        }
+                        done.push(*theirs);
+                    }
+                    if first_begins || run(&first, mine.0, mine.1).is_ok() {
+                        match first.commit() {
+                            Ok(()) => {
+                                done.extend(viewed.then_some(OTHER_TYPE));
+                                done.push(*mine);
+                            }
+                            Err(error) => assert!(is_a_conflict(&error), "{case}: {error}"),
+                        }
+                    } else {
+                        first.rollback().unwrap();
+                    }
+                    assert!(!done.is_empty(), "{case}: both refused");
+                    let found = types_and_rules(&db);
+                    let in_order = one_by_one(&done);
+                    done.reverse();
+                    if ![in_order, one_by_one(&done)].contains(&Some(found.clone())) {
+                        wrong.push(format!("{case}\n   {found:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The conflict stores nothing of the transaction, and the same transaction again commits.
+#[test]
+fn a_transaction_refused_for_a_changed_type_commits_the_next_time() {
+    let db = with_types();
+    let mut first = db.session();
+    let mut attempt = |other: Option<&str>| {
+        first.begin_transaction().unwrap();
+        run(&first, OTHER_TYPE.0, OTHER_TYPE.1).unwrap();
+        first.execute("INSERT (:Marker)").unwrap();
+        if let Some(other) = other {
+            db.execute(other).unwrap();
+        }
+        first
+            .execute("ALTER NODE TYPE Stop ADD line INT64")
+            .unwrap();
+        first.commit()
+    };
+    let error = attempt(Some("ALTER NODE TYPE Stop ADD zone INT64")).unwrap_err();
+    assert!(is_a_conflict(&error), "{error}");
+    assert!(error.to_string().contains("node type 'Stop'"), "{error}");
+    assert_eq!(markers(&db.session()), 0);
+    assert_eq!(
+        Some(types_and_rules(&db)),
+        one_by_one(&[(Gql, "ALTER NODE TYPE Stop ADD zone INT64")])
+    );
+    attempt(None).unwrap();
+    assert_eq!(markers(&db.session()), 1);
+    assert_eq!(
+        Some(types_and_rules(&db)),
+        one_by_one(&[
+            (Gql, "ALTER NODE TYPE Stop ADD zone INT64"),
+            OTHER_TYPE,
+            (Gql, "ALTER NODE TYPE Stop ADD line INT64"),
+        ])
+    );
+}
+
+/// What does not touch the definition another commit changed still commits.
+#[test]
+fn a_change_of_another_definition_commits() {
+    let ours: [&[&str]; 4] = [
+        &["ALTER NODE TYPE Quay ADD line INT64"],
+        &["CREATE CONSTRAINT h FOR (q:Quay) ON (q.name) UNIQUE"],
+        // Two rules on one type: each is added to the type as it is.
+        &["CREATE CONSTRAINT q FOR (s:Stop) ON (s.zone) UNIQUE"],
+        // Undone before the commit.
+        &[
+            "SAVEPOINT s",
+            "ALTER NODE TYPE Stop ADD line INT64",
+            "ROLLBACK TO SAVEPOINT s",
+        ],
+    ];
+    for theirs in [
+        "CREATE CONSTRAINT z FOR (s:Stop) ON (s.id) UNIQUE",
+        "ALTER NODE TYPE Stop ADD zone INT64",
+    ] {
+        for statements in ours {
+            let db = with_types();
+            let mut first = db.session();
+            first.begin_transaction().unwrap();
+            run(&first, OTHER_TYPE.0, OTHER_TYPE.1).unwrap();
+            db.execute(theirs).unwrap();
+            for statement in statements {
+                first.execute(statement).unwrap();
+            }
+            first
+                .commit()
+                .unwrap_or_else(|error| panic!("{statements:?} beside `{theirs}`: {error}"));
+        }
+    }
+    // Before the transaction's first schema statement: it sees the change.
+    let db = with_types();
+    let mut first = db.session();
+    first.begin_transaction().unwrap();
+    first.execute("INSERT (:Marker)").unwrap();
+    db.execute("ALTER NODE TYPE Stop ADD zone INT64").unwrap();
+    first
+        .execute("ALTER NODE TYPE Stop ADD line INT64")
+        .unwrap();
+    first.commit().unwrap();
+}
+
+/// Statements of one session, each side of a pair on its own.
+type Steps = &'static [&'static str];
+
+const STOP: &str = "CREATE NODE TYPE Stop (name STRING)";
+const LEG: &str = "CREATE EDGE TYPE LEG (km INT64)";
+const NET: &str = "CREATE GRAPH TYPE net (NODE TYPE Stop)";
+const LINES: &str = "CREATE GRAPH TYPE lines (EDGE TYPE LEG)";
+const TRAM: &str = "CREATE GRAPH tram TYPED net";
+const IN_DEPOT: &str = "SESSION SET SCHEMA depot";
+
+/// What there is, the drop of some of it, and what starts to use that.
+const DROPPED_AND_USED: [(Steps, Steps, Steps); 14] = [
+    (&[STOP, NET], &["DROP GRAPH TYPE net"], &[TRAM]),
+    // The name is there again, but the graph is not of the new type.
+    (&[STOP, NET], &["DROP GRAPH TYPE net", NET], &[TRAM]),
+    (
+        &[STOP, NET],
+        &["CREATE OR REPLACE GRAPH TYPE net (NODE TYPE Stop)"],
+        &[TRAM],
+    ),
+    (&[STOP], &["DROP NODE TYPE Stop"], &[NET]),
+    (&[LEG], &["DROP EDGE TYPE LEG"], &[LINES]),
+    // Listed by a graph type before, so a new one that lists it does not change it.
+    (
+        &[STOP, NET, "DROP GRAPH TYPE net"],
+        &["DROP NODE TYPE Stop"],
+        &[NET],
+    ),
+    (
+        &[LEG, LINES, "DROP GRAPH TYPE lines"],
+        &["DROP EDGE TYPE LEG"],
+        &[LINES],
+    ),
+    (
+        &[STOP, LEG, NET],
+        &["DROP EDGE TYPE LEG"],
+        &["ALTER GRAPH TYPE net ADD EDGE TYPE LEG"],
+    ),
+    (
+        &[STOP, NET, TRAM, "CREATE NODE TYPE Quay (name STRING)"],
+        &["DROP NODE TYPE Quay"],
+        &["ALTER GRAPH TYPE net ADD NODE TYPE Quay"],
+    ),
+    (
+        &["CREATE SCHEMA depot"],
+        &["DROP SCHEMA depot"],
+        &[IN_DEPOT, STOP],
+    ),
+    (
+        &["CREATE SCHEMA depot"],
+        &["DROP SCHEMA depot"],
+        &[IN_DEPOT, LEG],
+    ),
+    // A slash of the type's own name.
+    (
+        &["CREATE SCHEMA depot"],
+        &["DROP SCHEMA depot"],
+        &[IN_DEPOT, "CREATE NODE TYPE `x/y` (k INT64)"],
+    ),
+    (
+        &["CREATE SCHEMA depot"],
+        &["DROP SCHEMA depot"],
+        &[IN_DEPOT, "CREATE GRAPH TYPE net { (:Halt) }"],
+    ),
+    (
+        &["CREATE SCHEMA depot"],
+        &["DROP SCHEMA depot"],
+        &[IN_DEPOT, "CREATE GRAPH tram"],
+    ),
+];
+
+fn run_all(session: &Session, steps: Steps) -> grafeo_common::utils::error::Result<()> {
+    steps.iter().try_for_each(|step| run(session, Gql, step))
+}
+
+/// A new database after each of `parts`, each in a session of its own; `None` when one fails.
+fn after_each(parts: &[Steps]) -> Option<GrafeoDB> {
+    let db = GrafeoDB::new_in_memory();
+    for steps in parts {
+        run_all(&db.session(), steps).ok()?;
+    }
+    Some(db)
+}
+
+/// The definitions and graphs outside a schema and in the schema `depot`, and whether the graph
+/// `tram` takes a node of no type.
+fn all_definitions(db: &GrafeoDB) -> Vec<Vec<String>> {
+    let (outside, inside) = (db.session(), db.session());
+    let there = run(&inside, Gql, IN_DEPOT).is_ok();
+    let sessions = [Some(&outside), there.then_some(&inside)];
+    let reads = [NODE_TYPES, EDGE_TYPES, GRAPH_TYPES, GRAPHS, SCHEMAS];
+    sessions
+        .into_iter()
+        .flatten()
+        .flat_map(|session| {
+            let shown = reads.map(|read| catalog(session, read));
+            let takes_any = run_all(session, &["USE GRAPH tram", "INSERT (:Elsewhere)"]).is_ok();
+            shown.into_iter().chain([vec![takes_any.to_string()]])
+        })
+        .collect()
+}
+
+/// A drop beside a commit that starts to use what it drops, and the reverse: as if one ran after
+/// the other, or the transaction fails. What is dropped does not change by its use, so the
+/// commit of both left a graph without its rules, or a type in a schema that was gone.
+#[test]
+fn a_drop_beside_a_new_use_of_it_does_not_commit() {
+    let mut wrong = Vec::new();
+    for (setup, drop, used) in DROPPED_AND_USED {
+        for (mine, theirs) in [(drop, used), (used, drop)] {
+            let case = format!("{mine:?} beside {theirs:?}");
+            let db = after_each(&[setup]).unwrap_or_else(|| panic!("{case}: the setup"));
+            let mut first = db.session();
+            first.begin_transaction().unwrap();
+            run(&first, OTHER_TYPE.0, OTHER_TYPE.1).unwrap();
+            run_all(&db.session(), theirs).unwrap_or_else(|error| panic!("{case}: {error}"));
+            if run_all(&first, mine).is_err() {
+                first.rollback().unwrap();
+                continue;
+            }
+            match first.commit() {
+                Ok(()) => {
+                    let orders = [[theirs, mine], [mine, theirs]]
+                        .map(|[one, two]| after_each(&[setup, &[OTHER_TYPE.1], one, two]));
+                    let found = all_definitions(&db);
+                    if !orders
+                        .iter()
+                        .flatten()
+                        .any(|db| all_definitions(db) == found)
+                    {
+                        wrong.push(format!("{case}: {found:?}"));
+                    }
+                }
+                Err(error) => assert!(is_a_conflict(&error), "{case}: {error}"),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The rules of a graph hold after its transaction or the drop of its type failed.
+#[test]
+fn a_graph_keeps_the_type_another_transaction_drops() {
+    let db = after_each(&[&[STOP, NET]]).unwrap();
+    let mut first = db.session();
+    first.begin_transaction().unwrap();
+    run(&first, OTHER_TYPE.0, OTHER_TYPE.1).unwrap();
+    db.execute(TRAM).unwrap();
+    first.execute("DROP GRAPH TYPE net").unwrap();
+    let error = first.commit().unwrap_err();
+    assert!(is_a_conflict(&error), "{error}");
+    assert!(error.to_string().contains("graph type 'net'"), "{error}");
+    let tram = db.session();
+    tram.execute("USE GRAPH tram").unwrap();
+    assert!(tram.execute("INSERT (:Other {k: 1})").is_err());
+    tram.execute("INSERT (:Stop {name: 'Amsterdam'})").unwrap();
+}
+
+/// A schema is not empty while it holds a graph its own transaction made, as outside one: the
+/// drop is refused at once, not by the commit.
+#[test]
+fn a_schema_with_a_graph_of_the_transaction_is_not_dropped() {
+    const ALONE_AND_TOGETHER: [Steps; 2] = [&[], &["START TRANSACTION"]];
+    for begin in ALONE_AND_TOGETHER {
+        let db = after_each(&[&["CREATE SCHEMA depot"]]).unwrap();
+        let session = db.session();
+        run_all(&session, begin).unwrap();
+        run_all(
+            &session,
+            &[IN_DEPOT, "CREATE GRAPH tram", "SESSION RESET SCHEMA"],
+        )
+        .unwrap();
+        let error = session.execute("DROP SCHEMA depot").unwrap_err();
+        assert!(error.to_string().contains("is not empty"), "{error}");
+        session.execute("SESSION SET SCHEMA depot").unwrap();
+        session.execute("DROP GRAPH tram").unwrap();
+        session.execute("SESSION RESET SCHEMA").unwrap();
+        session.execute("DROP SCHEMA depot").unwrap();
+        if !begin.is_empty() {
+            session.execute("COMMIT").unwrap();
+        }
+        assert!(after_each(&[]).is_some_and(|new| all_definitions(&new) == all_definitions(&db)));
+    }
+}
+
+/// `DROP PROPERTY GRAPH` drops a graph and then its type: its own graph is no other use of the type,
+/// a graph another commit made of it is.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn a_property_graph_is_dropped_unless_another_graph_has_its_type() {
+    for used in [false, true] {
+        let db = GrafeoDB::new_in_memory();
+        db.session()
+            .execute_sql("CREATE PROPERTY GRAPH shop NODE TABLES (Item (id INTEGER PRIMARY KEY))")
+            .unwrap();
+        let mut first = db.session();
+        first.begin_transaction().unwrap();
+        run(&first, OTHER_TYPE.0, OTHER_TYPE.1).unwrap();
+        if used {
+            db.execute("CREATE GRAPH tram TYPED shop").unwrap();
+        }
+        first.execute_sql("DROP PROPERTY GRAPH shop").unwrap();
+        match first.commit() {
+            Ok(()) => assert!(!used),
+            Err(error) => assert!(used && is_a_conflict(&error), "used {used}: {error}"),
+        }
+    }
+}
+
+/// What must commit: a transaction that drops what uses a definition with it, and statements that
+/// have nothing to do with a name of what is not there, which a schema may hold.
+#[test]
+fn a_name_of_what_is_not_there_refuses_no_other_statement() {
+    const UNRELATED: Steps = &["CREATE NODE TYPE Quay (name STRING)"];
+    const LISTS_NOTHING: &str = "ALTER GRAPH TYPE net ADD NODE TYPE Nowhere";
+    const LISTED_WHEN_GONE: Steps = &[
+        "DROP EDGE TYPE LEG",
+        "ALTER GRAPH TYPE net ADD EDGE TYPE LEG",
+    ];
+    let cases: [(Steps, Steps, Steps); 13] = [
+        (
+            &[STOP, NET, TRAM],
+            &[
+                "DROP GRAPH tram",
+                "DROP GRAPH TYPE net",
+                "DROP NODE TYPE Stop",
+            ],
+            UNRELATED,
+        ),
+        (&[STOP, NET], &["DROP GRAPH TYPE net", NET], UNRELATED),
+        (
+            &[
+                STOP,
+                LEG,
+                NET,
+                "ALTER GRAPH TYPE net ADD EDGE TYPE LEG",
+                TRAM,
+            ],
+            &[
+                "ALTER GRAPH TYPE net DROP EDGE TYPE LEG",
+                "DROP EDGE TYPE LEG",
+            ],
+            UNRELATED,
+        ),
+        (
+            &["CREATE SCHEMA depot", IN_DEPOT, STOP],
+            &[
+                IN_DEPOT,
+                "DROP NODE TYPE Stop",
+                "SESSION RESET SCHEMA",
+                "DROP SCHEMA depot",
+            ],
+            UNRELATED,
+        ),
+        (
+            &["CREATE SCHEMA depot", IN_DEPOT, "CREATE GRAPH tram"],
+            &[
+                IN_DEPOT,
+                "DROP GRAPH tram",
+                "SESSION RESET SCHEMA",
+                "DROP SCHEMA depot",
+            ],
+            UNRELATED,
+        ),
+        (
+            &[],
+            &["CREATE SCHEMA depot", IN_DEPOT, STOP, NET, TRAM],
+            UNRELATED,
+        ),
+        (&[STOP, NET], &[LISTS_NOTHING], UNRELATED),
+        (&[STOP, NET], UNRELATED, &[LISTS_NOTHING]),
+        (&[STOP, NET, LISTS_NOTHING], UNRELATED, &[LEG]),
+        (
+            &[STOP, NET, LEG, LISTS_NOTHING],
+            &["DROP EDGE TYPE LEG"],
+            UNRELATED,
+        ),
+        (&["CREATE SCHEMA depot"], UNRELATED, &["DROP SCHEMA depot"]),
+        (&[STOP, NET, LEG], LISTED_WHEN_GONE, UNRELATED),
+        (&[STOP, NET, LEG], UNRELATED, LISTED_WHEN_GONE),
+    ];
+    for (setup, mine, theirs) in cases {
+        for theirs_first in [true, false] {
+            let case = format!("{mine:?} beside {theirs:?}, theirs first {theirs_first}");
+            let db = after_each(&[setup]).unwrap_or_else(|| panic!("{case}: the setup"));
+            let mut first = db.session();
+            first.begin_transaction().unwrap();
+            run(&first, OTHER_TYPE.0, OTHER_TYPE.1).unwrap();
+            let other = || {
+                run_all(&db.session(), theirs).unwrap_or_else(|error| panic!("{case}: {error}"));
+            };
+            if theirs_first {
+                other();
+            }
+            run_all(&first, mine).unwrap_or_else(|error| panic!("{case}: {error}"));
+            if !theirs_first {
+                other();
+            }
+            first
+                .commit()
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+        }
+    }
+}
+
 /// Names of different kinds do not clash, and neither do different names.
 #[test]
 fn a_claim_covers_its_own_name_only() {

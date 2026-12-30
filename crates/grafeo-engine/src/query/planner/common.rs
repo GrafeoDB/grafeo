@@ -5,8 +5,11 @@
 //! Each function takes already-planned input operators and column lists,
 //! plus a schema derivation function to handle LPG vs RDF type differences.
 
+use std::collections::BTreeSet;
+
 use crate::query::plan::{
-    BinaryOp, ListPredicateKind, LogicalExpression, LogicalOperator, MapProjectionEntry, UnaryOp,
+    BinaryOp, DistinctColumns, ListPredicateKind, LogicalExpression, LogicalOperator,
+    MapProjectionEntry, UnaryOp, is_unnamed,
 };
 use grafeo_common::types::{LogicalType, TemporalComparison, Value};
 use grafeo_common::utils::error::{Error, Result};
@@ -38,25 +41,36 @@ pub(crate) fn build_skip(
 
 /// Builds a DISTINCT physical operator.
 ///
-/// Handles both full-row dedup and column-specific dedup (when `distinct.columns` is set).
+/// It compares the columns `compared` says; over none of them every row is the same.
+/// `written` holds the names of the statement that start with `_`, which a `*` stands for.
 /// The keys read a local datetime against a zoned one as `temporal` reads it
 /// (the statement's `=`; `TypesApart` for SPARQL, which compares its terms as
 /// they are).
 pub(crate) fn build_distinct(
     input: Box<dyn Operator>,
     columns: Vec<String>,
-    distinct_columns: Option<&[String]>,
+    compared: &DistinctColumns,
+    written: &BTreeSet<String>,
     temporal: TemporalComparison,
 ) -> (Box<dyn Operator>, Vec<String>) {
-    let col_indices: Vec<usize> = distinct_columns
-        .into_iter()
-        .flatten()
-        .filter_map(|name| columns.iter().position(|c| c == name))
-        .collect();
-    let operator = if col_indices.is_empty() {
-        DistinctOperator::new(input)
-    } else {
-        DistinctOperator::on_columns(input, col_indices)
+    let positions = match compared {
+        DistinctColumns::All => None,
+        DistinctColumns::Only(names) => {
+            let found: Vec<usize> = names
+                .iter()
+                .filter_map(|name| columns.iter().position(|column| column == name))
+                .collect();
+            (!found.is_empty()).then_some(found)
+        }
+        DistinctColumns::Star(unnamed) => Some(
+            (0..columns.len())
+                .filter(|&position| !is_unnamed(&columns[position], unnamed, written))
+                .collect(),
+        ),
+    };
+    let operator = match positions {
+        None => DistinctOperator::new(input),
+        Some(positions) => DistinctOperator::on_columns(input, positions),
     };
     (Box::new(operator.with_temporal(temporal)), columns)
 }
@@ -509,7 +523,7 @@ pub(crate) fn build_compatible_anti_join(
 
 /// Finds shared variable names between two column lists and returns
 /// `(left_indices, right_indices)` for use as join keys.
-fn find_shared_join_keys(left: &[String], right: &[String]) -> (Vec<usize>, Vec<usize>) {
+pub(super) fn find_shared_join_keys(left: &[String], right: &[String]) -> (Vec<usize>, Vec<usize>) {
     let mut probe_keys = Vec::new();
     let mut build_keys = Vec::new();
     for (right_idx, right_col) in right.iter().enumerate() {
@@ -524,8 +538,12 @@ fn find_shared_join_keys(left: &[String], right: &[String]) -> (Vec<usize>, Vec<
 /// Column name that `resolve_expression_to_column` looks up for `expr`.
 ///
 /// - `Variable(name)`: `"name"`
-/// - `Property { variable, property }`: `"{variable}_{property}"` (LPG projections)
-/// - anything else: `"__expr_{expr:?}"`
+/// - `Property { variable, property }`: `"__expr_\0{variable}\0{property}"`
+/// - anything else: `"__expr_\0{expr:?}"`
+///
+/// The NUL keeps a synthetic column apart from a variable or an alias (`a.age`
+/// and a variable `a_age`), and `a.b_c` apart from `a_b.c`. It never reaches
+/// a result or a message.
 ///
 /// Planners that inject synthetic columns (aggregate and sort augmenting
 /// projections, LPG and RDF) must name them through this function so the
@@ -534,9 +552,9 @@ pub(crate) fn resolved_column_name(expr: &LogicalExpression) -> String {
     match expr {
         LogicalExpression::Variable(name) => name.clone(),
         LogicalExpression::Property { variable, property } => {
-            format!("{variable}_{property}")
+            format!("__expr_\0{variable}\0{property}")
         }
-        _ => format!("__expr_{expr:?}"),
+        _ => format!("__expr_\0{expr:?}"),
     }
 }
 
@@ -570,7 +588,7 @@ pub(crate) fn resolve_expression_to_column(
                 Error::Internal(format!("Variable '{name}' not found{context}"))
             }
             LogicalExpression::Property { variable, property } => Error::Internal(format!(
-                "Property column '{col_name}' not found{context} (from {variable}.{property})"
+                "Property '{variable}.{property}' not found{context}"
             )),
             _ => Error::Internal(format!(
                 "Cannot resolve expression to column{context}: {expr:?}"
@@ -666,6 +684,8 @@ pub(crate) fn expression_to_string(expr: &LogicalExpression) -> String {
                 UnaryOp::Pos => format!("+{inner}"),
                 UnaryOp::IsNull => format!("{inner} IS NULL"),
                 UnaryOp::IsNotNull => format!("{inner} IS NOT NULL"),
+                UnaryOp::IsNode => format!("{inner} IS NODE"),
+                UnaryOp::HoldsElements => format!("HOLDS ELEMENTS {inner}"),
             }
         }
         LogicalExpression::Labels(variable) => format!("labels({variable})"),

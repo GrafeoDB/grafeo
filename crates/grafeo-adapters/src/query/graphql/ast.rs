@@ -2,6 +2,8 @@
 //!
 //! Represents the structure of GraphQL documents according to the specification.
 
+use std::sync::Arc;
+
 use grafeo_common::types::Value;
 
 /// A complete GraphQL document.
@@ -71,7 +73,7 @@ pub enum Type {
 }
 
 /// A directive applied to a field or operation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Directive {
     /// Directive name (without @).
     pub name: String,
@@ -80,14 +82,14 @@ pub struct Directive {
 }
 
 /// A selection set.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SelectionSet {
     /// Selections in this set.
     pub selections: Vec<Selection>,
 }
 
 /// A selection within a selection set.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Selection {
     /// A field selection.
     Field(Field),
@@ -98,7 +100,7 @@ pub enum Selection {
 }
 
 /// A field selection.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     /// Optional alias for the field.
     pub alias: Option<String>,
@@ -113,7 +115,7 @@ pub struct Field {
 }
 
 /// An argument (name-value pair).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Argument {
     /// Argument name.
     pub name: String,
@@ -122,7 +124,7 @@ pub struct Argument {
 }
 
 /// An input value in GraphQL.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputValue {
     /// A variable reference.
     Variable(String),
@@ -145,7 +147,19 @@ pub enum InputValue {
 }
 
 impl InputValue {
-    /// Converts to a grafeo Value.
+    /// Whether a variable is this value or stands in it.
+    #[must_use]
+    pub fn has_variable(&self) -> bool {
+        match self {
+            InputValue::Variable(_) => true,
+            InputValue::List(items) => items.iter().any(Self::has_variable),
+            InputValue::Object(fields) => fields.iter().any(|(_, value)| value.has_variable()),
+            _ => false,
+        }
+    }
+
+    /// Converts to a grafeo Value. A variable has none here, so it gives null: see
+    /// [`has_variable`](Self::has_variable).
     pub fn to_value(&self) -> Value {
         match self {
             InputValue::Int(n) => Value::Int64(*n),
@@ -155,14 +169,21 @@ impl InputValue {
             InputValue::Null => Value::Null,
             InputValue::Enum(s) => Value::String(s.clone().into()),
             InputValue::List(items) => Value::List(items.iter().map(|i| i.to_value()).collect()),
-            InputValue::Object(_) => Value::Null, // Objects not directly supported
-            InputValue::Variable(_) => Value::Null, // Variables need runtime resolution
+            InputValue::Object(fields) => {
+                let entries = fields.iter();
+                Value::Map(Arc::new(
+                    entries
+                        .map(|(name, value)| (name.as_str().into(), value.to_value()))
+                        .collect(),
+                ))
+            }
+            InputValue::Variable(_) => Value::Null,
         }
     }
 }
 
 /// A fragment spread.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FragmentSpread {
     /// Fragment name.
     pub name: String,
@@ -171,7 +192,7 @@ pub struct FragmentSpread {
 }
 
 /// An inline fragment.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InlineFragment {
     /// Type condition (optional).
     pub type_condition: Option<String>,
@@ -182,7 +203,7 @@ pub struct InlineFragment {
 }
 
 /// A fragment definition.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FragmentDefinition {
     /// Fragment name.
     pub name: String,

@@ -1,0 +1,589 @@
+# What the body of an EXISTS, NOT EXISTS or COUNT reads of its row: a node or
+# value under a new name, a name given again, a name in a condition only, and a
+# node, property or value that is missing.
+
+meta:
+  language: gql
+  model: lpg
+  title: Subqueries read the names of their row
+  dataset: pied_piper
+  requires: [cypher]
+
+tests:
+
+  - name: exists_of_a_renamed_node
+    variants:
+      gql: "MATCH (x:Person) WITH x AS p WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+      cypher: "MATCH (x:Person) WITH x AS p WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_of_a_renamed_node
+    variants:
+      gql: "MATCH (x:Person) WITH x AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+      cypher: "MATCH (x:Person) WITH x AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: count_of_a_renamed_node
+    variants:
+      gql: "MATCH (x:Person) WITH x AS p RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS c"
+      cypher: "MATCH (x:Person) WITH x AS p RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age } AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: exists_of_a_renamed_value
+    variants:
+      gql: "MATCH (x:Person) WITH x.name AS name, x.age AS years WHERE EXISTS { MATCH (q:Person) WHERE q.age < years } RETURN name"
+      cypher: "MATCH (x:Person) WITH x.name AS name, x.age AS years WHERE EXISTS { MATCH (q:Person) WHERE q.age < years } RETURN name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_of_a_renamed_value
+    variants:
+      gql: "MATCH (x:Person) WITH x.name AS name, x.age AS years WHERE NOT EXISTS { MATCH (q:Person) WHERE q.age < years } RETURN name"
+      cypher: "MATCH (x:Person) WITH x.name AS name, x.age AS years WHERE NOT EXISTS { MATCH (q:Person) WHERE q.age < years } RETURN name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+
+  - name: count_of_a_renamed_value
+    variants:
+      gql: "MATCH (x:Person) WITH x.name AS name, x.age AS years RETURN name, COUNT { MATCH (q:Person) WHERE q.age < years } AS c"
+      cypher: "MATCH (x:Person) WITH x.name AS name, x.age AS years RETURN name, COUNT { MATCH (q:Person) WHERE q.age < years } AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 3]
+        - [Gilfoyle, 0]
+        - [Jared, 2]
+        - [Richard, 1]
+
+  - name: exists_of_a_name_given_to_another_node
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(x) WITH p AS boss, x AS p WHERE EXISTS { MATCH (p)-[:KNOWS]->(q {name: 'Gilfoyle'}) } RETURN boss.name AS name"
+      cypher: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(x) WITH p AS boss, x AS p WHERE EXISTS { MATCH (p)-[:KNOWS]->(q {name: 'Gilfoyle'}) } RETURN boss.name AS name"
+    expect:
+      rows:
+        - [Richard]
+        - [Jared]
+
+  - name: not_exists_of_a_name_given_to_another_node
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(x) WITH p AS boss, x AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q {name: 'Gilfoyle'}) } RETURN boss.name AS name"
+      cypher: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(x) WITH p AS boss, x AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q {name: 'Gilfoyle'}) } RETURN boss.name AS name"
+    expect:
+      empty: true
+
+  - name: count_of_a_name_given_to_another_node
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(x) WITH p AS boss, x AS p RETURN boss.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q {name: 'Gilfoyle'}) } AS c"
+      cypher: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(x) WITH p AS boss, x AS p RETURN boss.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q {name: 'Gilfoyle'}) } AS c"
+    expect:
+      rows:
+        - [Richard, 1]
+        - [Jared, 1]
+
+  - name: exists_of_two_names_that_change_places
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(q) WITH p AS q, q AS p WHERE EXISTS { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(q) } RETURN q.name AS name"
+      cypher: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(q) WITH p AS q, q AS p WHERE EXISTS { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(q) } RETURN q.name AS name"
+    expect:
+      rows:
+        - [Richard]
+
+  - name: not_exists_of_two_names_that_change_places
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(q) WITH p AS q, q AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(q) } RETURN q.name AS name"
+      cypher: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(q) WITH p AS q, q AS p WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(q) } RETURN q.name AS name"
+    expect:
+      rows:
+        - [Jared]
+
+  - name: count_of_two_names_that_change_places
+    variants:
+      gql: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(q) WITH p AS q, q AS p RETURN q.name AS name, COUNT { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(q) } AS c"
+      cypher: "MATCH (p:Person)-[:KNOWS {since: 2016}]->(q) WITH p AS q, q AS p RETURN q.name AS name, COUNT { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(q) } AS c"
+    expect:
+      rows:
+        - [Richard, 1]
+        - [Jared, 0]
+
+  - name: exists_of_a_name_given_a_value
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS p WHERE EXISTS { MATCH (q:Person)-[:KNOWS]->(x) WHERE x.name = p } RETURN p"
+      cypher: "MATCH (p:Person) WITH p.name AS p WHERE EXISTS { MATCH (q:Person)-[:KNOWS]->(x) WHERE x.name = p } RETURN p"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_of_a_name_given_a_value
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS p WHERE NOT EXISTS { MATCH (q:Person)-[:KNOWS]->(x) WHERE x.name = p } RETURN p"
+      cypher: "MATCH (p:Person) WITH p.name AS p WHERE NOT EXISTS { MATCH (q:Person)-[:KNOWS]->(x) WHERE x.name = p } RETURN p"
+    expect:
+      rows:
+        - [Erlich]
+
+  - name: count_of_a_name_given_a_value
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS p RETURN p, COUNT { MATCH (q:Person)-[:KNOWS]->(x) WHERE x.name = p } AS c"
+      cypher: "MATCH (p:Person) WITH p.name AS p RETURN p, COUNT { MATCH (q:Person)-[:KNOWS]->(x) WHERE x.name = p } AS c"
+    expect:
+      rows:
+        - [Dinesh, 3]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 1]
+
+  - name: exists_that_reads_the_row_only_in_a_condition
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person) WHERE q.age > p.age } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person) WHERE q.age > p.age } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_that_reads_the_row_only_in_a_condition
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person) WHERE q.age > p.age } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person) WHERE q.age > p.age } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: count_that_reads_the_row_only_in_a_condition
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (q:Person) WHERE q.age > p.age } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (q:Person) WHERE q.age > p.age } AS c"
+    expect:
+      rows:
+        - [Dinesh, 3]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: exists_that_reads_the_row_only_in_a_property_map
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (x)-[:KNOWS]->(q:Person {age: p.age}) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (x)-[:KNOWS]->(q:Person {age: p.age}) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_that_reads_the_row_only_in_a_property_map
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (x)-[:KNOWS]->(q:Person {age: p.age}) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (x)-[:KNOWS]->(q:Person {age: p.age}) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: count_that_reads_the_row_only_in_a_property_map
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (x)-[:KNOWS]->(q:Person {age: p.age}) } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (x)-[:KNOWS]->(q:Person {age: p.age}) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 3]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 1]
+
+  - name: exists_that_reads_nothing_of_the_row
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (q:Company)<-[:WORKS_AT]-(x) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (q:Company)<-[:WORKS_AT]-(x) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_that_reads_nothing_of_the_row
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Company)<-[:WORKS_AT]-(x) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Company)<-[:WORKS_AT]-(x) } RETURN p.name AS name"
+    expect:
+      empty: true
+
+  - name: count_that_reads_nothing_of_the_row
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (q:Company)<-[:WORKS_AT]-(x) } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (q:Company)<-[:WORKS_AT]-(x) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Erlich, 2]
+        - [Gilfoyle, 2]
+        - [Jared, 2]
+        - [Richard, 2]
+
+  - name: exists_of_two_nodes_of_the_row
+    variants:
+      gql: "MATCH (p:Person), (o:Person {name: 'Dinesh'}) WHERE EXISTS { MATCH (p)-[:KNOWS]->(o) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person), (o:Person {name: 'Dinesh'}) WHERE EXISTS { MATCH (p)-[:KNOWS]->(o) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_of_two_nodes_of_the_row
+    variants:
+      gql: "MATCH (p:Person), (o:Person {name: 'Dinesh'}) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(o) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person), (o:Person {name: 'Dinesh'}) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(o) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+
+  - name: count_of_two_nodes_of_the_row
+    variants:
+      gql: "MATCH (p:Person), (o:Person {name: 'Dinesh'}) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(o) } AS c"
+      cypher: "MATCH (p:Person), (o:Person {name: 'Dinesh'}) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(o) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: exists_of_two_patterns
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q), (q)-[:WORKS_AT]->(c) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q), (q)-[:WORKS_AT]->(c) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_of_two_patterns
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q), (q)-[:WORKS_AT]->(c) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(q), (q)-[:WORKS_AT]->(c) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+
+  - name: count_of_two_patterns
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q), (q)-[:WORKS_AT]->(c) } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(q), (q)-[:WORKS_AT]->(c) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 2]
+
+  - name: exists_of_two_patterns_that_meet_in_the_second
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+
+  - name: not_exists_of_two_patterns_that_meet_in_the_second
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: count_of_two_patterns_that_meet_in_the_second
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (c:Company)<-[:WORKS_AT]-(q), (q)-[:KNOWS]->(p) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 0]
+        - [Richard, 0]
+
+  - name: exists_of_a_loop
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(p) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(p) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Jared]
+
+  - name: not_exists_of_a_loop
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(p) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(p) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+        - [Richard]
+
+  - name: count_of_a_loop
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(p) } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(p) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 0]
+
+  - name: exists_of_a_cycle
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(y)-[:KNOWS]->(p) WHERE x.name <> y.name } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(y)-[:KNOWS]->(p) WHERE x.name <> y.name } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Gilfoyle]
+        - [Richard]
+
+  - name: not_exists_of_a_cycle
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(y)-[:KNOWS]->(p) WHERE x.name <> y.name } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(y)-[:KNOWS]->(p) WHERE x.name <> y.name } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Jared]
+
+  - name: count_of_a_cycle
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(y)-[:KNOWS]->(p) WHERE x.name <> y.name } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p)-[:KNOWS]->(x)-[:KNOWS]->(y)-[:KNOWS]->(p) WHERE x.name <> y.name } AS c"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Erlich, 0]
+        - [Gilfoyle, 2]
+        - [Jared, 0]
+        - [Richard, 2]
+
+  - name: exists_of_a_node_alone_beside_a_pattern
+    variants:
+      gql: "MATCH (p:Person) WHERE EXISTS { MATCH (p), (q:Company) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE EXISTS { MATCH (p), (q:Company) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_of_a_node_alone_beside_a_pattern
+    variants:
+      gql: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p), (q:Company) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (p), (q:Company) } RETURN p.name AS name"
+    expect:
+      empty: true
+
+  - name: count_of_a_node_alone_beside_a_pattern
+    variants:
+      gql: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p), (q:Company) } AS c"
+      cypher: "MATCH (p:Person) RETURN p.name AS name, COUNT { MATCH (p), (q:Company) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 1]
+        - [Gilfoyle, 1]
+        - [Jared, 1]
+        - [Richard, 1]
+
+  - name: exists_of_a_missing_node
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE EXISTS { MATCH (c)<-[:WORKS_AT]-(q) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE EXISTS { MATCH (c)<-[:WORKS_AT]-(q) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: not_exists_of_a_missing_node
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(q) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT EXISTS { MATCH (c)<-[:WORKS_AT]-(q) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: count_of_a_missing_node
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c RETURN p.name AS name, COUNT { MATCH (c)<-[:WORKS_AT]-(q) } AS c"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c RETURN p.name AS name, COUNT { MATCH (c)<-[:WORKS_AT]-(q) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 0]
+        - [Richard, 2]
+
+  - name: exists_of_a_missing_node_that_is_renamed
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c AS firm WHERE EXISTS { MATCH (firm)<-[:WORKS_AT]-(q) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c AS firm WHERE EXISTS { MATCH (firm)<-[:WORKS_AT]-(q) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: not_exists_of_a_missing_node_that_is_renamed
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c AS firm WHERE NOT EXISTS { MATCH (firm)<-[:WORKS_AT]-(q) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c AS firm WHERE NOT EXISTS { MATCH (firm)<-[:WORKS_AT]-(q) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: count_of_a_missing_node_that_is_renamed
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c AS firm RETURN p.name AS name, COUNT { MATCH (firm)<-[:WORKS_AT]-(q) } AS c"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c AS firm RETURN p.name AS name, COUNT { MATCH (firm)<-[:WORKS_AT]-(q) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 0]
+        - [Richard, 2]
+
+  - name: exists_of_a_missing_node_at_the_far_end
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE EXISTS { MATCH (q:Person)-[:WORKS_AT]->(c) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE EXISTS { MATCH (q:Person)-[:WORKS_AT]->(c) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Richard]
+
+  - name: not_exists_of_a_missing_node_at_the_far_end
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT EXISTS { MATCH (q:Person)-[:WORKS_AT]->(c) } RETURN p.name AS name"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c WHERE NOT EXISTS { MATCH (q:Person)-[:WORKS_AT]->(c) } RETURN p.name AS name"
+    expect:
+      rows:
+        - [Erlich]
+        - [Gilfoyle]
+        - [Jared]
+
+  - name: count_of_a_missing_node_at_the_far_end
+    variants:
+      gql: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c RETURN p.name AS name, COUNT { MATCH (q:Person)-[:WORKS_AT]->(c) } AS c"
+      cypher: "MATCH (p:Person) OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) WITH p, c RETURN p.name AS name, COUNT { MATCH (q:Person)-[:WORKS_AT]->(c) } AS c"
+    expect:
+      rows:
+        - [Dinesh, 2]
+        - [Erlich, 0]
+        - [Gilfoyle, 0]
+        - [Jared, 0]
+        - [Richard, 2]
+
+  - name: exists_that_asks_whether_a_value_is_missing
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, p.age AS years WHERE EXISTS { MATCH (c:Company) WHERE years IS NULL } RETURN name"
+      cypher: "MATCH (p:Person) WITH p.name AS name, p.age AS years WHERE EXISTS { MATCH (c:Company) WHERE years IS NULL } RETURN name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: not_exists_that_asks_whether_a_value_is_missing
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, p.age AS years WHERE NOT EXISTS { MATCH (c:Company) WHERE years IS NULL } RETURN name"
+      cypher: "MATCH (p:Person) WITH p.name AS name, p.age AS years WHERE NOT EXISTS { MATCH (c:Company) WHERE years IS NULL } RETURN name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: count_that_asks_whether_a_value_is_missing
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, p.age AS years RETURN name, COUNT { MATCH (c:Company) WHERE years IS NULL } AS c"
+      cypher: "MATCH (p:Person) WITH p.name AS name, p.age AS years RETURN name, COUNT { MATCH (c:Company) WHERE years IS NULL } AS c"
+    expect:
+      rows:
+        - [Dinesh, 0]
+        - [Erlich, 0]
+        - [Gilfoyle, 1]
+        - [Jared, 0]
+        - [Richard, 0]
+
+  - name: exists_over_a_missing_value
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, p.age AS years WHERE EXISTS { MATCH (q:Person) WHERE q.age = years } RETURN name"
+      cypher: "MATCH (p:Person) WITH p.name AS name, p.age AS years WHERE EXISTS { MATCH (q:Person) WHERE q.age = years } RETURN name"
+    expect:
+      rows:
+        - [Dinesh]
+        - [Erlich]
+        - [Jared]
+        - [Richard]
+
+  - name: not_exists_over_a_missing_value
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, p.age AS years WHERE NOT EXISTS { MATCH (q:Person) WHERE q.age = years } RETURN name"
+      cypher: "MATCH (p:Person) WITH p.name AS name, p.age AS years WHERE NOT EXISTS { MATCH (q:Person) WHERE q.age = years } RETURN name"
+    expect:
+      rows:
+        - [Gilfoyle]
+
+  - name: count_over_a_missing_value
+    variants:
+      gql: "MATCH (p:Person) WITH p.name AS name, p.age AS years RETURN name, COUNT { MATCH (q:Person) WHERE q.age = years } AS c"
+      cypher: "MATCH (p:Person) WITH p.name AS name, p.age AS years RETURN name, COUNT { MATCH (q:Person) WHERE q.age = years } AS c"
+    expect:
+      rows:
+        - [Dinesh, 1]
+        - [Erlich, 1]
+        - [Gilfoyle, 0]
+        - [Jared, 1]
+        - [Richard, 1]

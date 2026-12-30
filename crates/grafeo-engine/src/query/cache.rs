@@ -1392,6 +1392,7 @@ mod tests {
                 }],
                 input: Box::new(LogicalOperator::Empty),
                 pass_through_input: false,
+                group_variables: Vec::new(),
             }))
         };
         let short = literal(8).estimated_bytes();

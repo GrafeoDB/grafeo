@@ -5,16 +5,17 @@
 use super::common::{
     VarGen, no_result, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
+use crate::query::limits::{MAX_PLAN_DEPTH, plan_depth_error};
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CreateEdgeOp, CreateNodeOp,
-    DeleteOp, DistinctOp, ExpandDirection, ExpandOp, FilterOp, JoinOp, JoinType, LogicalExpression,
-    LogicalOperator, LogicalPlan, MapCollectOp, NodeScanOp, OtherwiseOp, ParameterScanOp, PathMode,
-    ProjectOp, Projection, ReturnItem, SetPropertyOp, SortKey, SortOrder, UnaryOp, UnionOp,
-    UnwindOp,
+    DeleteOp, DistinctColumns, DistinctOp, ExpandDirection, ExpandOp, FilterOp, JoinOp, JoinType,
+    LogicalExpression, LogicalOperator, LogicalPlan, MapCollectOp, NodeScanOp, OtherwiseOp,
+    ParameterScanOp, PathMode, ProjectOp, Projection, ReturnItem, SetPropertyOp, SortKey,
+    SortOrder, UnaryOp, UnionOp, UnwindOp,
 };
 use grafeo_adapters::query::gremlin::{self, ast};
-use grafeo_common::types::Value;
+use grafeo_common::types::{STAR, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 
 /// Translates a Gremlin query string to a logical plan.
@@ -218,7 +219,7 @@ fn per_row(input: LogicalOperator, branches: LogicalOperator) -> LogicalOperator
     LogicalOperator::Apply(ApplyOp {
         input: Box::new(input),
         subplan: Box::new(branches),
-        shared_variables: vec!["*".to_string()],
+        shared_variables: vec![STAR.to_string()],
         optional: false,
         unit: false,
     })
@@ -227,7 +228,7 @@ fn per_row(input: LogicalOperator, branches: LogicalOperator) -> LogicalOperator
 /// The current row of a branch run by [`per_row`], with all its columns.
 fn row_scan() -> LogicalOperator {
     LogicalOperator::ParameterScan(ParameterScanOp {
-        columns: vec!["*".to_string()],
+        columns: vec![STAR.to_string()],
     })
 }
 
@@ -372,6 +373,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(plan),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 current_var = alias;
                 edge_ctx = None;
@@ -492,6 +494,7 @@ impl GremlinTranslator {
                             }],
                             input: Box::new(plan),
                             pass_through_input: false,
+                            group_variables: Vec::new(),
                         });
                         current_var = alias;
                     }
@@ -530,6 +533,7 @@ impl GremlinTranslator {
                             projections,
                             input: Box::new(plan),
                             pass_through_input: false,
+                            group_variables: Vec::new(),
                         });
                         if let Some(alias) = first_alias {
                             current_var = alias;
@@ -1104,9 +1108,9 @@ impl GremlinTranslator {
                 // Gremlin dedup() deduplicates on the current traverser variable.
                 // When keys are empty, dedup on current_var (not all columns).
                 let columns = if keys.is_empty() {
-                    Some(vec![current_var.to_string()])
+                    DistinctColumns::Only(vec![current_var.to_string()])
                 } else {
-                    Some(keys.clone())
+                    DistinctColumns::Only(keys.clone())
                 };
                 let plan = LogicalOperator::Distinct(DistinctOp {
                     input: Box::new(input),
@@ -1158,6 +1162,7 @@ impl GremlinTranslator {
                         }],
                         input: Box::new(input),
                         pass_through_input: false,
+                        group_variables: Vec::new(),
                     });
                     let plan = LogicalOperator::Unwind(UnwindOp {
                         expression: LogicalExpression::Variable(list_alias),
@@ -1186,6 +1191,7 @@ impl GremlinTranslator {
                                 }],
                                 input: Box::new(input.clone()),
                                 pass_through_input: false,
+                                group_variables: Vec::new(),
                             });
                             // Filter out nulls: non-existent properties
                             // must not emit a traverser
@@ -1208,6 +1214,7 @@ impl GremlinTranslator {
                         }],
                         input: Box::new(input),
                         pass_through_input: false,
+                        group_variables: Vec::new(),
                     });
                     // Filter out nulls: Gremlin values() skips entities
                     // that lack the requested property
@@ -1223,6 +1230,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some("id".to_string())))
             }
@@ -1237,6 +1245,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some("label".to_string())))
             }
@@ -1581,6 +1590,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some(alias)))
             }
@@ -1671,6 +1681,7 @@ impl GremlinTranslator {
                     projections,
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 // Set first key as current_var so Return uses a valid column.
                 // The full Return items are set below.
@@ -1683,7 +1694,7 @@ impl GremlinTranslator {
                 // Translate each sub-traversal as a filter predicate
                 let mut predicates: Vec<LogicalExpression> = Vec::new();
                 for steps in traversals {
-                    if let Some(pred) = self.steps_to_predicate(steps, current_var)? {
+                    if let Some(pred) = self.steps_to_predicate(steps, current_var, 0)? {
                         predicates.push(pred);
                     }
                 }
@@ -1698,7 +1709,7 @@ impl GremlinTranslator {
             ast::Step::Or(traversals) => {
                 let mut predicates: Vec<LogicalExpression> = Vec::new();
                 for steps in traversals {
-                    if let Some(pred) = self.steps_to_predicate(steps, current_var)? {
+                    if let Some(pred) = self.steps_to_predicate(steps, current_var, 0)? {
                         predicates.push(pred);
                     }
                 }
@@ -1711,7 +1722,7 @@ impl GremlinTranslator {
 
             // not() filter: negate a sub-traversal filter (null-safe, per TinkerPop)
             ast::Step::Not(steps) => {
-                if let Some(pred) = self.steps_to_predicate(steps, current_var)? {
+                if let Some(pred) = self.steps_to_predicate(steps, current_var, 0)? {
                     Ok((wrap_filter(input, negate_null_safe(pred)), None))
                 } else {
                     Ok((input, None))
@@ -1721,7 +1732,7 @@ impl GremlinTranslator {
             // where() filter: inline filter via traversal or predicate
             ast::Step::Where(clause) => match clause {
                 ast::WhereClause::Traversal(steps) => {
-                    if let Some(pred) = self.steps_to_predicate(steps, current_var)? {
+                    if let Some(pred) = self.steps_to_predicate(steps, current_var, 0)? {
                         let plan = wrap_filter(input, pred);
                         Ok((plan, None))
                     } else {
@@ -1749,7 +1760,7 @@ impl GremlinTranslator {
                 // Build condition predicate from the condition traversal
                 let cond_pred = match &clause.condition {
                     ast::ChooseCondition::Traversal(steps) => {
-                        self.steps_to_predicate(steps, current_var)?
+                        self.steps_to_predicate(steps, current_var, 0)?
                     }
                     ast::ChooseCondition::HasKey(key) => Some(LogicalExpression::Unary {
                         op: UnaryOp::IsNotNull,
@@ -1861,6 +1872,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some(alias)))
             }
@@ -1881,6 +1893,7 @@ impl GremlinTranslator {
                     projections,
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 let first_key = keys.first().cloned();
                 Ok((plan, first_key))
@@ -1907,7 +1920,7 @@ impl GremlinTranslator {
                                 },
                             ),
                             (
-                                "*".to_string(),
+                                STAR.to_string(),
                                 LogicalExpression::builtin(
                                     BuiltinFunction::Properties,
                                     vec![LogicalExpression::Variable(current_var.to_string())],
@@ -1918,6 +1931,7 @@ impl GremlinTranslator {
                     }],
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 Ok((plan, Some(alias)))
             }
@@ -1949,6 +1963,7 @@ impl GremlinTranslator {
                     projections,
                     input: Box::new(input),
                     pass_through_input: false,
+                    group_variables: Vec::new(),
                 });
                 // Return "id" as the variable so Return uses a valid output column.
                 // The multi-column return items override is set in the main loop.
@@ -2339,11 +2354,19 @@ impl GremlinTranslator {
     /// Convert a list of Gremlin steps (typically filter steps like `has()`)
     /// into a single `LogicalExpression` predicate for use in `and()`, `or()`,
     /// `not()`, `where()`, and `choose()`.
+    ///
+    /// `depth` is the number of plan levels the predicate is under: a step that follows an
+    /// edge nests the steps after it two levels deeper, so a long traversal is refused
+    /// here, before this recurses through all of it.
     fn steps_to_predicate(
         &self,
         steps: &[ast::Step],
         current_var: &str,
+        depth: usize,
     ) -> Result<Option<LogicalExpression>> {
+        if depth > MAX_PLAN_DEPTH {
+            return Err(plan_depth_error());
+        }
         let mut predicates: Vec<LogicalExpression> = Vec::new();
         for (idx, step) in steps.iter().enumerate() {
             match step {
@@ -2409,7 +2432,8 @@ impl GremlinTranslator {
                     let edge_types = labels.clone();
                     let target_var = self.var_gen.next();
                     // Remaining steps are evaluated against the expansion target.
-                    let inner = self.steps_to_predicate(&steps[idx + 1..], &target_var)?;
+                    let inner =
+                        self.steps_to_predicate(&steps[idx + 1..], &target_var, depth + 2)?;
                     // Create an existence subquery via Expand + count > 0
                     let expand = LogicalOperator::Expand(ExpandOp {
                         quantified: false,
@@ -2449,7 +2473,7 @@ impl GremlinTranslator {
                     let mut inner: Vec<LogicalExpression> = Vec::new();
                     let mut passes_all = false;
                     for sub in traversals {
-                        match self.steps_to_predicate(sub, current_var)? {
+                        match self.steps_to_predicate(sub, current_var, depth)? {
                             Some(pred) => inner.push(pred),
                             None => passes_all = true,
                         }
@@ -2467,13 +2491,15 @@ impl GremlinTranslator {
                 }
                 // `not()` of a branch without a condition passes nothing.
                 ast::Step::Not(inner_steps) => {
-                    predicates.push(match self.steps_to_predicate(inner_steps, current_var)? {
-                        Some(pred) => negate_null_safe(pred),
-                        None => LogicalExpression::Literal(Value::Bool(false)),
-                    });
+                    predicates.push(
+                        match self.steps_to_predicate(inner_steps, current_var, depth + 2)? {
+                            Some(pred) => negate_null_safe(pred),
+                            None => LogicalExpression::Literal(Value::Bool(false)),
+                        },
+                    );
                 }
                 ast::Step::Where(ast::WhereClause::Traversal(inner_steps)) => {
-                    if let Some(pred) = self.steps_to_predicate(inner_steps, current_var)? {
+                    if let Some(pred) = self.steps_to_predicate(inner_steps, current_var, depth)? {
                         predicates.push(pred);
                     }
                 }
@@ -3507,11 +3533,9 @@ mod tests {
 
         let distinct = find_distinct_op(&plan.root).expect("Expected Distinct for dedup()");
         // dedup() with no keys should deduplicate on the current variable
-        assert!(
-            distinct.columns.is_some(),
-            "Distinct should have column specification"
-        );
-        let cols = distinct.columns.as_ref().unwrap();
+        let DistinctColumns::Only(cols) = &distinct.columns else {
+            panic!("Distinct should have column specification");
+        };
         assert_eq!(cols.len(), 1, "Should deduplicate on a single column");
     }
 
@@ -3756,10 +3780,9 @@ mod tests {
         let plan = result.unwrap();
 
         let distinct = find_distinct_op(&plan.root).expect("Expected Distinct");
-        let cols = distinct
-            .columns
-            .as_ref()
-            .expect("dedup() should specify columns");
+        let DistinctColumns::Only(cols) = &distinct.columns else {
+            panic!("dedup() should specify columns");
+        };
         assert_eq!(cols.len(), 1, "dedup() with no keys should use 1 column");
     }
 

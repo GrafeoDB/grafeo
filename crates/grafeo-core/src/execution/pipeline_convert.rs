@@ -39,7 +39,9 @@ impl FilterPredicate for PredicateAdapter {
 /// Converts a pull-based sort key to the push-based equivalent.
 ///
 /// Both types have identical fields but are separate types in separate modules.
-fn convert_sort_key(pull: &super::operators::SortKey) -> super::operators::push::SortKey {
+pub(crate) fn convert_sort_key(
+    pull: &super::operators::SortKey,
+) -> super::operators::push::SortKey {
     use super::operators::{NullOrder, SortDirection};
     super::operators::push::SortKey {
         column: pull.column,
@@ -183,6 +185,58 @@ fn decompose_profiled(
     source
 }
 
+/// The input of a projection that stays a pull operator, which stays one too: the sort or top-k
+/// below its LIMIT and SKIP goes on in a spilling sort once the statement's memory refuses it.
+#[cfg(feature = "spill")]
+fn with_a_spilling_sort(
+    op: Box<dyn Operator>,
+    ctx: &super::memory::OperatorMemoryContext,
+) -> Box<dyn Operator> {
+    if op.is_profiled() {
+        let (inner, stats) = op
+            .into_any()
+            .downcast::<super::profile::ProfiledOperator>()
+            .expect("is_profiled() returned true but the downcast failed")
+            .into_parts();
+        let inner = with_a_spilling_sort(inner, ctx);
+        return Box::new(super::profile::ProfiledOperator::new(inner, stats));
+    }
+    match op.name() {
+        "Limit" => {
+            let limit = op
+                .into_any()
+                .downcast::<LimitOperator>()
+                .expect("name() returned 'Limit' but downcast failed");
+            let runs_input_to_the_end = limit.runs_input_to_the_end();
+            let (child, count) = limit.into_parts();
+            let limit = LimitOperator::new(with_a_spilling_sort(child, ctx), count);
+            Box::new(if runs_input_to_the_end {
+                limit.running_its_input_to_the_end()
+            } else {
+                limit
+            })
+        }
+        "Skip" => {
+            let skip = op
+                .into_any()
+                .downcast::<SkipOperator>()
+                .expect("name() returned 'Skip' but downcast failed");
+            let (child, count) = skip.into_parts();
+            Box::new(SkipOperator::new(with_a_spilling_sort(child, ctx), count))
+        }
+        "Sort" => {
+            let sort = op
+                .into_any()
+                .downcast::<SortOperator>()
+                .expect("name() returned 'Sort' but downcast failed");
+            Box::new(sort.with_spill_fallback(ctx.clone()))
+        }
+        // It stays a pull operator there too, and gets the same fallback.
+        "TopK" => decompose_recursive_memory(op, &mut Vec::new(), ctx),
+        _ => op,
+    }
+}
+
 /// Recursively decomposes operators with memory-aware spillable variants.
 #[cfg(feature = "spill")]
 fn decompose_recursive_memory(
@@ -279,9 +333,22 @@ fn decompose_recursive_memory(
         "Skip" => decompose_skip(op, push_ops, |child, push_ops| {
             decompose_recursive_memory(child, push_ops, ctx)
         }),
-        "Project" => decompose_project(op, push_ops, |child, push_ops| {
-            decompose_recursive_memory(child, push_ops, ctx)
-        }),
+        "Project" => {
+            let mut project = op
+                .into_any()
+                .downcast::<ProjectOperator>()
+                .expect("name() returned 'Project' but downcast failed");
+            if project.finishes_a_sort() {
+                return decompose_project(project, push_ops, |child, push_ops| {
+                    decompose_recursive_memory(child, push_ops, ctx)
+                });
+            }
+            if matches!(project.child_name(), "Limit" | "Skip" | "Sort" | "TopK") {
+                let input = project.replace_child(Box::new(EmptyOperator::new(Vec::new())));
+                project.replace_child(with_a_spilling_sort(input, ctx));
+            }
+            project
+        }
         "Distinct" => {
             let any = op.into_any();
             let distinct = any
@@ -814,6 +881,263 @@ mod tests {
             push_ops.is_empty(),
             "unrecognized operator should produce no push ops"
         );
+    }
+
+    /// A sort below a projection that stays a pull operator (a RETURN over `ORDER BY ... SKIP ...
+    /// LIMIT`, #890): it sorts in memory, and goes on in a spilling sort where the statement's
+    /// memory ends. The same operators with room for every row are the oracle.
+    #[cfg(feature = "spill")]
+    mod a_sort_that_goes_on_in_a_spilling_one {
+        use std::sync::Arc;
+
+        use grafeo_common::memory::buffer::BufferManager;
+        use grafeo_common::types::{LogicalType, Value};
+
+        use super::super::*;
+        use crate::execution::memory::{self, OperatorMemoryContext, StatementMemory};
+        use crate::execution::operators::{OperatorResult, SortKey, TopKOperator};
+        use crate::execution::spill::SpillManager;
+        use crate::execution::vector::ValueVector;
+
+        const ROWS: usize = 20_000;
+        const LIMIT: usize = 1 << 20;
+
+        /// Rows of a key of 100 values, the row's number and a text of `text` bytes, in chunks of
+        /// 1,024. The chunk of row `fails_at` is an error.
+        struct Tied {
+            next: usize,
+            text: usize,
+            fails_at: usize,
+        }
+
+        impl Operator for Tied {
+            fn next(&mut self) -> OperatorResult {
+                if self.next >= ROWS {
+                    return Ok(None);
+                }
+                let end = (self.next + 1024).min(ROWS);
+                if (self.next..end).contains(&self.fails_at) {
+                    return Err(OperatorError::Execution("the input fails".to_string()));
+                }
+                let mut columns = [
+                    ValueVector::with_type(LogicalType::Int64),
+                    ValueVector::with_type(LogicalType::Int64),
+                    ValueVector::with_type(LogicalType::String),
+                ];
+                for i in self.next..end {
+                    columns[0].push_int64(i64::try_from(i * 7919 % 100).unwrap());
+                    columns[1].push_int64(i64::try_from(i).unwrap());
+                    columns[2].push_string("x".repeat(self.text));
+                }
+                self.next = end;
+                Ok(Some(DataChunk::new(columns.into())))
+            }
+
+            fn reset(&mut self) {
+                self.next = 0;
+            }
+
+            fn name(&self) -> &'static str {
+                "Tied"
+            }
+
+            fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+                self
+            }
+        }
+
+        fn sort_of(text: usize, fails_at: usize) -> SortOperator {
+            let input = Tied {
+                next: 0,
+                text,
+                fails_at,
+            };
+            SortOperator::new(Box::new(input), vec![SortKey::descending(0)])
+        }
+
+        fn sort() -> SortOperator {
+            sort_of(8, usize::MAX)
+        }
+
+        /// The first two columns of `input`, swapped.
+        fn swapped(input: Box<dyn Operator>) -> Box<dyn Operator> {
+            Box::new(ProjectOperator::select_columns(
+                input,
+                vec![1, 0],
+                vec![LogicalType::Int64, LogicalType::Int64],
+            ))
+        }
+
+        fn skip(input: Box<dyn Operator>, count: usize) -> Box<dyn Operator> {
+            Box::new(SkipOperator::new(input, count))
+        }
+
+        fn limit(input: Box<dyn Operator>, count: usize) -> Box<dyn Operator> {
+            Box::new(LimitOperator::new(input, count))
+        }
+
+        /// The rows `op` still gives, up to its first error.
+        fn rows(op: &mut dyn Operator) -> Result<Vec<Vec<Value>>, OperatorError> {
+            let mut rows = Vec::new();
+            while let Some(chunk) = op.next()? {
+                for row in chunk.selected_indices() {
+                    let columns = chunk.columns().iter();
+                    rows.push(columns.map(|c| c.get_value(row).unwrap()).collect());
+                }
+            }
+            Ok(rows)
+        }
+
+        /// A statement of `limit` bytes with a directory to spill in.
+        struct Statement {
+            ctx: OperatorMemoryContext,
+            spill: Arc<SpillManager>,
+            _dir: tempfile::TempDir,
+        }
+
+        impl Statement {
+            fn of(limit: usize) -> Self {
+                let dir = tempfile::TempDir::new().unwrap();
+                let spill = Arc::new(SpillManager::new(dir.path()).unwrap());
+                let ctx = OperatorMemoryContext::new(BufferManager::with_budget(256 << 20))
+                    .with_query_limit(limit)
+                    .with_spill_manager(Some(Arc::clone(&spill)));
+                Self {
+                    ctx,
+                    spill,
+                    _dir: dir,
+                }
+            }
+
+            /// What `build` makes under the statement's memory.
+            fn plan<T>(&self, build: impl FnOnce() -> T) -> T {
+                let _scope = memory::enter(StatementMemory::Budgeted(self.ctx.clone()));
+                build()
+            }
+
+            fn sort(&self, text: usize, fails_at: usize) -> SortOperator {
+                self.plan(|| sort_of(text, fails_at))
+                    .with_spill_fallback(self.ctx.clone())
+            }
+        }
+
+        #[test]
+        fn below_a_projection_it_spills_and_stays_a_pull_operator() {
+            let cases: [(&str, fn() -> Box<dyn Operator>); 7] = [
+                ("sort", || swapped(Box::new(sort()))),
+                ("skip", || swapped(skip(Box::new(sort()), ROWS - 10))),
+                ("limit", || swapped(limit(Box::new(sort()), 5))),
+                ("limit and skip", || {
+                    swapped(limit(skip(Box::new(sort()), 17), 5000))
+                }),
+                ("limit running its input to the end", || {
+                    let limit = LimitOperator::new(Box::new(sort()), 3000);
+                    swapped(Box::new(limit.running_its_input_to_the_end()))
+                }),
+                ("dropped key", || {
+                    let sort = sort().with_output_width(2);
+                    swapped(skip(Box::new(sort), 100))
+                }),
+                ("top-k", || {
+                    let input = Tied {
+                        next: 0,
+                        text: 8,
+                        fails_at: usize::MAX,
+                    };
+                    let keys = vec![SortKey::descending(0)];
+                    swapped(Box::new(TopKOperator::new(Box::new(input), keys, ROWS - 9)))
+                }),
+            ];
+            for (what, build) in cases {
+                let statement = Statement::of(LIMIT);
+                let (mut source, push_ops) = convert_to_pipeline_with_memory(
+                    statement.plan(build),
+                    Some(statement.ctx.clone()),
+                );
+                assert_eq!((source.name(), push_ops.len()), ("Project", 0), "{what}");
+                let got = rows(&mut *source).unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert_eq!(got, rows(&mut *build()).unwrap(), "{what}");
+                assert!(statement.spill.rows_read_back() > 0, "{what}: it spilled");
+                drop(source);
+                assert_eq!(statement.spill.active_file_count(), 0, "{what}");
+            }
+        }
+
+        /// Equal keys keep the order they came in, those from before the change and those from
+        /// after it; and the chunks it held fill the spilling sort's runs, not one run each.
+        #[test]
+        fn ties_keep_the_input_order_across_the_change() {
+            let statement = Statement::of(LIMIT);
+            let mut spilling = statement.sort(8, usize::MAX);
+            let first = spilling.next().unwrap().unwrap();
+            assert_eq!(first.row_count(), 2048, "a batch, not the whole sort");
+            let runs = statement.spill.active_file_count();
+            assert!((2..8).contains(&runs), "{runs} runs for 20 chunks");
+            assert!(spilling.profile_note().unwrap().starts_with("spilled "));
+            spilling.reset();
+            assert_eq!(rows(&mut spilling).unwrap(), rows(&mut sort()).unwrap());
+        }
+
+        #[test]
+        fn a_first_chunk_past_the_limit_spills() {
+            let statement = Statement::of(256 << 10);
+            let mut spilling = statement.sort(300, usize::MAX);
+            assert_eq!(
+                rows(&mut spilling).unwrap(),
+                rows(&mut sort_of(300, usize::MAX)).unwrap()
+            );
+        }
+
+        /// A reader that stops early, a LIMIT, and an input that fails after the change leave no
+        /// file.
+        #[test]
+        fn no_file_stays_when_it_ends_early() {
+            let statement = Statement::of(LIMIT);
+            let mut spilling = statement.sort(8, usize::MAX);
+            assert!(spilling.next().unwrap().is_some());
+            assert!(statement.spill.active_file_count() > 0);
+            drop(spilling);
+            assert_eq!(statement.spill.active_file_count(), 0, "dropped");
+
+            let mut failing = statement.sort(8, ROWS - 1);
+            let error = failing.next().expect_err("its input fails");
+            assert!(error.to_string().contains("the input fails"), "{error}");
+            assert_eq!(statement.spill.active_file_count(), 0, "failed");
+        }
+
+        /// A subquery runs its sort once per row: each run spills again, also after one that was
+        /// not read to its end.
+        #[test]
+        fn a_second_run_spills_again() {
+            let statement = Statement::of(LIMIT);
+            let want = rows(&mut sort()).unwrap();
+            let mut spilling = statement.sort(8, usize::MAX);
+            for run in 0..3 {
+                let read = statement.spill.rows_read_back();
+                assert_eq!(rows(&mut spilling).unwrap(), want, "run {run}");
+                assert!(statement.spill.rows_read_back() > read, "run {run}");
+                spilling.reset();
+                assert!(spilling.next().unwrap().is_some());
+                spilling.reset();
+                assert_eq!(statement.spill.active_file_count(), 0, "run {run}");
+            }
+        }
+
+        /// With room for every row it writes nothing, and without a directory to spill in it is
+        /// refused at the query memory limit.
+        #[test]
+        fn it_spills_only_past_the_limit_and_only_with_a_directory() {
+            let roomy = Statement::of(64 << 20);
+            let mut in_memory = roomy.sort(8, usize::MAX);
+            assert_eq!(rows(&mut in_memory).unwrap(), rows(&mut sort()).unwrap());
+            assert_eq!(roomy.spill.rows_read_back(), 0);
+            assert_eq!(in_memory.profile_note(), None);
+
+            let mut statement = Statement::of(LIMIT);
+            statement.ctx = statement.ctx.with_spill_manager(None);
+            let refused = rows(&mut statement.sort(8, usize::MAX)).expect_err("no directory");
+            assert!(refused.to_string().contains("GRAFEO-S001"), "{refused}");
+        }
     }
 
     /// SKIP in the pipeline: a skip over a sort, a grouping or a distinct runs

@@ -168,6 +168,10 @@ DROP EDGE TYPE KNOWS
 DROP NODE TYPE IF EXISTS Person
 ```
 
+A node type that a [constraint](#constraints) is on is not dropped: drop the constraint first. The same holds for the
+statements that take such a type along: `DROP GRAPH TYPE`, SQL/PGQ's `DROP PROPERTY GRAPH`, and a `CREATE OR REPLACE
+PROPERTY GRAPH` that leaves its table out.
+
 ## Graph Types
 
 Graph types define which node and edge types a graph can contain.
@@ -204,7 +208,8 @@ A `NODE TYPE` or `EDGE TYPE` with a property list, even an empty one (`EDGE TYPE
 clause, defines the type in the graph type. A bare name (`EDGE TYPE KNOWS`) refers to a type that already exists
 in the catalog.
 
-A type the graph type defines applies only in the graphs bound to the graph type. A type made on its own with
+A type the graph type defines applies only in the graphs bound to the graph type; a [constraint](#constraints) made
+on its label still applies in every graph. A type made on its own with
 `CREATE NODE TYPE` or `CREATE EDGE TYPE` applies by its label in every graph, and still does once a graph type
 lists it; it then also applies in that graph type's graphs. A graph type names such a type only as it is: a pattern
 that gives it other properties or endpoints is refused. `DROP GRAPH TYPE` and `ALTER GRAPH TYPE ... DROP` leave
@@ -285,7 +290,7 @@ DROP INDEX IF EXISTS index_name
 
 `USING BTREE` is refused with the not-supported error: an ordered index for range lookups is not available yet, and nothing is created.
 
-A property index holds the nodes of its label only, so writes on other labels pay nothing for it. A query uses it when every result must have that label: `MATCH (p:Person {age: 30})` and `MATCH (p:Person:Author {age: 30})` do. A query whose results have one of several labels, as `MATCH (p:Person|Company {age: 30})`, or that names no label, as `MATCH (p {age: 30})`, uses the indexes there are and reads the property only of the nodes they do not cover. A query for a label with no index on the property, as `MATCH (p:City {age: 30})`, scans that label. Every one returns the same rows.
+A property index holds the nodes of its label only, so writes on other labels pay nothing for it. A query uses it when every result must have that label: `MATCH (p:Person {age: 30})` and `MATCH (p:Person:Author {age: 30})` do. A query whose results have one of several labels, as `MATCH (p:Person|Company {age: 30})`, or that names no label, as `MATCH (p {age: 30})`, uses the indexes there are and reads the property only of the nodes they do not cover. A query for a label with no index on the property, as `MATCH (p:City {age: 30})`, scans that label. Every one returns the same rows. A lookup by a whole list of numbers also compares the lists whose numbers are the same as 32-bit floats, since one vector equals them all. It slows down when many lists hold numbers that differ only after about the seventh digit, such as consecutive large ids; `MERGE` and a `UNIQUE` constraint look up each value they write, so they slow down too.
 
 `create_property_index` in the API makes an index on a property of every label, which also serves a query with no label. An index on the label and property, or one on the property of every label, makes a later `CREATE INDEX` on them build nothing: its name stands for the index that is there. `drop_property_index` drops every index on the property in the current graph.
 
@@ -355,14 +360,14 @@ CREATE CONSTRAINT person_key FOR (p:Person) ON (p.firstName, p.lastName) NODE KE
 - **Changeable**: a key property may be updated to values no other node holds; an update to a key another node holds fails. Deleting a node, or removing the label from it, frees its key.
 - **Checked at each write**: a key is checked as each property is written, not at the end of the statement, so two nodes cannot swap their keys in one `SET`. Move one of them to a free value first.
 - **By label**: a node is held to the key when it has the label, whatever other labels it has. A label may have more than one key, and each holds.
-- **Per graph**: the constraint belongs to the database and applies in every graph, those created later included, but each graph has its own keys: the same key may be used once in each graph.
+- **Per graph**: the constraint applies in every graph of the [schema](../../operate/catalog-hierarchy.md) it was made in, those created later included, or in every graph outside the schemas when it was made there. Each graph has its own keys: the same key may be used once in each graph.
 - **Concurrent writers**: of two open transactions that write the same key, the second write fails with a write conflict (GQLSTATUS `40000`) right away, without waiting for the first to commit.
 
 A write that breaks a key fails with `GRAFEO-V001`, and nothing of the statement is kept. Like `UNIQUE`, a node key builds an index on its first property, which lookups that name that property use (see below).
 
 A `NODE KEY` on several properties does what `UNIQUE` on those properties together and `NOT NULL` on each of them do, in one constraint with one name. `UNIQUE` alone accepts nodes that lack a key property, as a missing value is never a duplicate.
 
-`NODE KEY` is a Grafeo extension: ISO GQL has no constraint statements, and its `KEY` in a graph type is a set of labels that identifies an element type, not a property key. Cypher's spelling, `REQUIRE (p.firstName, p.lastName) IS NODE KEY`, is accepted too, and a `PRIMARY KEY` column in [SQL/PGQ](../sql-pgq/index.md) `CREATE PROPERTY GRAPH` is the same rule. It is part of the stable query language (see [Stability](../../project/stability.md)).
+`NODE KEY` is a Grafeo extension: ISO GQL has no constraint statements, and its `KEY` in a graph type is a set of labels that identifies an element type, not a property key. Cypher's spelling, `REQUIRE (p.firstName, p.lastName) IS NODE KEY`, is accepted too, and a `PRIMARY KEY` column in [SQL/PGQ](../sql-pgq/index.md) `CREATE PROPERTY GRAPH` is the same rule for the graphs of that definition only. It is part of the stable query language (see [Stability](../../project/stability.md)).
 
 ### NOT NULL
 
@@ -388,7 +393,7 @@ A constraint over data that already breaks it is refused with `GRAFEO-V001`, nam
 
 The index takes the constraint's name, when it was given one that no other index has. `DROP CONSTRAINT` leaves the index and says so, and `DROP INDEX` removes it. A constraint without its index still holds: it reads the label to check each write.
 
-Give a constraint a name after `CREATE CONSTRAINT`; one created without a name is named after its label, properties and kind, such as `Person_email_unique`. A name can be used once: `CREATE CONSTRAINT IF NOT EXISTS name ...` does nothing when the name is taken. `SHOW CONSTRAINTS` lists the constraints with their name, kind, label and properties.
+Give a constraint a name after `CREATE CONSTRAINT`; one created without a name is named after its label, properties and kind, such as `Person_email_unique`. A name can be used once in each schema, and once outside them: `CREATE CONSTRAINT IF NOT EXISTS name ...` does nothing when the name is taken. `SHOW CONSTRAINTS` lists the constraints of the current schema with their name, kind, label and properties, and `DROP CONSTRAINT` drops one of them.
 
 ```sql
 SHOW CONSTRAINTS
@@ -447,6 +452,20 @@ CALL find_friends('Alix') YIELD friend_name, mutual_count
 WHERE mutual_count > 3
 RETURN friend_name
 ```
+
+A node or an edge that a procedure returns stays that node or edge in the statement that calls it, also inside a list, a map or a path, so it can be matched from, compared, updated and deleted:
+
+```sql
+CREATE PROCEDURE oldest() RETURNS (person NODE) AS {
+    MATCH (p:Person) RETURN p AS person ORDER BY p.age DESC LIMIT 1
+}
+
+CALL oldest() YIELD person
+MATCH (person)-[:KNOWS]->(friend)
+RETURN friend.name
+```
+
+A node or an edge in a column declared `MAP` or `RECORD` is a map instead, with its properties, `_id` and `_labels` or `_type`. So is every node and edge of a procedure whose body starts with `USE GRAPH`.
 
 ### Dropping Procedures
 

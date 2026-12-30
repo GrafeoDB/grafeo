@@ -1,0 +1,56 @@
+# LOCAL DATETIME from a value with an offset (#805)
+#
+# `localdatetime(...)`, `local_datetime(...)` and `CAST(... AS LOCALDATETIME)`
+# keep the local date and time of a zoned value or a text with an offset;
+# `datetime(...)` gives its instant. The text forms of openCypher's
+# constructors (`date('2015')`) are not GQL's.
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: Local datetime of a value with an offset
+  dataset: empty
+
+tests:
+
+  - name: local_datetime_keeps_the_local_fields_of_a_zoned_datetime
+    query: "RETURN localdatetime(zoned_datetime('2024-03-15T00:30:00+01:00')) = datetime('2024-03-15T00:30:00') AS a, local_datetime(zoned_datetime('2024-03-15T00:30:00+01:00')) = datetime('2024-03-15T00:30:00') AS b"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: local_datetime_keeps_the_local_fields_of_a_text_with_an_offset
+    query: "RETURN localdatetime('2024-03-15T00:30:00+01:00') = datetime('2024-03-15T00:30:00') AS a"
+    expect:
+      rows:
+        - [true]
+
+  - name: a_cast_to_localdatetime_keeps_the_local_fields
+    query: "RETURN CAST('2024-03-15T00:30:00+01:00' AS LOCALDATETIME) = datetime('2024-03-15T00:30:00') AS a, CAST(zoned_datetime('2024-03-15T00:30:00+01:00') AS LOCALDATETIME) = datetime('2024-03-15T00:30:00') AS b"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: datetime_gives_the_instant
+    query: "RETURN datetime(zoned_datetime('2024-03-15T00:30:00+01:00')) = datetime('2024-03-14T23:30:00') AS a, datetime('2024-03-15T00:30:00+01:00') = datetime('2024-03-14T23:30:00') AS b"
+    expect:
+      rows:
+        - [true, true]
+
+  - name: local_time_drops_the_offset
+    query: "RETURN CAST(localtime(zoned_time('12:00:00+01:00')) AS STRING) AS a, CAST(local_time('12:00:00+01:00') AS STRING) AS b, CAST(CAST('12:00:00+01:00' AS LOCALTIME) AS STRING) AS c, CAST(localtime(zoned_datetime('2024-03-15T12:00:00+01:00')) AS STRING) AS d"
+    expect:
+      rows:
+        - ["12:00:00", "12:00:00", "12:00:00", "12:00:00"]
+
+  - name: a_map_of_two_date_forms_is_refused
+    query: "RETURN date({year: 2024, week: 2, month: 3}) AS d"
+    expect:
+      error: "month and week cannot be given together"
+      gql_status: "22G05"
+
+  - name: the_text_forms_of_opencypher_are_not_read
+    query: "RETURN date('2015') AS a, date('2015-W30-2') AS b, time('2140') AS c, duration('P2.5W') AS d"
+    expect:
+      rows:
+        - [null, null, null, null]

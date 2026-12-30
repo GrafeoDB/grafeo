@@ -1,11 +1,13 @@
-//! The key a MERGE claims before it creates.
+//! The key a MERGE claims for what it creates.
 //!
 //! Two transactions that MERGE one pattern each read a snapshot without the
 //! other's element, so both would create it. A MERGE that decides to create
-//! claims the pattern's key first, in the transaction (through
+//! claims the pattern's key in the transaction (through
 //! [`ConstraintValidator::claim_pattern`](super::ConstraintValidator::claim_pattern)),
-//! and of two transactions that claim one key the second fails with a
-//! retryable write conflict: its retry sees the element and matches it.
+//! a MERGE of one node before it creates and a MERGE of a path after, in the
+//! same statement. Of two transactions that claim one key the second fails with
+//! a retryable write conflict, which undoes the statement: its retry sees the
+//! element and matches it.
 //!
 //! The key is canonical: two MERGEs claim one key exactly when each would
 //! match what the other creates, as a second run of one MERGE matches the
@@ -14,11 +16,14 @@
 //! - a node the MERGE creates: its labels, sorted and once each, and its
 //!   match properties, sorted by name, each by the identity a UNIQUE
 //!   constraint compares (`1` and `1.0` are one value, a string and a number
-//!   two, zoned values by their instant); a null entry is left out, as it
-//!   matches an absent property and the created node has none;
+//!   two, zoned values by their instant); a null is an error before the claim;
 //! - a node the row holds: its id;
 //! - a relationship: its type, its match properties as for a node, and its
 //!   direction.
+//!
+//! A value that reads another element of the pattern (`id(a)`) is left out, by
+//! a null in its place: it may differ in each transaction, and one key too many
+//! in common is only a conflict that a retry solves.
 //!
 //! A path and its reverse are one key (the smaller fingerprint of the two
 //! orientations), and a pattern with an undirected relationship claims two:
@@ -59,7 +64,7 @@ impl ClaimDirection {
 
 /// One element of a pattern's key, borrowed from the pattern as written: the
 /// key is read in its canonical form (labels sorted and once each, properties
-/// by name without the null entries) when it is hashed or shown, so building
+/// by name without the values left out) when it is hashed or shown, so building
 /// one for every row that creates copies nothing.
 #[derive(Debug, Clone, Copy)]
 enum Element<'a> {
@@ -107,7 +112,7 @@ fn equal_to_itself(value: &Value) -> bool {
     }
 }
 
-/// Whether every match value of `properties` but the nulls is equal to
+/// Whether every match value of `properties` but those left out is equal to
 /// itself: a pattern with one that is not matches nothing.
 fn claimable(properties: &[(String, Value)]) -> bool {
     properties
@@ -125,9 +130,8 @@ fn canonical_labels(labels: &[String]) -> SmallVec<[&str; 4]> {
     sorted
 }
 
-/// The match entries of `properties` a key reads: without the nulls (a null
-/// entry matches an absent property, and the created element has none), by
-/// name, on the stack for the usual few.
+/// The match entries of `properties` a key reads: without the nulls, which
+/// stand for values left out, by name, on the stack for the usual few.
 fn canonical_properties(properties: &[(String, Value)]) -> SmallVec<[(&str, &Value); 4]> {
     let mut kept: SmallVec<[(&str, &Value); 4]> = properties
         .iter()
@@ -156,7 +160,12 @@ fn hash_labels<H: Hasher>(labels: &[String], state: &mut H) {
 }
 
 /// Hashes one match entry, its value by its identity (see
-/// [`HashableValue`]), so values `=` finds equal hash alike.
+/// [`HashableValue`]), so values `=` finds equal hash alike, except a list of
+/// numbers and the vector it equals: a list is claimed by its own numbers, or
+/// two lists that are one vector in 32 bits would conflict (timestamps a minute
+/// apart do). Where a vector index stores the list as the vector, the vector is
+/// claimed. Without one, two transactions that MERGE a list and its vector at
+/// the same time each create a node.
 fn hash_entry<H: Hasher>(name: &str, value: &Value, state: &mut H) {
     name.hash(state);
     HashableValue::from(value).hash(state);
@@ -334,7 +343,7 @@ impl<'a> PatternKey<'a> {
 
 /// Where an element of a MERGE pattern is, in path order, for the
 /// [`CreateOperator`](super::CreateOperator) of the MERGE's create branch,
-/// which claims the pattern before it creates (see
+/// which claims the pattern once it created it (see
 /// [`CreateOperator::with_claim`](super::CreateOperator::with_claim)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimSource {
@@ -442,6 +451,12 @@ mod tests {
         assert_ne!(
             node_key(&["A"], &[("k", Value::Int64(1))]),
             node_key(&["A"], &[("k", Value::from("1"))])
+        );
+        // Two lists that are one vector in 32 bits are two values.
+        let at = |n: i64| Value::List(vec![Value::Int64(1_766_500_000_000 + n)].into());
+        assert_ne!(
+            node_key(&["A"], &[("k", at(0))]),
+            node_key(&["A"], &[("k", at(1))])
         );
     }
 

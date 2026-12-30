@@ -11,7 +11,7 @@
 //!   in `extract_text_predicate` / `extract_vector_predicate` recursion.
 //! - `filter.rs`: property-index pushdown with MVCC epoch visibility, range
 //!   pushdown with label intersection, `extract_between_predicate` reversed
-//!   operand order and negative cases, `extract_complex_exists` top-level
+//!   operand order and negative cases, `exists_joins` top-level
 //!   Unary-NOT, `extract_exists_from_or` with a non-EXISTS OR, remaining
 //!   predicate on `plan_count_as_apply`.
 //! - `mod.rs`: `plan_text_scan` threshold-only branch, `plan_vector_scan`
@@ -712,12 +712,11 @@ fn test_between_reversed_bound_order() {
 }
 
 // ============================================================================
-// filter.rs: extract_complex_exists top-level NOT EXISTS
+// filter.rs: exists_joins, top-level NOT EXISTS
 // ============================================================================
 
-/// Top-level `NOT EXISTS { ... }` (Unary NOT wrapping an ExistsSubquery) hits
-/// the `LogicalExpression::Unary { op: Not, ... }` arm of
-/// `extract_complex_exists` and plans as an anti-semi-join.
+/// Top-level `NOT EXISTS { ... }` (Unary NOT wrapping an ExistsSubquery) of one
+/// edge, which the edge check answers.
 #[test]
 fn test_not_exists_standalone_anti_join() {
     let session = social_graph().session();
@@ -742,9 +741,7 @@ fn test_not_exists_standalone_anti_join() {
     );
 }
 
-/// Complex EXISTS inside an AND tree buried two levels deep. Exercises the
-/// recursive `extract_complex_exists` branches that walk into the left or
-/// right subtree.
+/// Complex EXISTS inside an AND tree buried two levels deep.
 #[test]
 fn test_exists_and_inside_nested_and() {
     let session = social_graph().session();

@@ -106,7 +106,7 @@ impl Drop for StatementFocus<'_> {
     }
 }
 
-/// How a statement writes (see [`Session::plan_write_kinds`]).
+/// How a statement writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlanWrites {
     /// Whether it writes at all, in its own graph or in another one a
@@ -117,6 +117,18 @@ struct PlanWrites {
     /// that graph: a write in its plan, or a call of a stored procedure whose
     /// body, without a `USE` of its own, writes.
     own_graph: bool,
+}
+
+impl PlanWrites {
+    /// How the statement with the plan `root` writes. Only the LPG languages
+    /// ask.
+    #[cfg(lpg_language)]
+    fn of(root: &crate::query::plan::LogicalOperator) -> Self {
+        Self {
+            any: root.has_mutations(),
+            own_graph: root.writes_its_graph(),
+        }
+    }
 }
 
 impl From<bool> for PlanWrites {
@@ -225,7 +237,7 @@ fn declared_properties(properties: &[crate::catalog::TypedProperty]) -> Vec<Stri
 fn same_names(first: &[String], second: &[String]) -> bool {
     let sorted = |names: &[String]| {
         let mut names = names.to_vec();
-        names.sort_unstable();
+        grafeo_common::utils::sorting::sort_rarely_by(&mut names, Ord::cmp);
         names
     };
     sorted(first) == sorted(second)
@@ -1058,12 +1070,11 @@ impl SessionInner {
         }
     }
 
-    /// A graph that has the graph type with the key `graph_type` as its type,
+    /// A graph that has the graph type with the key `graph_type` in `catalog` as its type,
     /// which keeps the graph type from being dropped (ISO/IEC 39075:2024 12.7,
     /// Syntax Rule 6). The binding a dropped graph left behind does not count.
-    #[cfg(any(feature = "gql", feature = "sql-pgq"))]
-    fn graph_typed_by(&self, graph_type: &str) -> Option<String> {
-        self.effective_catalog()
+    fn graph_typed_by(&self, catalog: &Catalog, graph_type: &str) -> Option<String> {
+        catalog
             .all_graph_type_bindings()
             .into_iter()
             .filter(|(graph, bound)| bound == graph_type && self.named_graph(graph).is_some())
@@ -1158,7 +1169,7 @@ impl SessionInner {
             })
             .map(|def| def.name)
             .collect();
-        listing.sort();
+        listing.sort_unstable();
         let Some(graph_type) = listing.first() else {
             return Ok(());
         };
@@ -1193,6 +1204,205 @@ impl SessionInner {
                 .get_node_type(type_key)
                 .is_some_and(|def| def.standalone || !schema.lists_node_type(type_key))
         }
+    }
+
+    /// Adds to `change` the element types that `inline_types`, the body of the graph type
+    /// `graph_type`, declare, and gives the names of the node types and of the edge types in it.
+    /// One that `replaced`, the graph type before, alone lists may change.
+    ///
+    /// # Errors
+    ///
+    /// Types that contradict each other or one that exists, a reference to none, or a property
+    /// type the catalog refuses.
+    #[cfg(feature = "gql")]
+    fn declare_inline_types(
+        &self,
+        inline_types: &[grafeo_adapters::query::gql::ast::InlineElementType],
+        graph_type: &str,
+        replaced: Option<&crate::catalog::GraphTypeDefinition>,
+        change: &mut crate::transaction::StandaloneChange,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        use crate::catalog::{EdgeTypeDefinition, NodeTypeDefinition};
+        use crate::database::catalog_records::{edge_type_record, node_type_record};
+        use grafeo_adapters::query::gql::ast::InlineElementType;
+        use grafeo_common::change::StandaloneOp;
+        use grafeo_common::storage::catalog_record::CatalogRecord;
+        use grafeo_common::utils::error::{Error, QueryError};
+
+        let (mut node_types, mut edge_types) = (Vec::new(), Vec::new());
+        // The properties of every inline element type, with their
+        // default values, first, so a property type the catalog
+        // refuses declares none of them.
+        let mut inline_properties = inline_types
+            .iter()
+            .map(|inline| {
+                let (InlineElementType::Node { properties, .. }
+                | InlineElementType::Edge { properties, .. }) = inline;
+                typed_properties(properties).map(Some)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // A node type declared more than once (`(:City)-[:R]->(:City
+        // {name STRING})`) is one type with the properties and key
+        // labels of every occurrence, put at its first one. So is an
+        // edge type, whose patterns must agree on its properties and
+        // whose endpoints are those of every pattern.
+        let mut key_labels: Vec<Vec<String>> = Vec::new();
+        let mut first_occurrence: grafeo_common::utils::hash::FxHashMap<String, usize> =
+            grafeo_common::utils::hash::FxHashMap::default();
+        let mut edge_occurrences: grafeo_common::utils::hash::FxHashMap<
+            String,
+            (usize, Vec<String>, Vec<String>),
+        > = grafeo_common::utils::hash::FxHashMap::default();
+        for (index, inline) in inline_types.iter().enumerate() {
+            let labels = match inline {
+                InlineElementType::Node {
+                    name,
+                    key_labels: labels,
+                    is_reference: false,
+                    ..
+                } => {
+                    let name = self.effective_type_key(name);
+                    if let Some(&first) = first_occurrence.get(&name) {
+                        let more = inline_properties[index].take().unwrap_or_default();
+                        let into = inline_properties[first].get_or_insert_default();
+                        merge_occurrence(into, more, &name)?;
+                        for label in labels {
+                            if !key_labels[first].contains(label) {
+                                key_labels[first].push(label.clone());
+                            }
+                        }
+                    } else {
+                        first_occurrence.insert(name, index);
+                    }
+                    labels.clone()
+                }
+                InlineElementType::Edge {
+                    name,
+                    key_labels: labels,
+                    source_node_types,
+                    target_node_types,
+                    is_reference: false,
+                    ..
+                } => {
+                    let name = self.effective_type_key(name);
+                    if let Some((first, sources, targets)) = edge_occurrences.get_mut(&name) {
+                        let more = inline_properties[index].take().unwrap_or_default();
+                        let known = inline_properties[*first].as_deref().unwrap_or(&[]);
+                        if declared_properties(known) != declared_properties(&more)
+                            || !same_names(&key_labels[*first], labels)
+                        {
+                            return Err(unsupported_edge_patterns(&name, "different properties"));
+                        }
+                        merge_endpoints(
+                            &name,
+                            sources,
+                            targets,
+                            source_node_types,
+                            target_node_types,
+                        )?;
+                    } else {
+                        edge_occurrences.insert(
+                            name,
+                            (index, source_node_types.clone(), target_node_types.clone()),
+                        );
+                    }
+                    labels.clone()
+                }
+                InlineElementType::Node { key_labels, .. }
+                | InlineElementType::Edge { key_labels, .. } => key_labels.clone(),
+            };
+            key_labels.push(labels);
+        }
+
+        // GG03: Process inline element type entries. Per ISO/IEC 39075,
+        // a bare `NODE TYPE Name` or `EDGE TYPE Name` inside a graph
+        // type body is a reference; anything with a property block or
+        // a KEY clause is an inline declaration, which registers or
+        // replaces the type. See issue #316.
+        for ((inline, typed_properties), key_labels) in
+            inline_types.iter().zip(inline_properties).zip(&key_labels)
+        {
+            match inline {
+                InlineElementType::Node {
+                    name, is_reference, ..
+                } => {
+                    let inline_effective = self.effective_type_key(name);
+                    if *is_reference {
+                        // Reference: validate existence; declare nothing.
+                        if self
+                            .effective_catalog()
+                            .get_node_type(&inline_effective)
+                            .is_none()
+                        {
+                            return Err(Error::from(QueryError::invalid_reference(format!(
+                                "Referenced node type '{inline_effective}' does not exist"
+                            ))));
+                        }
+                    } else if let Some(typed_properties) = typed_properties {
+                        // The key labels are also the type's parent
+                        // types, as before they were stored.
+                        let def = NodeTypeDefinition {
+                            name: inline_effective.clone(),
+                            properties: typed_properties,
+                            constraints: self.effective_catalog().rules_on(&inline_effective),
+                            parent_types: key_labels.clone(),
+                            key_labels: key_labels.clone(),
+                            standalone: self.stands_alone(&inline_effective, false),
+                        };
+                        let own = replaced
+                            .is_some_and(|old| old.allowed_node_types.contains(&inline_effective));
+                        if self.declares_node_type(&def, graph_type, own)? {
+                            change.push(StandaloneOp::PutCatalog(CatalogRecord::NodeType(
+                                node_type_record(&def),
+                            )));
+                        }
+                    }
+                    if !node_types.contains(&inline_effective) {
+                        node_types.push(inline_effective);
+                    }
+                }
+                InlineElementType::Edge {
+                    name, is_reference, ..
+                } => {
+                    let inline_effective = self.effective_type_key(name);
+                    if *is_reference {
+                        if self
+                            .effective_catalog()
+                            .get_edge_type_def(&inline_effective)
+                            .is_none()
+                        {
+                            return Err(Error::from(QueryError::invalid_reference(format!(
+                                "Referenced edge type '{inline_effective}' does not exist"
+                            ))));
+                        }
+                    } else if let Some(typed_properties) = typed_properties {
+                        let (_, source_node_types, target_node_types) = edge_occurrences
+                            .remove(&inline_effective)
+                            .unwrap_or_default();
+                        let def = EdgeTypeDefinition {
+                            name: inline_effective.clone(),
+                            properties: typed_properties,
+                            constraints: Vec::new(),
+                            source_node_types,
+                            target_node_types,
+                            key_labels: key_labels.clone(),
+                            standalone: self.stands_alone(&inline_effective, true),
+                        };
+                        let own = replaced
+                            .is_some_and(|old| old.allowed_edge_types.contains(&inline_effective));
+                        if let Some(def) = self.declares_edge_type(def, graph_type, own)? {
+                            change.push(StandaloneOp::PutCatalog(CatalogRecord::EdgeType(
+                                edge_type_record(&def)?,
+                            )));
+                        }
+                    }
+                    if !edge_types.contains(&inline_effective) {
+                        edge_types.push(inline_effective);
+                    }
+                }
+            }
+        }
+        Ok((node_types, edge_types))
     }
 
     /// Adds to `change` the mark of each of `nodes` and `edges`, the types a graph type is about
@@ -1981,7 +2191,7 @@ impl SessionInner {
             }
             SessionCommand::ShowProjections => {
                 let mut names: Vec<String> = self.projections.read().keys().cloned().collect();
-                names.sort();
+                names.sort_unstable();
                 let rows: Vec<Vec<Value>> =
                     names.into_iter().map(|n| vec![Value::from(n)]).collect();
                 Ok(QueryResult {
@@ -2151,7 +2361,7 @@ impl SessionInner {
         // OR REPLACE drops the graph type first, which another graph's type
         // keeps (as GQL's CREATE OR REPLACE GRAPH TYPE).
         if old_type.is_some()
-            && let Some(graph) = self.graph_typed_by(&type_key)
+            && let Some(graph) = self.graph_typed_by(&self.effective_catalog(), &type_key)
             && graph != graph_key
         {
             return Err(Self::graph_type_in_use(&op.name, &graph));
@@ -2209,14 +2419,14 @@ impl SessionInner {
                 .filter(|column| column.primary_key)
                 .map(|column| column.name.clone())
                 .collect();
+            let mut constraints = self.effective_catalog().rules_on(&key);
+            if !primary_key.is_empty() {
+                constraints.push(TypeConstraint::PrimaryKey(primary_key));
+            }
             let def = NodeTypeDefinition {
                 name: key.clone(),
                 properties: properties(&table.columns)?,
-                constraints: if primary_key.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![TypeConstraint::PrimaryKey(primary_key)]
-                },
+                constraints,
                 parent_types: Vec::new(),
                 key_labels: Vec::new(),
                 standalone: false,
@@ -2254,7 +2464,7 @@ impl SessionInner {
         // The replaced graph type's own element types this one does not
         // declare again.
         for key in replaced.0.iter().filter(|key| !node_types.contains(key)) {
-            change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(key.clone())));
+            self.drop_node_type(key.clone(), &mut change)?;
         }
         for key in replaced.1.iter().filter(|key| !edge_types.contains(key)) {
             change.push(StandaloneOp::DropCatalog(CatalogKey::EdgeType(key.clone())));
@@ -2296,8 +2506,8 @@ impl SessionInner {
     /// # Errors
     ///
     /// No graph or graph type of that name (without `IF EXISTS`); a graph
-    /// type another graph has; open writes to the graph; the user may not
-    /// run DDL; a read-only transaction.
+    /// type another graph has; a named constraint on a node type that goes; open
+    /// writes to the graph; the user may not run DDL; a read-only transaction.
     #[cfg(feature = "sql-pgq")]
     fn drop_property_graph(
         &self,
@@ -2328,7 +2538,7 @@ impl SessionInner {
             ))));
         }
         if graph_type.is_some()
-            && let Some(graph) = self.graph_typed_by(&type_key)
+            && let Some(graph) = self.graph_typed_by(&self.effective_catalog(), &type_key)
             && graph != graph_key
         {
             return Err(Self::graph_type_in_use(&op.name, &graph));
@@ -2349,7 +2559,7 @@ impl SessionInner {
             let (node_types, edge_types) = self.element_types_only_of(def);
             change.push(StandaloneOp::DropCatalog(CatalogKey::GraphType(type_key)));
             for key in node_types {
-                change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(key)));
+                self.drop_node_type(key, &mut change)?;
             }
             for key in edge_types {
                 change.push(StandaloneOp::DropCatalog(CatalogKey::EdgeType(key)));
@@ -2494,7 +2704,7 @@ impl SessionInner {
     /// type already and it states nothing of its own, as `(:City)` in a pattern over a
     /// declared `City` only names it. A name is one type until each graph type has its own
     /// (0.7.0, #676), so a different declaration fails; an identical one stays that one
-    /// type, and a replace may change one that only it lists (`own`).
+    /// type as it is, and a replace may change one that only it lists (`own`).
     ///
     /// # Errors
     ///
@@ -2510,18 +2720,18 @@ impl SessionInner {
         let Some(existing) = catalog.get_node_type(&def.name) else {
             return Ok(true);
         };
-        if def.properties.is_empty() && def.key_labels.is_empty() {
+        if (def.properties.is_empty() && def.key_labels.is_empty())
+            || (declared_properties(&existing.properties) == declared_properties(&def.properties)
+                && same_names(&existing.parent_types, &def.parent_types)
+                && same_names(&existing.key_labels, &def.key_labels))
+        {
             return Ok(false);
         }
         let listed_elsewhere = catalog
             .all_graph_type_defs()
             .iter()
             .any(|other| other.name != graph_type && other.allowed_node_types.contains(&def.name));
-        if (own && !listed_elsewhere && !existing.standalone)
-            || (declared_properties(&existing.properties) == declared_properties(&def.properties)
-                && same_names(&existing.parent_types, &def.parent_types)
-                && same_names(&existing.key_labels, &def.key_labels))
-        {
+        if own && !listed_elsewhere && !existing.standalone {
             return Ok(true);
         }
         Err(other_declaration("node type", &def.name))
@@ -2605,24 +2815,26 @@ impl SessionInner {
         else {
             return Ok(());
         };
-        let graphs = self.graphs_a_rule_needs_an_index_in(change, &stmt.label, key)?;
+        let on = self.effective_type_key(&stmt.label);
+        let label = crate::catalog::unqualified(&on);
+        let graphs = self.graphs_a_rule_needs_an_index_in(change, &on, key)?;
         if graphs.is_empty() {
             return Ok(());
         }
         for graph in &graphs {
             change.push(crate::database::index::put_label_index(
                 graph.as_deref(),
-                &stmt.label,
+                label,
                 key,
             ));
         }
         if let Some(name) = &stmt.name {
             let property = std::slice::from_ref(key);
-            if !self.index_name_in_use(name, &stmt.label, property, IndexKind::Property) {
+            if !self.index_name_in_use(name, label, property, IndexKind::Property) {
                 change.push(StandaloneOp::PutCatalog(CatalogRecord::IndexName(
                     IndexNameRecord {
                         name: name.clone(),
-                        label: stmt.label.clone(),
+                        label: label.to_string(),
                         property: key.clone(),
                         kind: IndexNameKindRecord::Hash,
                     },
@@ -2640,18 +2852,19 @@ impl SessionInner {
 
         let catalog = self.effective_catalog();
         let Some(def) = catalog
-            .constraint(name)
+            .constraint(&self.effective_type_key(name))
             .filter(|def| matches!(def.kind, ConstraintType::Unique | ConstraintType::NodeKey))
         else {
             return String::new();
         };
+        let on = crate::catalog::unqualified(&def.label);
         let Some(key) = def.properties.first() else {
             return String::new();
         };
         let named_for_it = catalog.indexes_named(name).iter().any(|index| {
             catalog
                 .get_label_name(index.label)
-                .is_some_and(|label| *label == *def.label)
+                .is_some_and(|label| *label == *on)
                 && catalog
                     .get_property_key_name(index.property_key)
                     .is_some_and(|property| *property == **key)
@@ -2660,12 +2873,43 @@ impl SessionInner {
             format!("; index '{name}' stays, DROP INDEX {name} removes it")
         } else if self
             .active_lpg_store()
-            .is_some_and(|store| store.index_serves(&[&*def.label], key))
+            .is_some_and(|store| store.index_serves(&[on], key))
         {
             format!("; the index on property {key} stays")
         } else {
             String::new()
         }
+    }
+
+    /// Adds the drop of the node type `key` to `change`.
+    ///
+    /// # Errors
+    ///
+    /// A named constraint on it, to drop first: it would stay listed and check nothing.
+    #[cfg(feature = "gql")]
+    fn drop_node_type(
+        &self,
+        key: String,
+        change: &mut crate::transaction::StandaloneChange,
+    ) -> Result<()> {
+        use grafeo_common::change::StandaloneOp;
+        use grafeo_common::storage::catalog_record::CatalogKey;
+        use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind};
+
+        let constraints = self.effective_catalog().constraints();
+        if let Some(constraint) = constraints.iter().find(|on| on.label == key) {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!(
+                    "node type '{}' would go, and constraint '{}' is on it: drop the constraint \
+                     first",
+                    crate::catalog::unqualified(&key),
+                    crate::catalog::unqualified(&constraint.name)
+                ),
+            )));
+        }
+        change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(key)));
+        Ok(())
     }
 
     /// Adds the drop of each of `nodes` and `edges`, types the graph type `graph_type`
@@ -2687,7 +2931,6 @@ impl SessionInner {
     ) -> Result<Vec<String>> {
         use grafeo_common::change::StandaloneOp;
         use grafeo_common::storage::catalog_record::CatalogKey;
-        use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind};
 
         let catalog = self.effective_catalog();
         if crate::catalog::is_current_graph_type(graph_type) {
@@ -2708,21 +2951,8 @@ impl SessionInner {
             {
                 continue;
             }
-            let label = short(name);
-            if let Some(constraint) = catalog.constraints().iter().find(|c| c.label == label) {
-                return Err(Error::from(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    format!(
-                        "node type '{label}' goes with its graph type, and constraint '{}' is \
-                         on it: drop the constraint first",
-                        constraint.name
-                    ),
-                )));
-            }
-            change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(
-                name.clone(),
-            )));
-            gone.push(label);
+            self.drop_node_type(name.clone(), change)?;
+            gone.push(short(name));
         }
         for name in edges {
             if catalog
@@ -2782,7 +3012,7 @@ impl SessionInner {
                 let def = NodeTypeDefinition {
                     name: effective_name.clone(),
                     properties: typed_properties(&stmt.properties)?,
-                    constraints: Vec::new(),
+                    constraints: self.effective_catalog().rules_on(&effective_name),
                     parent_types: stmt.parent_types.clone(),
                     key_labels: Vec::new(),
                     standalone: self
@@ -2900,9 +3130,7 @@ impl SessionInner {
                     ));
                 }
                 self.refuse_drop_of_a_listed_type(&effective_name, &name, false)?;
-                change.push(StandaloneOp::DropCatalog(CatalogKey::NodeType(
-                    effective_name,
-                )));
+                self.drop_node_type(effective_name, change)?;
                 done(QueryResult::status(format!("Dropped node type '{name}'")))
             }
             SchemaStatement::DropEdgeType { name, if_exists } => {
@@ -3074,6 +3302,20 @@ impl SessionInner {
                     ConstraintKind::NotNull => ConstraintType::NotNull,
                     ConstraintKind::Exists => ConstraintType::Exists,
                 };
+                // A constraint belongs to the schema it is made in, as a type does: its name
+                // and its label are stored as `schema/name`.
+                let label = self.effective_type_key(&stmt.label);
+                let in_schema = self.current_schema.lock().is_some();
+                for (what, given) in [
+                    ("Constraint name", stmt.name.as_ref()),
+                    ("Label", in_schema.then_some(&stmt.label)),
+                ] {
+                    if let Some(given) = given.filter(|given| given.contains('/')) {
+                        return Err(semantic(format!(
+                            "{what} '{given}' must not contain '/' (reserved as schema/graph separator)"
+                        )));
+                    }
+                }
                 let name = match &stmt.name {
                     Some(name) => name.clone(),
                     None => {
@@ -3087,11 +3329,14 @@ impl SessionInner {
                             stmt.label,
                             stmt.properties.join("_"),
                             kind.name_suffix()
-                        );
+                        )
+                        .replace('/', "_");
                         let mut name = base.clone();
                         let mut suffix = 2;
-                        while let Some(other) = self.effective_catalog().constraint(&name) {
-                            if other.label == stmt.label
+                        while let Some(other) =
+                            (self.effective_catalog()).constraint(&self.effective_type_key(&name))
+                        {
+                            if other.label == label
                                 && other.properties == stmt.properties
                                 && other.kind == kind
                             {
@@ -3103,7 +3348,8 @@ impl SessionInner {
                         name
                     }
                 };
-                if self.effective_catalog().constraint(&name).is_some() {
+                let key = self.effective_type_key(&name);
+                if self.effective_catalog().constraint(&key).is_some() {
                     if stmt.if_not_exists {
                         return done(QueryResult::status(format!(
                             "Constraint '{name}' already exists"
@@ -3112,8 +3358,8 @@ impl SessionInner {
                     return Err(semantic(format!("constraint '{name}' already exists")));
                 }
                 let def = ConstraintDefinition {
-                    name: name.clone(),
-                    label: stmt.label.clone(),
+                    name: key,
+                    label,
                     properties: stmt.properties.clone(),
                     kind,
                 };
@@ -3127,7 +3373,8 @@ impl SessionInner {
                 )))
             }
             SchemaStatement::DropConstraint { name, if_exists } => {
-                if self.effective_catalog().constraint(&name).is_none() {
+                let key = self.effective_type_key(&name);
+                if self.effective_catalog().constraint(&key).is_none() {
                     if if_exists {
                         return done(QueryResult::status(format!(
                             "No constraint '{name}' to drop"
@@ -3138,16 +3385,13 @@ impl SessionInner {
                     )));
                 }
                 let stays = self.index_that_stays(&name);
-                change.push(StandaloneOp::DropCatalog(CatalogKey::Constraint(
-                    name.clone(),
-                )));
+                change.push(StandaloneOp::DropCatalog(CatalogKey::Constraint(key)));
                 done(QueryResult::status(format!(
                     "Dropped constraint '{name}'{stays}"
                 )))
             }
             SchemaStatement::CreateGraphType(stmt) => {
                 use crate::catalog::GraphTypeDefinition;
-                use grafeo_adapters::query::gql::ast::InlineElementType;
 
                 let effective_name = self.effective_type_key(&stmt.name);
                 let exists = self
@@ -3158,7 +3402,8 @@ impl SessionInner {
                 // 39075:2024 12.6, General Rule 2), which 12.7 refuses for
                 // the type of a graph: before anything is declared.
                 if stmt.or_replace
-                    && let Some(graph) = self.graph_typed_by(&effective_name)
+                    && let Some(graph) =
+                        self.graph_typed_by(&self.effective_catalog(), &effective_name)
                 {
                     return Err(Self::graph_type_in_use(&stmt.name, &graph));
                 }
@@ -3223,187 +3468,16 @@ impl SessionInner {
                         (nt, et, stmt.open)
                     };
 
-                // The properties of every inline element type, with their
-                // default values, first, so a property type the catalog
-                // refuses declares none of them.
-                let mut inline_properties = stmt
-                    .inline_types
-                    .iter()
-                    .map(|inline| {
-                        let (InlineElementType::Node { properties, .. }
-                        | InlineElementType::Edge { properties, .. }) = inline;
-                        typed_properties(properties).map(Some)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                // A node type declared more than once (`(:City)-[:R]->(:City
-                // {name STRING})`) is one type with the properties and key
-                // labels of every occurrence, put at its first one. So is an
-                // edge type, whose patterns must agree on its properties and
-                // whose endpoints are those of every pattern.
-                let mut key_labels: Vec<Vec<String>> = Vec::new();
-                let mut first_occurrence: grafeo_common::utils::hash::FxHashMap<String, usize> =
-                    grafeo_common::utils::hash::FxHashMap::default();
-                let mut edge_occurrences: grafeo_common::utils::hash::FxHashMap<
-                    String,
-                    (usize, Vec<String>, Vec<String>),
-                > = grafeo_common::utils::hash::FxHashMap::default();
-                for (index, inline) in stmt.inline_types.iter().enumerate() {
-                    let labels = match inline {
-                        InlineElementType::Node {
-                            name,
-                            key_labels: labels,
-                            is_reference: false,
-                            ..
-                        } => {
-                            let name = self.effective_type_key(name);
-                            if let Some(&first) = first_occurrence.get(&name) {
-                                let more = inline_properties[index].take().unwrap_or_default();
-                                let into = inline_properties[first].get_or_insert_default();
-                                merge_occurrence(into, more, &name)?;
-                                for label in labels {
-                                    if !key_labels[first].contains(label) {
-                                        key_labels[first].push(label.clone());
-                                    }
-                                }
-                            } else {
-                                first_occurrence.insert(name, index);
-                            }
-                            labels.clone()
-                        }
-                        InlineElementType::Edge {
-                            name,
-                            key_labels: labels,
-                            source_node_types,
-                            target_node_types,
-                            is_reference: false,
-                            ..
-                        } => {
-                            let name = self.effective_type_key(name);
-                            if let Some((first, sources, targets)) = edge_occurrences.get_mut(&name)
-                            {
-                                let more = inline_properties[index].take().unwrap_or_default();
-                                let known = inline_properties[*first].as_deref().unwrap_or(&[]);
-                                if declared_properties(known) != declared_properties(&more)
-                                    || !same_names(&key_labels[*first], labels)
-                                {
-                                    return Err(unsupported_edge_patterns(
-                                        &name,
-                                        "different properties",
-                                    ));
-                                }
-                                merge_endpoints(
-                                    &name,
-                                    sources,
-                                    targets,
-                                    source_node_types,
-                                    target_node_types,
-                                )?;
-                            } else {
-                                edge_occurrences.insert(
-                                    name,
-                                    (index, source_node_types.clone(), target_node_types.clone()),
-                                );
-                            }
-                            labels.clone()
-                        }
-                        InlineElementType::Node { key_labels, .. }
-                        | InlineElementType::Edge { key_labels, .. } => key_labels.clone(),
-                    };
-                    key_labels.push(labels);
-                }
-
-                // GG03: Process inline element type entries. Per ISO/IEC 39075,
-                // a bare `NODE TYPE Name` or `EDGE TYPE Name` inside a graph
-                // type body is a reference; anything with a property block or
-                // a KEY clause is an inline declaration, which registers or
-                // replaces the type. See issue #316.
-                for ((inline, typed_properties), key_labels) in stmt
-                    .inline_types
-                    .iter()
-                    .zip(inline_properties)
-                    .zip(&key_labels)
-                {
-                    match inline {
-                        InlineElementType::Node {
-                            name, is_reference, ..
-                        } => {
-                            let inline_effective = self.effective_type_key(name);
-                            if *is_reference {
-                                // Reference: validate existence; declare nothing.
-                                if self
-                                    .effective_catalog()
-                                    .get_node_type(&inline_effective)
-                                    .is_none()
-                                {
-                                    return Err(invalid_reference(format!(
-                                        "Referenced node type '{inline_effective}' does not exist"
-                                    )));
-                                }
-                            } else if let Some(typed_properties) = typed_properties {
-                                // The key labels are also the type's parent
-                                // types, as before they were stored.
-                                let def = NodeTypeDefinition {
-                                    name: inline_effective.clone(),
-                                    properties: typed_properties,
-                                    constraints: Vec::new(),
-                                    parent_types: key_labels.clone(),
-                                    key_labels: key_labels.clone(),
-                                    standalone: self.stands_alone(&inline_effective, false),
-                                };
-                                let own = replaced.as_ref().is_some_and(|old| {
-                                    old.allowed_node_types.contains(&inline_effective)
-                                });
-                                if self.declares_node_type(&def, &effective_name, own)? {
-                                    change.push(StandaloneOp::PutCatalog(CatalogRecord::NodeType(
-                                        node_type_record(&def),
-                                    )));
-                                }
-                            }
-                            if !node_types.contains(&inline_effective) {
-                                node_types.push(inline_effective);
-                            }
-                        }
-                        InlineElementType::Edge {
-                            name, is_reference, ..
-                        } => {
-                            let inline_effective = self.effective_type_key(name);
-                            if *is_reference {
-                                if self
-                                    .effective_catalog()
-                                    .get_edge_type_def(&inline_effective)
-                                    .is_none()
-                                {
-                                    return Err(invalid_reference(format!(
-                                        "Referenced edge type '{inline_effective}' does not exist"
-                                    )));
-                                }
-                            } else if let Some(typed_properties) = typed_properties {
-                                let (_, source_node_types, target_node_types) = edge_occurrences
-                                    .remove(&inline_effective)
-                                    .unwrap_or_default();
-                                let def = EdgeTypeDefinition {
-                                    name: inline_effective.clone(),
-                                    properties: typed_properties,
-                                    constraints: Vec::new(),
-                                    source_node_types,
-                                    target_node_types,
-                                    key_labels: key_labels.clone(),
-                                    standalone: self.stands_alone(&inline_effective, true),
-                                };
-                                let own = replaced.as_ref().is_some_and(|old| {
-                                    old.allowed_edge_types.contains(&inline_effective)
-                                });
-                                if let Some(def) =
-                                    self.declares_edge_type(def, &effective_name, own)?
-                                {
-                                    change.push(StandaloneOp::PutCatalog(CatalogRecord::EdgeType(
-                                        edge_type_record(&def)?,
-                                    )));
-                                }
-                            }
-                            if !edge_types.contains(&inline_effective) {
-                                edge_types.push(inline_effective);
-                            }
+                let (nodes, edges) = self.declare_inline_types(
+                    &stmt.inline_types,
+                    &effective_name,
+                    replaced.as_ref(),
+                    change,
+                )?;
+                for (names, declared) in [(&mut node_types, nodes), (&mut edge_types, edges)] {
+                    for name in declared {
+                        if !names.contains(&name) {
+                            names.push(name);
                         }
                     }
                 }
@@ -3458,7 +3532,8 @@ impl SessionInner {
                 // A graph type that a graph has as its type stays, also with
                 // IF EXISTS, which only spares one that does not exist
                 // (ISO/IEC 39075:2024 12.7, Syntax Rule 6, General Rule 1).
-                if let Some(graph) = self.graph_typed_by(&effective_name) {
+                if let Some(graph) = self.graph_typed_by(&self.effective_catalog(), &effective_name)
+                {
                     return Err(Self::graph_type_in_use(&name, &graph));
                 }
                 if self
@@ -3521,10 +3596,9 @@ impl SessionInner {
                 let prefix = format!("{name}/");
                 let default_graph_key = format!("{name}/{SCHEMA_DEFAULT_GRAPH}");
                 let has_graphs = self
-                    .root_store()
-                    .map_or_default(|store| store.graph_names())
+                    .reachable_named_graphs()
                     .iter()
-                    .any(|g| g.starts_with(&prefix) && *g != default_graph_key);
+                    .any(|(g, _)| g.starts_with(&prefix) && *g != default_graph_key);
                 let has_types = self
                     .effective_catalog()
                     .all_node_type_names()
@@ -3661,6 +3735,8 @@ impl SessionInner {
                     def.allowed_node_types.clone(),
                     def.allowed_edge_types.clone(),
                 );
+                // Adding replaces nothing: another declaration of a type that exists fails.
+                self.declare_inline_types(&stmt.inline_types, &effective_name, None, change)?;
                 // A type is named as the graph type lists it: by its key in the current
                 // schema, as CREATE GRAPH TYPE lists its types.
                 for alt in &stmt.alterations {
@@ -4205,15 +4281,21 @@ impl SessionInner {
     /// Returns a table of all constraints (currently metadata-only).
     #[cfg(feature = "gql")]
     fn execute_show_constraints(&self) -> Result<QueryResult> {
+        let schema = self.current_schema.lock().clone();
+        let short = |name: &str| match &schema {
+            Some(_) => Value::from(crate::catalog::unqualified(name)),
+            None => Value::from(name),
+        };
         let rows = self
             .effective_catalog()
             .constraints()
             .into_iter()
+            .filter(|def| def.schema() == schema.as_deref())
             .map(|def| {
                 vec![
-                    Value::from(def.name),
+                    short(&def.name),
                     Value::from(def.kind.display_name()),
-                    Value::from(def.label),
+                    short(&def.label),
                     Value::from(def.properties.join(", ")),
                 ]
             })
@@ -4433,7 +4515,7 @@ impl SessionInner {
             }
             None => all_names.into_iter().filter(|n| !n.contains('/')).collect(),
         };
-        names.sort();
+        names.sort_unstable();
 
         let rows: Vec<Vec<Value>> = names.into_iter().map(|n| vec![Value::from(n)]).collect();
         Ok(QueryResult {
@@ -4448,7 +4530,7 @@ impl SessionInner {
     #[cfg(feature = "gql")]
     fn execute_show_schemas(&self) -> Result<QueryResult> {
         let mut names = self.effective_catalog().schema_names();
-        names.sort();
+        names.sort_unstable();
         let rows: Vec<Vec<Value>> = names.into_iter().map(|n| vec![Value::from(n)]).collect();
         Ok(QueryResult {
             columns: vec!["name".to_string()],
@@ -4579,7 +4661,7 @@ impl SessionInner {
         let check_writes = |plan: &crate::query::plan::LogicalPlan| -> Result<()> {
             let read_only = *self.read_only_tx.lock();
             let need_check = read_only || !self.identity.can_admin();
-            let is_mutation = need_check && !plan.explain && self.plan_writes(&plan.root);
+            let is_mutation = need_check && !plan.explain && plan.root.has_mutations();
             if is_mutation {
                 self.require_permission(crate::auth::StatementKind::Write)?;
             }
@@ -4684,7 +4766,7 @@ impl SessionInner {
             return answer;
         }
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
 
         let result = self.with_auto_commit(writes, || {
@@ -4791,7 +4873,7 @@ impl SessionInner {
             }
             gql::GqlTranslationResult::Plan(plan) => {
                 let plan = self.translated(plan)?;
-                if self.plan_writes(&plan.root) {
+                if plan.root.has_mutations() {
                     return Err(grafeo_common::utils::error::Error::from(
                         grafeo_common::utils::error::QueryError::new(
                             grafeo_common::utils::error::QueryErrorKind::Semantic,
@@ -5066,7 +5148,7 @@ impl SessionInner {
         };
 
         // Check role-based permission for mutations
-        if self.plan_writes(&optimized_plan.root) {
+        if optimized_plan.root.has_mutations() {
             self.require_permission(crate::auth::StatementKind::Write)?;
         }
 
@@ -5082,7 +5164,7 @@ impl SessionInner {
             return answer;
         }
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
 
         let result = self.with_auto_commit(writes, || {
             // Get transaction context for MVCC visibility
@@ -5143,7 +5225,7 @@ impl SessionInner {
             self.optimizer_for(&active, crate::query::processor::QueryLanguage::Gremlin);
         let optimized_plan = optimizer.optimize(logical_plan)?;
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -5225,7 +5307,7 @@ impl SessionInner {
             self.optimizer_for(&active, crate::query::processor::QueryLanguage::Gremlin);
         let optimized_plan = optimizer.optimize(logical_plan)?;
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -5291,7 +5373,7 @@ impl SessionInner {
         let optimizer =
             self.optimizer_for(&active, crate::query::processor::QueryLanguage::GraphQL);
         let optimized_plan = optimizer.optimize(logical_plan)?;
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -5352,8 +5434,11 @@ impl SessionInner {
         let start_time = Instant::now();
 
         // Parse and translate the query to a logical plan
-        let mut logical_plan =
-            self.translated(graphql::translate(query, &self.plan_options.parse_limits)?)?;
+        let mut logical_plan = self.translated(graphql::translate_with_params(
+            query,
+            &params,
+            &self.plan_options.parse_limits,
+        )?)?;
 
         // Merge default params with caller-supplied params
         if !logical_plan.default_params.is_empty() {
@@ -5374,7 +5459,7 @@ impl SessionInner {
             self.optimizer_for(&active, crate::query::processor::QueryLanguage::GraphQL);
         let optimized_plan = optimizer.optimize(logical_plan)?;
 
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -5518,7 +5603,7 @@ impl SessionInner {
         ) {
             return answer;
         }
-        let writes = self.plan_write_kinds(&optimized_plan.root);
+        let writes = PlanWrites::of(&optimized_plan.root);
         let has_mutations = writes.any;
         if has_mutations {
             self.require_permission(crate::auth::StatementKind::Write)?;
@@ -5786,7 +5871,7 @@ impl SessionInner {
         let schema = changes
             .as_ref()
             .map_or_else(Vec::new, |changes| changes.take_schema());
-        *self.pending_schema.lock() = None;
+        let pending = self.pending_schema.lock().take();
         self.build_indexes_for_new_rules(transaction_id, changes.as_deref());
         // Until `commit.complete()`, the commit holds its writes, readers do
         // not see its epoch, and no other commit or transaction start can
@@ -5857,7 +5942,7 @@ impl SessionInner {
             .then(|| self.transaction_manager.freeze_writes());
         // Checked and built before anything is logged: a commit refused here leaves
         // nothing.
-        let built = match self.ready_schema_ops(transaction_id, &schema) {
+        let built = match self.ready_schema_ops(transaction_id, &schema, pending.as_ref()) {
             Ok(built) => built,
             Err(error) => {
                 drop(frozen);
@@ -6390,41 +6475,34 @@ impl SessionInner {
         result
     }
 
-    /// Whether the statement with the plan `root` writes: a write in the
-    /// plan, or a call of a stored procedure whose body writes, which the
-    /// plan does not show. Such a statement is checked and runs as a write
-    /// (in a transaction, see [`with_auto_commit`](Self::with_auto_commit)),
-    /// so its writes are recorded, logged and undone like any other.
-    #[cfg(query_language)]
-    fn plan_writes(&self, root: &crate::query::plan::LogicalOperator) -> bool {
-        root.has_mutations() || self.procedure_writes(root, 0).any
-    }
-
-    /// How the statement with the plan `root` writes (see [`PlanWrites`]):
-    /// whether at all, as [`plan_writes`](Self::plan_writes) answers, and
-    /// whether in the graph it runs on. Only the LPG languages ask.
-    #[cfg(lpg_language)]
-    fn plan_write_kinds(&self, root: &crate::query::plan::LogicalOperator) -> PlanWrites {
-        if root.has_mutations() {
-            return PlanWrites::from(true);
-        }
-        self.procedure_writes(root, 0)
+    /// Whether running `plan` writes: `EXPLAIN` shows the plan and runs nothing.
+    /// A GraphQL operation's kind answers instead.
+    #[cfg(any(
+        feature = "gql",
+        feature = "cypher",
+        feature = "gremlin",
+        feature = "sql-pgq",
+        feature = "sparql"
+    ))]
+    fn plan_runs_writes(&self, plan: crate::query::plan::LogicalPlan) -> bool {
+        !plan.explain && self.with_call_writes(plan).root.has_mutations()
     }
 
     #[cfg(query_language)]
     pub(crate) fn statement_writes(&self, query: &str, language: &str) -> Result<bool> {
-        let plan: crate::query::plan::LogicalPlan = match language {
+        let limits = &self.plan_options.parse_limits;
+        Ok(match language {
             #[cfg(feature = "gql")]
             "gql" => {
                 use crate::query::translators::gql::{GqlTranslationResult as Gql, translate_full};
-                match translate_full(query, &self.plan_options.parse_limits)? {
+                match translate_full(query, limits)? {
                     Gql::SessionCommand(command) => {
                         return Ok(Self::session_command_writes(&command));
                     }
                     Gql::SchemaCommand(command) => {
                         return Ok(Self::schema_command_writes(&command));
                     }
-                    Gql::Plan(plan) => plan,
+                    Gql::Plan(plan) => self.plan_runs_writes(plan),
                 }
             }
             #[cfg(feature = "cypher")]
@@ -6432,8 +6510,8 @@ impl SessionInner {
                 use crate::query::translators::cypher::{
                     CypherTranslationResult as Cypher, translate_full,
                 };
-                match translate_full(query, &self.plan_options.parse_limits)? {
-                    Cypher::Plan(plan) => plan,
+                match translate_full(query, limits)? {
+                    Cypher::Plan(plan) => self.plan_runs_writes(plan),
                     Cypher::SchemaCommand(command) => {
                         return Ok(Self::schema_command_writes(&command));
                     }
@@ -6445,38 +6523,24 @@ impl SessionInner {
                 }
             }
             #[cfg(feature = "gremlin")]
-            "gremlin" => crate::query::translators::gremlin::translate(
-                query,
-                &self.plan_options.parse_limits,
-            )?,
+            "gremlin" => self.plan_runs_writes(crate::query::translators::gremlin::translate(
+                query, limits,
+            )?),
+            // Its kind says so. Translating it takes the values of its parameters.
             #[cfg(feature = "graphql")]
-            "graphql" => crate::query::translators::graphql::translate(
-                query,
-                &self.plan_options.parse_limits,
-            )?,
+            "graphql" => crate::query::translators::graphql_selections::writes(query, limits)?,
             #[cfg(all(feature = "graphql", feature = "triple-store"))]
-            // Whether it writes, which no name changes.
-            "graphql-rdf" => crate::query::translators::graphql_rdf::translate(
-                query,
-                &crate::query::translators::graphql_rdf::Namespace(
-                    crate::query::translators::graphql_rdf::DEFAULT_NAMESPACE,
-                ),
-                &self.plan_options.parse_limits,
-            )?,
+            "graphql-rdf" => crate::query::translators::graphql_selections::writes(query, limits)?,
             #[cfg(feature = "sql-pgq")]
-            "sql" | "sql-pgq" => crate::query::translators::sql_pgq::translate(
-                query,
-                &self.plan_options.parse_limits,
-            )?,
+            "sql" | "sql-pgq" => self.plan_runs_writes(
+                crate::query::translators::sql_pgq::translate(query, limits)?,
+            ),
             #[cfg(all(feature = "sparql", feature = "triple-store"))]
-            "sparql" => crate::query::translators::sparql::translate(
-                query,
-                &self.plan_options.parse_limits,
-            )?,
+            "sparql" => {
+                self.plan_runs_writes(crate::query::translators::sparql::translate(query, limits)?)
+            }
             other => return Err(Self::unknown_language(other)),
-        };
-        // EXPLAIN shows the plan and runs nothing.
-        Ok(!plan.explain && self.plan_writes(&plan.root))
+        })
     }
 
     /// Whether a schema statement changes the catalog: every one but the SHOW
@@ -6541,65 +6605,6 @@ impl SessionInner {
             grafeo_common::utils::error::QueryErrorKind::Semantic,
             format!("Unknown query language: '{language}'"),
         ))
-    }
-
-    /// How the stored procedures that `op` or an operator below it calls
-    /// write, directly or through the procedures they call (a call nested
-    /// deeper than any procedure that runs reaches is taken to write): at
-    /// all, and in the graph of the statement, which a body without a `USE`
-    /// of its own runs on.
-    #[cfg(stored_procedures)]
-    #[cfg(query_language)]
-    fn procedure_writes(&self, op: &crate::query::plan::LogicalOperator, depth: u8) -> PlanWrites {
-        use crate::query::plan::LogicalOperator;
-
-        if let LogicalOperator::CallProcedure(call) = op
-            // The planner looks a stored procedure up by its whole name.
-            && let Some(procedure) = self.effective_catalog().get_procedure(&call.stored_name())
-        {
-            if depth >= crate::query::executor::user_procedure::MAX_CALL_DEPTH {
-                return PlanWrites::from(true);
-            }
-            // A body that does not translate fails when the call is planned.
-            let Ok(body) = crate::query::translators::gql::translate(
-                &procedure.body,
-                &self.plan_options.parse_limits,
-            ) else {
-                return PlanWrites::from(false);
-            };
-            let writes = if body.root.has_mutations() {
-                PlanWrites::from(true)
-            } else {
-                self.procedure_writes(&body.root, depth + 1)
-            };
-            // A body focused on a graph by its `USE` writes that graph, whose
-            // grant the call checks when it is planned.
-            return PlanWrites {
-                any: writes.any,
-                own_graph: writes.own_graph && body.graph.is_none(),
-            };
-        }
-        let mut writes = PlanWrites::from(false);
-        for child in op.children() {
-            let child = self.procedure_writes(child, depth);
-            writes.any |= child.any;
-            writes.own_graph |= child.own_graph;
-            if writes.own_graph {
-                break;
-            }
-        }
-        writes
-    }
-
-    /// Without stored procedures, no call writes.
-    #[cfg(not(stored_procedures))]
-    #[cfg(query_language)]
-    fn procedure_writes(
-        &self,
-        _op: &crate::query::plan::LogicalOperator,
-        _depth: u8,
-    ) -> PlanWrites {
-        PlanWrites::from(false)
     }
 
     /// Wraps `body` in an automatic begin/commit when [`needs_auto_commit`]
@@ -7202,7 +7207,7 @@ impl SessionInner {
         if plan.explain {
             use crate::query::processor::{annotate_pushdown_hints, explain_result};
             return Some(
-                self.check_graph_access(self.plan_write_kinds(&plan.root))
+                self.check_graph_access(PlanWrites::of(&plan.root))
                     .and_then(|()| self.plan_and_drop(plan, active, language))
                     .map(|()| {
                         let mut plan = plan.clone();
@@ -7211,14 +7216,14 @@ impl SessionInner {
                             active.as_ref(),
                             self.plan_options.rules,
                         );
-                        explain_result(&plan, self.plan_options.rules)
+                        explain_result(&plan, self.plan_options.rules, language)
                     }),
             );
         }
         if !plan.profile {
             return None;
         }
-        let writes = self.plan_write_kinds(&plan.root);
+        let writes = PlanWrites::of(&plan.root);
         Some(self.with_auto_commit(writes, || {
             let (viewing_epoch, transaction_id, _view_pin) = self.get_transaction_context()?;
             // The statement's memory, which its operators capture while it
@@ -7357,6 +7362,8 @@ impl SessionInner {
                     .temporal_comparison(grafeo_common::types::StatementLanguage::Gql),
                 #[cfg(stored_procedures)]
                 call_depth: 0,
+                #[cfg(stored_procedures)]
+                known_writes: None,
                 viewing_epoch,
                 transaction_id,
                 read_only,
@@ -7392,7 +7399,8 @@ impl SessionInner {
     /// reaches outside the database (see
     /// [`check_external_access`](Self::check_external_access)): the first
     /// check of every statement, before its graph, its role, a read-only
-    /// transaction and its arguments.
+    /// transaction and its arguments. The plan then says what its calls of
+    /// stored procedures write.
     ///
     /// # Errors
     ///
@@ -7407,7 +7415,27 @@ impl SessionInner {
         self.check_external_access(&plan)?;
         #[cfg(feature = "testing-warning-probe")]
         let plan = self.probe_translation(plan);
-        Ok(plan)
+        Ok(self.with_call_writes(plan))
+    }
+
+    /// `plan`, with what its calls of stored procedures write (see
+    /// [`mark_writes`](crate::query::executor::user_procedure::mark_writes)).
+    /// The cached plan keeps the answer: a change of the catalog drops it.
+    #[cfg(query_language)]
+    fn with_call_writes(
+        &self,
+        plan: crate::query::plan::LogicalPlan,
+    ) -> crate::query::plan::LogicalPlan {
+        #[cfg(stored_procedures)]
+        let plan = crate::query::plan::LogicalPlan {
+            root: crate::query::executor::user_procedure::mark_writes(
+                plan.root,
+                &self.effective_catalog(),
+                &self.plan_options.parse_limits,
+            ),
+            ..plan
+        };
+        plan
     }
 
     /// Fails when `plan` reaches outside the database (see
@@ -7452,7 +7480,7 @@ impl SessionInner {
         use crate::query::plan::OutsideReach;
 
         #[cfg(stored_procedures)]
-        if !call.writes()
+        if !crate::loader::is_load(&call.name)
             // The planner looks a stored procedure up by its whole name.
             && let Some(procedure) = self.effective_catalog().get_procedure(&call.stored_name())
         {
@@ -11755,5 +11783,44 @@ mod tests {
             )),
             "a write into the dropped graph was logged: {records:?}"
         );
+    }
+
+    /// A plan that says a call reads, made before the procedure was replaced
+    /// by one that writes, fails when it is planned, before anything is
+    /// written; the same plan with its calls looked up again says it writes.
+    #[cfg(stored_procedures)]
+    #[test]
+    fn a_plan_that_takes_a_writing_procedure_for_a_read_fails() {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(
+            "CREATE PROCEDURE add_city() RETURNS (n INTEGER) AS { \
+             INSERT (:City {name: 'Utrecht'}) RETURN 1 AS n }",
+        )
+        .unwrap();
+        let session = db.session();
+        let inner = session.inner().unwrap();
+        let plan = crate::query::translators::gql::translate(
+            "CALL add_city() YIELD n RETURN n",
+            &inner.plan_options.parse_limits,
+        )
+        .unwrap();
+        assert!(!plan.root.has_mutations(), "not looked up yet");
+        let (epoch, transaction, _pin) = inner.get_transaction_context().unwrap();
+        let _memory = inner.enter_statement_memory();
+        let error = inner
+            .create_planner_for_store_with_read_only(
+                inner.active_store(),
+                epoch,
+                transaction,
+                true,
+                grafeo_common::types::StatementLanguage::Gql,
+            )
+            .unwrap()
+            .plan(&plan)
+            .err()
+            .expect("the body writes")
+            .to_string();
+        assert!(error.contains("retry the statement"), "{error}");
+        assert!(inner.with_call_writes(plan).root.writes_its_graph());
     }
 }

@@ -48,11 +48,12 @@ impl ZonedDatetime {
 
     /// Creates a `ZonedDatetime` from a date and a time with a required offset.
     ///
-    /// Returns `None` if the time has no offset.
+    /// Returns `None` if the time has no offset, or out of the range of
+    /// [`Timestamp::checked_from_date_time`].
     #[must_use]
     pub fn from_date_time(date: Date, time: Time) -> Option<Self> {
         let offset = time.offset_seconds()?;
-        let ts = Timestamp::from_date_time(date, time);
+        let ts = Timestamp::checked_from_date_time(date, time)?;
         Some(Self {
             utc_micros: ts.as_micros(),
             offset_seconds: offset,
@@ -110,15 +111,34 @@ impl ZonedDatetime {
 
     /// The zoned datetime a duration later, at the same offset. Months and days
     /// move the local date and time (`2024-01-31T10:00+01:00` plus `P1M` is
-    /// `2024-02-29T10:00+01:00`), as for a local datetime.
+    /// `2024-02-29T10:00+01:00`), as for a local datetime. `None` past the first
+    /// or the last one.
     #[must_use]
-    pub fn add_duration(&self, duration: &super::Duration) -> Self {
-        let offset_micros = i64::from(self.offset_seconds) * 1_000_000;
-        let local = Timestamp::from_micros(self.utc_micros + offset_micros);
-        Self {
-            utc_micros: local.add_duration(duration).as_micros() - offset_micros,
-            offset_seconds: self.offset_seconds,
-        }
+    pub fn checked_add_duration(&self, duration: &super::Duration) -> Option<Self> {
+        let offset = i64::from(self.offset_seconds) * 1_000_000;
+        let local = Timestamp::from_micros(self.utc_micros.checked_add(offset)?);
+        let sum = local.checked_add_duration(duration)?.as_micros();
+        let utc = Timestamp::from_micros(sum.checked_sub(offset)?);
+        Some(Self::from_timestamp_offset(utc, self.offset_seconds))
+    }
+
+    /// The zoned datetime a duration earlier, as
+    /// [`checked_add_duration`](Self::checked_add_duration).
+    #[must_use]
+    pub fn checked_sub_duration(&self, duration: &super::Duration) -> Option<Self> {
+        self.checked_add_duration(&duration.checked_neg_for_datetime()?)
+    }
+
+    /// [`checked_add_duration`](Self::checked_add_duration), but past the range the first or the
+    /// last one whose instant and local time both fit.
+    #[deprecated(since = "0.6.5", note = "use `checked_add_duration`")]
+    #[must_use]
+    pub fn add_duration(&self, dur: &super::Duration) -> Self {
+        let offset = i64::from(self.offset_seconds) * 1_000_000;
+        let local = self.as_timestamp().add_micros(offset);
+        let end = if dur.goes_back() { i64::MIN } else { i64::MAX };
+        let sum = (local.checked_add_duration(dur)).unwrap_or(Timestamp::from_micros(end));
+        Self::from_timestamp_offset(sum.sub_micros(offset), self.offset_seconds)
     }
 
     /// Parses an ISO 8601 datetime string with a mandatory UTC offset.
@@ -131,9 +151,20 @@ impl ZonedDatetime {
     /// Returns `None` if the string is not valid or has no offset.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
+        Self::read(s, Time::parse)
+    }
+
+    /// Reads every text [`Display`](fmt::Display) writes, an offset with
+    /// seconds included (see [`Time::parse_display`]).
+    #[must_use]
+    pub fn parse_display(s: &str) -> Option<Self> {
+        Self::read(s, Time::parse_display)
+    }
+
+    fn read(s: &str, read_time: fn(&str) -> Option<Time>) -> Option<Self> {
         let pos = s.find('T').or_else(|| s.find('t'))?;
         let date = Date::parse(&s[..pos])?;
-        let time = Time::parse(&s[pos + 1..])?;
+        let time = read_time(&s[pos + 1..])?;
         // Require an explicit offset
         time.offset_seconds()?;
         Self::from_date_time(date, time)
@@ -182,16 +213,7 @@ impl fmt::Display for ZonedDatetime {
             Timestamp::from_micros(local_micros).to_local_text()
         )?;
 
-        match self.offset_seconds {
-            0 => write!(f, "Z"),
-            off => {
-                let sign = if off >= 0 { '+' } else { '-' };
-                let abs = off.unsigned_abs();
-                let oh = abs / 3600;
-                let om = (abs % 3600) / 60;
-                write!(f, "{sign}{oh:02}:{om:02}")
-            }
-        }
+        f.write_str(&super::temporal_component::offset_text(self.offset_seconds))
     }
 }
 
@@ -204,20 +226,44 @@ mod tests {
         let zdt = ZonedDatetime::parse("2024-03-15T10:00:00+01:00").unwrap();
         let hour = super::super::Duration::parse("PT1H").unwrap();
         assert_eq!(
-            zdt.add_duration(&hour).to_string(),
+            zdt.checked_add_duration(&hour).unwrap().to_string(),
             "2024-03-15T11:00:00+01:00"
         );
         assert_eq!(
-            zdt.add_duration(&hour.neg()).to_string(),
+            zdt.checked_add_duration(&hour.neg()).unwrap().to_string(),
             "2024-03-15T09:00:00+01:00"
         );
         // A month moves the local date: the last day of January plus a month
         let end = ZonedDatetime::parse("2024-01-31T23:30:00+01:00").unwrap();
         let month = super::super::Duration::parse("P1M").unwrap();
         assert_eq!(
-            end.add_duration(&month).to_string(),
+            end.checked_add_duration(&month).unwrap().to_string(),
             "2024-02-29T23:30:00+01:00"
         );
+    }
+
+    #[test]
+    fn a_datetime_out_of_range_is_none() {
+        for text in [
+            "294247-01-10T04:00:54.775807Z",
+            "294247-01-10T04:00:54+01:00",
+            "-290308-12-21T19:59:05.224192Z",
+        ] {
+            let read = ZonedDatetime::parse(text).unwrap();
+            assert_eq!(read.to_string(), text);
+        }
+        for text in [
+            "300000-01-01T00:00:00Z",
+            "294247-01-10T04:00:54.775808Z",
+            // Only the UTC instant, then only the local clock, is out of range
+            "294247-01-10T04:00:54-01:00",
+            "294247-01-10T05:00:00+18:00",
+            "-290308-12-21T19:59:05.224191Z",
+            "-300000-01-01T00:00:00+01:00",
+        ] {
+            assert_eq!(ZonedDatetime::parse(text), None, "{text}");
+            assert_eq!(ZonedDatetime::parse_display(text), None, "{text}");
+        }
     }
 
     #[test]

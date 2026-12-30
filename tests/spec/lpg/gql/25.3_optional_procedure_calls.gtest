@@ -161,15 +161,43 @@ tests:
     expect:
       error: "a procedure argument must be a constant"
 
-  - name: plain_call_yield_where_on_a_row_variable_is_refused
+  - name: plain_call_yield_where_reads_a_row_variable
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
     query: "UNWIND ['Person', 'Planet'] AS wanted CALL db.labels() YIELD label WHERE label = wanted RETURN wanted, label"
     expect:
-      error: "Undefined variable 'wanted'"
+      columns: [wanted, label]
+      rows:
+        - [Person, Person]
 
-  - name: optional_call_yield_where_on_a_row_variable_is_refused
+  - name: plain_call_yield_where_reads_a_row_node_in_a_subquery
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) CALL db.labels() YIELD label WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) } RETURN p.name AS name, label"
+    expect:
+      columns: [name, label]
+      rows:
+        - [Alix, Person]
+
+  - name: optional_call_yield_where_reads_a_row_variable
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
     query: "UNWIND ['Person', 'Planet'] AS wanted OPTIONAL CALL db.labels() YIELD label WHERE label = wanted RETURN wanted, label"
     expect:
-      error: "Undefined variable 'wanted'"
+      columns: [wanted, label]
+      rows:
+        - [Person, Person]
+        - [Planet, null]
+
+  - name: optional_call_yield_where_reads_a_row_node_in_a_subquery
+    setup:
+      - "INSERT (:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'})"
+    query: "MATCH (p:Person) OPTIONAL CALL db.labels() YIELD label WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) } RETURN p.name AS name, label"
+    expect:
+      columns: [name, label]
+      rows:
+        - [Alix, Person]
+        - [Gus, null]
 
   # A constant argument is fine, also with a parameter.
   - name: optional_call_with_a_parameter_argument

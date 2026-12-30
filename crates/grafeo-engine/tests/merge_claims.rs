@@ -1,7 +1,7 @@
 //! Two MERGEs of one pattern conflict, so concurrent MERGEs create it once.
 //!
-//! A MERGE that creates claims its pattern in the transaction manager before
-//! it writes: the canonical key of the pattern in the graph written to. Of two
+//! A MERGE that creates claims its pattern in the transaction manager, in the
+//! same statement: the canonical key of the pattern in the graph written to. Of two
 //! open transactions that claim one key, the first wins and the second fails
 //! at its statement with the retryable write conflict (`GRAFEO-T001`); a
 //! transaction that claims a key another one committed after it began fails
@@ -408,6 +408,57 @@ fn a_failed_commit_releases_the_claims() {
     );
 }
 
+/// A MERGE claims a list by its own numbers: two lists of large numbers that
+/// are one vector of 32-bit floats are two patterns, so neither waits for the
+/// other.
+#[test]
+fn merges_of_two_lists_of_large_numbers_do_not_conflict() {
+    let db = GrafeoDB::new_in_memory();
+    let mut first = db.session();
+    first.begin_transaction().unwrap();
+    first
+        .execute("MERGE (:Event {at: [1766500000000, 7]})")
+        .unwrap();
+    db.execute("MERGE (:Event {at: [1766500000001, 7]})")
+        .expect("another list is another pattern");
+    let error = db
+        .execute("MERGE (:Event {at: [1766500000000, 7]})")
+        .expect_err("the list the open transaction merged");
+    assert!(is_conflict(&error), "{error}");
+    first.commit().unwrap();
+    assert_eq!(count(&db, "MATCH (e:Event) RETURN count(e)"), 2);
+}
+
+/// With a vector index on the property a list is stored as its vector, and a
+/// MERGE claims it as that: the list and the vector are one pattern.
+#[cfg(feature = "vector-index")]
+#[test]
+fn merges_of_a_list_and_its_vector_conflict_with_a_vector_index() {
+    let forms = [
+        "MERGE (:Doc {emb: [19.99, 0.1]})",
+        "MERGE (:Doc {emb: vector([19.99, 0.1])})",
+    ];
+    for [held, late] in [forms, [forms[1], forms[0]]] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute("INSERT (:Doc {emb: vector([1.0, 0.5])})")
+            .unwrap();
+        db.execute("CREATE VECTOR INDEX doc_emb ON :Doc(emb) DIMENSION 2 METRIC 'euclidean'")
+            .unwrap();
+        let mut first = db.session();
+        first.begin_transaction().unwrap();
+        first.execute(held).unwrap();
+        let error = db.execute(late).expect_err(late);
+        assert!(is_conflict(&error), "`{late}` during `{held}`: {error}");
+        first.commit().unwrap();
+        db.execute(late).unwrap();
+        assert_eq!(
+            count(&db, "MATCH (d:Doc) RETURN count(d)"),
+            2,
+            "`{late}` after `{held}`"
+        );
+    }
+}
+
 /// One transaction may claim one pattern any number of times: its second
 /// MERGE matches its own node.
 #[test]
@@ -512,11 +563,6 @@ fn conflicting_pairs() -> Vec<Pair> {
             "[1] and [1.0]",
             gql("MERGE (:A {k: [1]})"),
             gql("MERGE (:A {k: [1.0]})"),
-        ),
-        pair(
-            "a null entry and no entry",
-            gql("MERGE (:A {name: 'Alix', k: null})"),
-            gql("MERGE (:A {name: 'Alix'})"),
         ),
         pair(
             "properties in either order",

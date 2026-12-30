@@ -3,7 +3,7 @@
 //! The order of the rewrite/pushdown attempts in [`Planner::plan_filter`][pf]
 //! is load-bearing, not a performance tweak:
 //!
-//! 1. Subquery rewrites (`extract_complex_exists` for semi-joins, then the
+//! 1. Subquery rewrites (`exists_joins` for semi-joins, then the
 //!    subqueries planned per row, `plan_filter_with_subqueries`) must run
 //!    first. The later steps assume a predicate whose subqueries
 //!    the edge check answers; once a rewrite fires, the rest of the method
@@ -39,46 +39,42 @@ use grafeo_common::collections::GrafeoSet;
 use super::seek::LookupRead;
 use super::subquery::reads_outer_values;
 use grafeo_common::types::{NodeId, TemporalComparison};
-use grafeo_core::execution::operators::find_through_label_indexes;
 use grafeo_core::execution::operators::{KeyColumnChecks, KeyColumnIndexes, KeyColumnScanOperator};
+use grafeo_core::execution::operators::{Steps, find_through_label_indexes};
 use grafeo_core::graph::rowgroup::KeyColumnQuery;
 
 use super::expand::PendingEdgeCondition;
 use super::seek::{CheckedScan, LookupLabels, SeekChoice};
 use super::value_join::ValueJoin;
 use super::{
-    Arc, BinaryOp, EmptyOperator, Error, ExpressionPredicate, FilterOp, FilterOperator, GraphStore,
-    HashJoinOperator, HashMap, LogicalExpression, LogicalOperator, NodeListOperator, NodeScanOp,
-    Operator, PhysicalJoinType, RangeScanOperator, Result, UnaryOp, Value,
+    Arc, BinaryOp, EmptyOperator, Error, ExpandOp, ExpressionPredicate, FilterOp, FilterOperator,
+    GraphStore, HashJoinOperator, HashMap, LogicalExpression, LogicalOperator, NodeListOperator,
+    NodeScanOp, Operator, PhysicalJoinType, RangeScanOperator, Result, UnaryOp, Value, common,
 };
-use crate::query::plan::PushdownHint;
+use crate::query::optimizer::{
+    close_cycles, guard_of, held_in_place, holds_conditions, names_each_once, place_conditions,
+};
 #[cfg(feature = "vector-index")]
 use crate::query::plan::{BuiltinFunction, Callee};
+use crate::query::plan::{PatternElements, PushdownHint};
 
 /// A route [`plan_filter`](super::Planner::plan_filter) builds a filter by, with what its
 /// guard found that the build reads (see [`filter_route`]). The
 /// variants are in the order their guards are checked.
 pub(super) enum FilterRoute<'a> {
-    /// An `EXISTS` subquery as a semi-join (`NOT EXISTS`: an anti-join), and the rest of the
+    /// `EXISTS` subqueries as semi-joins (`NOT EXISTS`, `true`: anti-joins), and the rest of the
     /// predicate.
     ExistsJoin {
-        subquery: &'a LogicalOperator,
-        negated: bool,
-        remaining: Option<LogicalExpression>,
+        joins: Vec<(&'a LogicalOperator, bool)>,
+        rest: Option<LogicalExpression>,
     },
     /// Subqueries that run per row of the input (see `subquery.rs`).
     LiftedSubqueries,
     /// The closing equality of an intersection, which the intersection meets already: the input
     /// alone.
     IntersectionClosing,
-    /// The empty result, when the zone maps prove that no row matches.
-    ZoneMapEmpty,
     /// Conditions on every edge of a variable-length path, checked during the expand's search.
-    EdgeConditionIntoPath {
-        path: &'a str,
-        taken: Vec<PendingEdgeCondition>,
-        kept: Vec<LogicalExpression>,
-    },
+    EdgeConditionIntoPath(EdgeConditions<'a>),
     /// A lookup of the node per input row, by a key or an ID.
     NodeSeek {
         below: CheckedScan<'a>,
@@ -158,8 +154,7 @@ impl FilterRoute<'_> {
             Self::ExistsJoin { .. } => "ExistsJoin",
             Self::LiftedSubqueries => "LiftedSubqueries",
             Self::IntersectionClosing => "IntersectionClosing",
-            Self::ZoneMapEmpty => "ZoneMapEmpty",
-            Self::EdgeConditionIntoPath { .. } => "EdgeConditionIntoPath",
+            Self::EdgeConditionIntoPath(_) => "EdgeConditionIntoPath",
             Self::NodeSeek { .. } => "NodeSeek",
             Self::ValueJoin(_) => "ValueJoin",
             Self::PropertyIndex { .. } => "PropertyIndex",
@@ -176,6 +171,37 @@ impl FilterRoute<'_> {
             Self::Generic => "Generic",
         }
     }
+}
+
+/// Whether the zone maps are checked before `route` is built for `filter`: when they prove that no
+/// row matches, the filter gives none. Not before a node seek or a lookup indexes alone answer,
+/// which read the matching nodes alone, nor for a route that checks no predicate on its rows (the
+/// subquery routes, which plan the rest of it anew, and an intersection's closing). Not below a
+/// mutation, nor after one (see `after_write`): zone maps describe the store as it is before this
+/// query runs, not values the query writes first.
+pub(super) fn zone_maps_come_first<R: FilterRouteReads>(
+    reads: &R,
+    filter: &FilterOp,
+    route: &FilterRoute<'_>,
+) -> bool {
+    let by_index = |read: &LookupRead<'_>| matches!(read, LookupRead::Index(_));
+    let skipped = match route {
+        FilterRoute::ExistsJoin { .. }
+        | FilterRoute::LiftedSubqueries
+        | FilterRoute::IntersectionClosing
+        | FilterRoute::NodeSeek { .. } => true,
+        FilterRoute::PropertyIndex { conditions, .. } => {
+            conditions.iter().any(|(_, _, read)| by_index(read))
+        }
+        FilterRoute::InListIndex { read, .. } => by_index(read),
+        _ => false,
+    };
+    !skipped
+        && reads
+            .rules()
+            .has(crate::query::optimizer::PlannerRule::ZoneMaps)
+        && reads.reads_the_store_as_planned()
+        && !filter.input.has_mutations()
 }
 
 /// What [`filter_route`] reads besides the plan: the planner that plans the filter, or what a
@@ -237,10 +263,13 @@ pub(super) use planner_of;
 /// statistics, and may fill the cache of edge type names.
 ///
 /// Each guard checks the plan's shape before it asks `reads` for anything else, so a route
-/// that cannot apply by its shape answers so whatever `reads` holds.
+/// that cannot apply by its shape answers so whatever `reads` holds. `checked` is
+/// [`checked_scan`](super::seek::checked_scan) of `filter`, which the caller finds once for
+/// every pass over the routes.
 ///
-/// Only the builds of [`FilterRoute::ZoneMapEmpty`], [`FilterRoute::PropertyIndex`] and
-/// [`FilterRoute::InListIndex`] decline: what they read of the store decides.
+/// The caller checks the zone maps before it builds the route ([`zone_maps_come_first`]). Only the
+/// builds of [`FilterRoute::PropertyIndex`] and [`FilterRoute::InListIndex`] decline: what they
+/// read of the store decides.
 ///
 /// # Errors
 ///
@@ -248,6 +277,7 @@ pub(super) use planner_of;
 pub(super) fn filter_route<'a, R: FilterRouteReads>(
     reads: &R,
     filter: &'a FilterOp,
+    checked: Option<&CheckedScan<'a>>,
     after: Option<&FilterRoute<'a>>,
 ) -> std::result::Result<FilterRoute<'a>, R::Unknown> {
     use super::Planner;
@@ -272,20 +302,6 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
         {
             return Ok(FilterRoute::IntersectionClosing);
         }
-
-        // Check zone maps for simple property predicates before scanning
-        // If zone map says "definitely no matches", we can short-circuit.
-        // Not below a mutation, nor after one (see `after_write`): zone maps
-        // describe the store as it is before this query runs, not values the
-        // query writes first.
-        if !input_writes
-            && reads
-                .rules()
-                .has(crate::query::optimizer::PlannerRule::ZoneMaps)
-            && reads.reads_the_store_as_planned()
-        {
-            return Ok(FilterRoute::ZoneMapEmpty);
-        }
     }
 
     if !matches!(
@@ -298,16 +314,16 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
             return route;
         }
         // A key from the input row, or an ID: look the node up per row
-        if let Some(route) = Planner::node_seek_route(reads, filter) {
+        if let Some(route) = Planner::node_seek_route(reads, filter, checked) {
             return route;
         }
         // Values of the input row equal to values of the node: scan once and
         // join on them
-        if let Some(route) = Planner::value_join_route(reads, filter) {
+        if let Some(route) = Planner::value_join_route(reads, filter, checked) {
             return route;
         }
         // Try to use property index for equality predicates on indexed properties
-        if let Some(route) = Planner::property_index_route(reads, filter) {
+        if let Some(route) = Planner::property_index_route(reads, filter, checked) {
             return route;
         }
     }
@@ -318,7 +334,7 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
     // and multiple seconds on a few thousand reviews when an `id` index
     // exists.
     if !matches!(after, Some(FilterRoute::InListIndex { .. }))
-        && let Some(route) = Planner::in_list_route(reads, filter)
+        && let Some(route) = Planner::in_list_route(reads, filter, checked)
     {
         return route;
     }
@@ -347,7 +363,7 @@ pub(super) fn filter_route<'a, R: FilterRouteReads>(
     }
 
     // A `STARTS WITH` on a key no index holds: a read of the key's column
-    if let Some(route) = Planner::prefix_route(reads, filter) {
+    if let Some(route) = Planner::prefix_route(reads, filter, checked) {
         return route;
     }
 
@@ -381,7 +397,15 @@ impl super::Planner {
         // other: a scan below another operator under it (an expand, a second filter) feeds rows
         // that may still be dropped, so it reads them all.
         let limit = self.limit_hint.take();
-        let Ok(mut route) = filter_route(self, filter, None);
+        if let Some(elements) = PatternElements::checked_by(&filter.predicate) {
+            let (rows, columns) = self.plan_operator(&filter.input)?;
+            return Ok((
+                self.check_elements(rows, &columns, &elements, None)?,
+                columns,
+            ));
+        }
+        let checked = super::seek::checked_scan(filter);
+        let Ok(mut route) = filter_route(self, filter, checked.as_ref(), None);
         // A hop that knows its target: this filter stays over it and decides. The subquery
         // routes come before it and plan without it.
         if !matches!(
@@ -397,7 +421,22 @@ impl super::Planner {
                     .push("hop target".to_string());
             }
         }
+        let mut zone_maps_checked = false;
         loop {
+            if !zone_maps_checked && zone_maps_come_first(self, filter, &route) {
+                zone_maps_checked = true;
+                #[cfg(test)]
+                self.filter_routes_taken
+                    .borrow_mut()
+                    .push("ZoneMapEmpty".to_string());
+                if let Some(empty) = self.plan_filter_with_zone_maps(filter)? {
+                    return Ok(empty);
+                }
+                #[cfg(test)]
+                self.filter_routes_taken
+                    .borrow_mut()
+                    .push("ZoneMapEmpty declined".to_string());
+            }
             #[cfg(test)]
             self.filter_routes_taken
                 .borrow_mut()
@@ -405,23 +444,13 @@ impl super::Planner {
             // A build whose reads of the store say no declines (`None`): the next route that
             // applies is built instead.
             let built = match route {
-                FilterRoute::ExistsJoin {
-                    subquery,
-                    negated,
-                    remaining,
-                } => {
-                    return self.plan_exists_as_semi_join(
-                        &filter.input,
-                        subquery,
-                        negated,
-                        remaining,
-                    );
+                FilterRoute::ExistsJoin { joins, rest } => {
+                    return self.plan_exists_joins(&filter.input, joins, rest);
                 }
                 FilterRoute::LiftedSubqueries => return self.plan_filter_with_subqueries(filter),
                 FilterRoute::IntersectionClosing => return self.plan_input(&filter.input),
-                FilterRoute::ZoneMapEmpty => self.plan_filter_with_zone_maps(filter)?,
-                FilterRoute::EdgeConditionIntoPath { path, taken, kept } => {
-                    return self.plan_filter_into_variable_length_expand(filter, path, taken, kept);
+                FilterRoute::EdgeConditionIntoPath(conditions) => {
+                    return self.plan_filter_into_variable_length_expand(filter, conditions);
                 }
                 FilterRoute::NodeSeek {
                     below,
@@ -501,7 +530,7 @@ impl super::Planner {
             self.filter_routes_taken
                 .borrow_mut()
                 .push(format!("{} declined", route.name()));
-            let Ok(next) = filter_route(self, filter, Some(&route));
+            let Ok(next) = filter_route(self, filter, checked.as_ref(), Some(&route));
             route = next;
         }
     }
@@ -526,14 +555,9 @@ impl super::Planner {
         let planner = planner_of!(reads);
         let outer = filter.input.bound_variables(None);
         if !input_writes
-            && let Some((subquery, negated, remaining)) =
-                planner.extract_complex_exists(&filter.predicate, outer.as_ref())
+            && let Some(route) = planner.exists_joins(&filter.predicate, outer.as_ref())
         {
-            return Some(Ok(FilterRoute::ExistsJoin {
-                subquery,
-                negated,
-                remaining,
-            }));
+            return Some(Ok(route));
         }
 
         // EXISTS and COUNT subqueries the edge check cannot answer run per
@@ -607,59 +631,60 @@ impl super::Planner {
         Ok((operator, columns))
     }
 
-    /// [`FilterRoute::EdgeConditionIntoPath`] for the `all(hop IN edges(path) WHERE condition)`
-    /// conjuncts of a filter right over the variable-length expand that binds `path`, whose
-    /// condition reads the one edge and the input row only (a conjunct that reads anything else
-    /// stays in the filter). `None` when no conjunct qualifies.
+    /// [`FilterRoute::EdgeConditionIntoPath`] for the conjuncts of `filter` that are conditions
+    /// on every edge of the path below it (see [`edge_conditions`]).
     fn edge_condition_route<'a, R: FilterRouteReads>(
         reads: &R,
         filter: &'a FilterOp,
     ) -> Guarded<'a, R> {
-        let LogicalOperator::Expand(expand) = filter.input.as_ref() else {
-            return None;
-        };
-        let path = expand.path_alias.as_deref()?;
-        if !expand.is_variable_length() {
-            return None;
-        }
-        if planner_of!(reads).reachability_mode(expand).is_some() {
-            return None;
-        }
-        let row = expand.input.bound_variables(None)?;
-        let mut conjuncts = Vec::new();
-        split_conjuncts(&filter.predicate, &mut conjuncts);
-        let mut taken = Vec::new();
-        let mut kept = Vec::new();
-        for conjunct in conjuncts {
-            match edge_condition_of(&conjunct, path, &row) {
-                Some((hop, predicate)) => taken.push(PendingEdgeCondition {
-                    path: path.to_string(),
-                    hops: vec![hop],
-                    predicate,
-                }),
-                None => kept.push(conjunct),
-            }
-        }
-        if taken.is_empty() {
-            return None;
-        }
-        Some(Ok(FilterRoute::EdgeConditionIntoPath { path, taken, kept }))
+        // A plan without such a path asks for no planner, which a recipe does not have
+        path_below(filter)?;
+        let kinds = planner_of!(reads).equal_across_kinds();
+        edge_conditions(filter, kinds)
+            .map(|conditions| Ok(FilterRoute::EdgeConditionIntoPath(conditions)))
     }
 
-    /// Plans the conditions `taken` of a filter right over the variable-length expand that binds
-    /// `path` as a check of each edge during its search, and the `kept` conjuncts above it: a
+    /// Plans the conditions `taken` of a filter over the variable-length expand that binds `path`
+    /// as a check of each edge during its search, and the `kept` conjuncts above it: a
     /// path stops at its first edge that fails, instead of being enumerated whole and dropped
     /// after. That holds the same paths, as each condition reads the one edge and the input row
     /// only.
     fn plan_filter_into_variable_length_expand(
         &self,
         filter: &FilterOp,
-        path: &str,
-        taken: Vec<PendingEdgeCondition>,
-        kept: Vec<LogicalExpression>,
+        conditions: EdgeConditions<'_>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        self.pending_edge_conditions.borrow_mut().extend(taken);
+        let EdgeConditions {
+            expand,
+            path,
+            taken,
+            kept,
+        } = conditions;
+        // A condition of which the search takes the guard alone still reads the path
+        let mut read = Vec::new();
+        for condition in &kept {
+            super::project::collect_vars(condition, &mut read);
+        }
+        if read.iter().any(|name| name == path) {
+            self.paths_of_conditions.borrow_mut().remove(path);
+        }
+        self.pending_edge_conditions
+            .borrow_mut()
+            .extend(
+                taken
+                    .into_iter()
+                    .map(|(hop, predicate)| PendingEdgeCondition {
+                        path: path.to_string(),
+                        hop,
+                        predicate,
+                    }),
+            );
         let planned = match join_conjuncts(kept) {
+            // Over the input itself: a copy of it has no reachability search (see
+            // `reachability_of`), and what is kept above one holds no subquery to plan.
+            Some(predicate) if self.reachability_of(expand).is_some() => self
+                .plan_input(&filter.input)
+                .and_then(|(input, columns)| self.filter_over(filter, &predicate, input, columns)),
             Some(predicate) => self.plan_filter(&FilterOp {
                 predicate,
                 input: filter.input.clone(),
@@ -667,11 +692,27 @@ impl super::Planner {
             }),
             None => self.plan_input(&filter.input),
         };
-        // The expand took its conditions; drop any it did not reach.
-        self.pending_edge_conditions
-            .borrow_mut()
-            .retain(|condition| condition.path != path);
+        let mut pending = self.pending_edge_conditions.borrow_mut();
+        let waiting = pending.len();
+        pending.retain(|condition| condition.path != path);
+        if planned.is_ok() && pending.len() < waiting {
+            return Err(Error::Internal(format!(
+                "a condition on the edges of '{path}' was not planned"
+            )));
+        }
         planned
+    }
+
+    /// [`check_names_beside_calls`](Self::check_names_beside_calls) for a planned filter with the
+    /// columns `row`: it also knows the path of the expand below it, which has no column when the
+    /// search took all that read it.
+    #[inline(never)]
+    pub(super) fn check_filter_names(&self, filter: &FilterOp, row: &[String]) -> Result<()> {
+        match path_below(filter) {
+            Some((_, path)) if self.names_beside_calls.borrow().is_some() => self
+                .check_names_beside_calls(&filter.predicate, &[row, &[path.to_string()]].concat()),
+            _ => self.check_names_beside_calls(&filter.predicate, row),
+        }
     }
 
     /// Plans a filter whose predicate has `EXISTS` or `COUNT` subqueries that
@@ -729,12 +770,12 @@ impl super::Planner {
     fn filter_rest(
         &self,
         input: Box<dyn Operator>,
-        columns: Vec<String>,
+        mut columns: Vec<String>,
         predicate: &LogicalExpression,
         input_writes: bool,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (predicate, input, columns) =
-            self.lift_subqueries(predicate, input, columns, input_writes)?;
+        let mut steps = Steps::over(input);
+        let predicate = self.lift_subqueries(predicate, &mut steps, &mut columns, input_writes)?;
         let variable_columns: HashMap<String, usize> = columns
             .iter()
             .enumerate()
@@ -748,112 +789,58 @@ impl super::Planner {
         )
         .with_session_context(self.session_context.clone());
         Ok((
-            Box::new(FilterOperator::new(input, Box::new(predicate))),
+            Box::new(FilterOperator::new(
+                steps.into_operator(),
+                Box::new(predicate),
+            )),
             columns,
         ))
     }
 
-    /// Extracts an EXISTS or NOT EXISTS subquery from a filter predicate for
-    /// semi-join rewriting.
+    /// The `EXISTS` and `NOT EXISTS` conjuncts of `predicate` that are joins, in
+    /// written order, and the rest of it: `None` when none is.
     ///
-    /// Returns `(subquery, is_negated, remaining_predicate)`.
-    ///
-    /// At the top level (standalone EXISTS / NOT EXISTS), only complex patterns
-    /// that cannot use the inline fast path in `extract_exists_pattern()` are
-    /// extracted. Within AND trees, ALL EXISTS patterns are extracted regardless
-    /// of complexity: when multiple EXISTS subqueries share a WHERE clause, every
-    /// one must go through the semi-join path so the recursive handler in
-    /// `plan_exists_as_semi_join` can chain them.
-    ///
-    /// The Cypher translator builds left-leaning AND trees from sequential WHERE
-    /// predicates, so EXISTS nodes sit at the right child of AND nodes at various
-    /// depths. The recursive semi-join handler (`plan_exists_as_semi_join`) calls
-    /// this function again on each remaining predicate, peeling off one EXISTS
-    /// per level until only scalar predicates remain.
+    /// Beside another conjunct every one is a join, unless it reads outer
+    /// values. When they are the whole predicate, the last one the edge check
+    /// answers stays with it: it runs over the rows the joins keep.
     ///
     /// `outer` holds the variables of the rows the predicate filters (`None`:
     /// not known), see [`Self::exists_fast_path_fits`].
-    fn extract_complex_exists<'a>(
+    fn exists_joins<'a>(
         &self,
         predicate: &'a LogicalExpression,
         outer: Option<&HashSet<String>>,
-    ) -> Option<(&'a LogicalOperator, bool, Option<LogicalExpression>)> {
-        match predicate {
-            LogicalExpression::ExistsSubquery(subplan) => {
-                // Top-level EXISTS: only use semi-join for complex patterns.
-                // Simple single-hop patterns use the fast path in convert_expression().
-                if self.exists_fast_path_fits(subplan, outer) || reads_outer_values(subplan) {
-                    None
-                } else {
-                    Some((subplan.as_ref(), false, None))
-                }
-            }
-            LogicalExpression::Unary {
-                op: UnaryOp::Not,
-                operand,
-            } => {
-                if let LogicalExpression::ExistsSubquery(subplan) = operand.as_ref() {
-                    if self.exists_fast_path_fits(subplan, outer) || reads_outer_values(subplan) {
-                        None
-                    } else {
-                        Some((subplan.as_ref(), true, None))
-                    }
-                } else {
-                    None
-                }
-            }
-            LogicalExpression::Binary {
-                op: BinaryOp::And,
-                left,
-                right,
-            } => {
-                // In AND context, extract ANY EXISTS (simple or complex).
-                // When multiple EXISTS appear in the same WHERE, extracting the
-                // first one (even if simple) lets the recursive semi-join handler
-                // find and extract the remaining complex ones from the rest.
-                if let Some((subplan, negated)) = Self::extract_exists_from_expr(left)
-                    && !reads_outer_values(subplan)
-                {
-                    return Some((subplan, negated, Some(right.as_ref().clone())));
-                }
-                if let Some((subplan, negated)) = Self::extract_exists_from_expr(right)
-                    && !reads_outer_values(subplan)
-                {
-                    return Some((subplan, negated, Some(left.as_ref().clone())));
-                }
-                // Recurse into left subtree (handles left-leaning AND trees where
-                // EXISTS nodes are buried deeper than immediate children)
-                if let Some((subplan, negated, inner_remaining)) =
-                    self.extract_complex_exists(left, outer)
-                {
-                    let remaining = match inner_remaining {
-                        Some(inner) => LogicalExpression::Binary {
-                            left: Box::new(inner),
-                            op: BinaryOp::And,
-                            right: right.clone(),
-                        },
-                        None => right.as_ref().clone(),
-                    };
-                    return Some((subplan, negated, Some(remaining)));
-                }
-                // Recurse into right subtree
-                if let Some((subplan, negated, inner_remaining)) =
-                    self.extract_complex_exists(right, outer)
-                {
-                    let remaining = match inner_remaining {
-                        Some(inner) => LogicalExpression::Binary {
-                            left: left.clone(),
-                            op: BinaryOp::And,
-                            right: Box::new(inner),
-                        },
-                        None => left.as_ref().clone(),
-                    };
-                    return Some((subplan, negated, Some(remaining)));
-                }
-                None
-            }
-            _ => None,
+    ) -> Option<FilterRoute<'a>> {
+        let mut conjuncts = Vec::new();
+        super::seek::split_conjuncts(predicate, &mut conjuncts);
+        let edge_check = |test| {
+            Self::extract_exists_from_expr(test)
+                .is_some_and(|(subplan, _)| self.exists_fast_path_fits(subplan, outer))
+        };
+        // Asked first: whether a subquery reads outer values takes a walk over all of it.
+        let alone = conjuncts.len() == 1;
+        if alone && edge_check(conjuncts[0]) {
+            return None;
         }
+        let (mut tests, mut rest): (Vec<_>, Vec<_>) =
+            conjuncts.into_iter().partition(|&conjunct| {
+                Self::extract_exists_from_expr(conjunct)
+                    .is_some_and(|(subplan, _)| !reads_outer_values(subplan, outer))
+            });
+        if rest.is_empty()
+            && !alone
+            && let Some(at) = tests.iter().rposition(|&test| edge_check(test))
+        {
+            rest.push(tests.remove(at));
+        }
+        let joins: Vec<_> = tests
+            .into_iter()
+            .filter_map(Self::extract_exists_from_expr)
+            .collect();
+        (!joins.is_empty()).then(|| FilterRoute::ExistsJoin {
+            joins,
+            rest: join_conjuncts(rest.into_iter().cloned().collect()),
+        })
     }
 
     /// Whether an `EXISTS` subplan takes the fast path for rows that bind
@@ -903,157 +890,77 @@ impl super::Planner {
         }
     }
 
-    /// Plans a complex EXISTS/NOT EXISTS as a hash-based semi-join or anti-join.
-    ///
-    /// The inner subquery is planned as a full operator tree via `plan_operator()`.
-    /// Variables shared between the outer input and inner subquery become equi-join
-    /// keys. Uses `HashJoinOperator` for efficient O(N + M) evaluation.
-    ///
-    /// When the inner subquery contains a `ParameterScan` (indicating correlated
-    /// variable references from the outer scope), a correlated `ApplyOperator`
-    /// with EXISTS mode is used instead of a hash-based semi-join.
-    fn plan_exists_as_semi_join(
+    /// Plans `EXISTS` subqueries as hash semi-joins (`NOT EXISTS`, `true`:
+    /// anti-joins) over `input`, in a loop: each is a step over the rows the
+    /// one before it keeps (see [`Steps`]). The variables a subquery shares
+    /// with the rows are the keys. The `rest` of the predicate filters what the
+    /// joins keep.
+    fn plan_exists_joins(
         &self,
-        outer_input: &LogicalOperator,
-        subquery: &LogicalOperator,
-        is_negated: bool,
-        mut remaining_predicate: Option<LogicalExpression>,
+        input: &LogicalOperator,
+        joins: Vec<(&LogicalOperator, bool)>,
+        mut rest: Option<LogicalExpression>,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let input_writes = outer_input.has_mutations();
-        // The join refuses a row whose shared variable is not the node or
+        // A join refuses a row whose shared variable is not the node or
         // edge the pattern needs: where one may hold something else, the rest
         // of the predicate first drops the rows it rejects.
-        let rest_first = remaining_predicate
-            .take_if(|rest| joins_on_an_item(outer_input, subquery, rest))
+        let rest_first = rest
+            .take_if(|rest| joins_on_an_item(input, &joins, rest))
             .map(|predicate| FilterOp {
                 predicate,
-                input: Box::new(outer_input.clone()),
+                input: Box::new(input.clone()),
                 pushdown_hint: None,
             });
-        let (left_op, left_columns) = match &rest_first {
+        let (rows, columns) = match &rest_first {
             Some(filter) => self.plan_filter(filter)?,
-            None => self.plan_operator(outer_input)?,
+            None => self.plan_operator(input)?,
         };
-        let (right_op, right_columns) =
-            self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
-
-        // Semi/anti join only outputs left (outer) columns
-        let output_columns = left_columns.clone();
-
-        // Find shared variables for equi-join keys
-        let mut probe_keys = Vec::new();
-        let mut build_keys = Vec::new();
-        for (right_idx, right_col) in right_columns.iter().enumerate() {
-            if let Some(left_idx) = left_columns.iter().position(|c| c == right_col) {
-                probe_keys.push(left_idx);
-                build_keys.push(right_idx);
-            }
+        let mut row: Option<HashSet<String>> = None;
+        let mut steps = Steps::over(rows);
+        for (subquery, negated) in joins {
+            let placed = holds_conditions(subquery).then(|| {
+                let row = row.get_or_insert_with(|| columns.iter().cloned().collect());
+                place_conditions(subquery.clone(), Some(row))
+            });
+            let subquery = placed.as_ref().unwrap_or(subquery);
+            let elements = PatternElements::of(subquery);
+            // A body that comes back to a node of its own (`(n)<--()-->(n)`).
+            let closed =
+                (!names_each_once(subquery)).then(|| close_cycles(subquery.clone(), &columns).0);
+            let subquery = closed.as_ref().unwrap_or(subquery);
+            // A path the body names is its own, also when the row has one of that name.
+            let mut own = Vec::new();
+            crate::query::optimizer::named_paths(subquery, &mut own);
+            let columns_of = |path: &String| crate::query::optimizer::path_columns(path);
+            own.extend(own.iter().flat_map(columns_of).collect::<Vec<_>>());
+            let (subquery, subquery_columns) =
+                self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
+            let (probe_keys, build_keys): (Vec<_>, Vec<_>) = {
+                let (probe, build) = common::find_shared_join_keys(&columns, &subquery_columns);
+                let shared = probe.into_iter().zip(build);
+                shared
+                    .filter(|&(_, at)| !own.contains(&subquery_columns[at]))
+                    .unzip()
+            };
+            let join_type = if negated {
+                PhysicalJoinType::Anti
+            } else {
+                PhysicalJoinType::Semi
+            };
+            let schema = self.derive_schema_from_columns(&columns);
+            steps.add(false, |rows| {
+                let rows = self.check_elements(rows, &columns, &elements, None)?;
+                Ok::<Box<dyn Operator>, Error>(Box::new(HashJoinOperator::new(
+                    rows, subquery, probe_keys, build_keys, join_type, schema,
+                )))
+            })?;
         }
-
-        let output_schema = self.derive_schema_from_columns(&output_columns);
-
-        let join_type = if is_negated {
-            PhysicalJoinType::Anti
-        } else {
-            PhysicalJoinType::Semi
-        };
-
-        let join_op: Box<dyn Operator> = Box::new(HashJoinOperator::new(
-            left_op,
-            right_op,
-            probe_keys,
-            build_keys,
-            join_type,
-            output_schema,
-        ));
-
-        // If there's a remaining predicate (from AND splitting), check if it
-        // contains more EXISTS subqueries that need semi-join rewriting.
-        if let Some(ref remaining) = remaining_predicate {
-            // Recursively handle nested EXISTS in the remaining predicate
-            let outer: HashSet<String> = output_columns.iter().cloned().collect();
-            if let Some((nested_sub, nested_neg, nested_rest)) =
-                self.extract_complex_exists(remaining, Some(&outer))
-            {
-                return self.plan_exists_as_semi_join_with_input(
-                    join_op,
-                    &output_columns,
-                    nested_sub,
-                    nested_neg,
-                    nested_rest,
-                    input_writes,
-                );
-            }
-
-            return self.filter_rest(join_op, output_columns, remaining, input_writes);
+        let rows = steps.into_operator();
+        match rest {
+            // The input does not write: a filter over one that does has no joins.
+            Some(rest) => self.filter_rest(rows, columns, &rest, false),
+            None => Ok((rows, columns)),
         }
-
-        Ok((join_op, output_columns))
-    }
-
-    /// Plans an EXISTS/NOT EXISTS semi-join with an already-planned outer input.
-    ///
-    /// Used when the remaining predicate from a prior semi-join contains additional
-    /// EXISTS subqueries that also need semi-join rewriting (nested NOT EXISTS).
-    fn plan_exists_as_semi_join_with_input(
-        &self,
-        left_op: Box<dyn Operator>,
-        left_columns: &[String],
-        subquery: &LogicalOperator,
-        is_negated: bool,
-        remaining_predicate: Option<LogicalExpression>,
-        input_writes: bool,
-    ) -> Result<(Box<dyn Operator>, Vec<String>)> {
-        let (right_op, right_columns) =
-            self.without_profiling(|| self.plan_aside(|| self.plan_operator(subquery)))?;
-
-        let output_columns = left_columns.to_vec();
-
-        let mut probe_keys = Vec::new();
-        let mut build_keys = Vec::new();
-        for (right_idx, right_col) in right_columns.iter().enumerate() {
-            if let Some(left_idx) = left_columns.iter().position(|c| c == right_col) {
-                probe_keys.push(left_idx);
-                build_keys.push(right_idx);
-            }
-        }
-
-        let output_schema = self.derive_schema_from_columns(&output_columns);
-        let join_type = if is_negated {
-            PhysicalJoinType::Anti
-        } else {
-            PhysicalJoinType::Semi
-        };
-
-        let join_op: Box<dyn Operator> = Box::new(HashJoinOperator::new(
-            left_op,
-            right_op,
-            probe_keys,
-            build_keys,
-            join_type,
-            output_schema,
-        ));
-
-        // Recursively handle any further EXISTS in the remaining predicate
-        if let Some(ref remaining) = remaining_predicate {
-            let outer: HashSet<String> = output_columns.iter().cloned().collect();
-            if let Some((nested_sub, nested_neg, nested_rest)) =
-                self.extract_complex_exists(remaining, Some(&outer))
-            {
-                return self.plan_exists_as_semi_join_with_input(
-                    join_op,
-                    &output_columns,
-                    nested_sub,
-                    nested_neg,
-                    nested_rest,
-                    input_writes,
-                );
-            }
-
-            return self.filter_rest(join_op, output_columns, remaining, input_writes);
-        }
-
-        Ok((join_op, output_columns))
     }
 
     /// Checks zone maps for a predicate to see if we can skip the scan entirely.
@@ -1186,12 +1093,13 @@ impl super::Planner {
     pub(super) fn property_index_route<'a, R: FilterRouteReads>(
         reads: &R,
         filter: &'a FilterOp,
+        checked: Option<&CheckedScan<'a>>,
     ) -> Guarded<'a, R> {
         // A scan without input, directly below or below filters that check
         // the scanned node alone (`MATCH (m {id: $id}) WHERE m:Post OR
         // m:Comment`): the lookup takes their place, and the nodes it finds
         // are checked against them too.
-        let checked = super::seek::checked_scan(filter)?;
+        let checked = checked?;
         let scan = checked.scan;
         if scan.input.is_some() {
             return None;
@@ -1232,10 +1140,12 @@ impl super::Planner {
             read_by_key
                 && equality_probes(value, planner.session_context.temporal_comparison).is_some()
         });
-        readable.then_some(Ok(FilterRoute::PropertyIndex {
-            checked,
-            conditions,
-        }))
+        readable.then(|| {
+            Ok(FilterRoute::PropertyIndex {
+                checked: checked.clone(),
+                conditions,
+            })
+        })
     }
 
     /// Plans [`FilterRoute::PropertyIndex`]: the nodes the indexes find for the `conditions`
@@ -1318,9 +1228,12 @@ impl super::Planner {
     /// (the whole predicate, a conjunct of its `AND` chain, or of a check below it) on the nodes
     /// of a scan without input, where the rule reads keys' columns and no index holds the key for
     /// the scan's labels. A prepared plan's `STARTS WITH $text` reads the store to tell.
-    fn prefix_route<'a, R: FilterRouteReads>(reads: &R, filter: &'a FilterOp) -> Guarded<'a, R> {
-        // `lookup_read` checks the rule too; this one keeps a recipe that reads no store. Most
-        // filters hold no prefix: look for one before `checked_scan` collects the checks.
+    fn prefix_route<'a, R: FilterRouteReads>(
+        reads: &R,
+        filter: &'a FilterOp,
+        checked: Option<&CheckedScan<'a>>,
+    ) -> Guarded<'a, R> {
+        // `lookup_read` checks the rule too; this one keeps a recipe that reads no store.
         if !reads
             .rules()
             .has(crate::query::optimizer::PlannerRule::KeyColumnLookup)
@@ -1328,7 +1241,7 @@ impl super::Planner {
         {
             return None;
         }
-        let checked = super::seek::checked_scan(filter)?;
+        let checked = checked?;
         let scan = checked.scan;
         if scan.input.is_some() {
             return None;
@@ -1342,7 +1255,7 @@ impl super::Planner {
         let labels = LookupLabels::of(filter, &scan.variable);
         match labels.lookup_read(planner.store.as_ref(), property, planner.rules) {
             LookupRead::Column { required, one_of } => Some(Ok(FilterRoute::PrefixColumn {
-                checked,
+                checked: checked.clone(),
                 property,
                 prefix,
                 required,
@@ -1481,10 +1394,11 @@ impl super::Planner {
     pub(super) fn in_list_route<'a, R: FilterRouteReads>(
         reads: &R,
         filter: &'a FilterOp,
+        checked: Option<&CheckedScan<'a>>,
     ) -> Guarded<'a, R> {
         // A scan without input, directly below or below filters that check the scanned node
         // alone, which the lookup takes over: the list may be in any of them.
-        let checked = super::seek::checked_scan(filter)?;
+        let checked = checked?;
         let scan = checked.scan;
         if scan.input.is_some() {
             return None;
@@ -1514,13 +1428,15 @@ impl super::Planner {
                     equality_probes(value, planner.session_context.temporal_comparison).is_some()
                 }),
             };
-        readable.then_some(Ok(FilterRoute::InListIndex {
-            checked,
-            labels,
-            property,
-            values,
-            read,
-        }))
+        readable.then(|| {
+            Ok(FilterRoute::InListIndex {
+                checked: checked.clone(),
+                labels,
+                property,
+                values,
+                read,
+            })
+        })
     }
 
     /// Plans [`FilterRoute::InListIndex`]: the nodes a lookup of `property` that reads `read`
@@ -1901,12 +1817,9 @@ impl super::Planner {
     pub(super) fn equal_across_kinds(
         &self,
     ) -> grafeo_core::execution::operators::value_utils::EqualAcrossKinds {
-        use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
-        if self.session_context.language == grafeo_common::types::StatementLanguage::SqlPgq {
-            EqualAcrossKinds::Raises
-        } else {
-            EqualAcrossKinds::False
-        }
+        grafeo_core::execution::operators::value_utils::EqualAcrossKinds::of(
+            self.session_context.language,
+        )
     }
 
     /// What a lookup of a key gives a value of another kind: the statement's rule (see
@@ -2805,7 +2718,7 @@ impl super::Planner {
 
 /// What a variable is bound to, as far as zone-map pruning can prove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BindingKind {
+pub(crate) enum BindingKind {
     Node,
     Edge,
 }
@@ -2818,7 +2731,7 @@ pub(super) enum BindingKind {
 /// anything below a mutation, because values written earlier in the query are
 /// not in the store's zone maps when the plan is built. Callers must treat
 /// `None` as "do not prune".
-pub(super) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
+pub(crate) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<BindingKind> {
     match op {
         LogicalOperator::NodeScan(scan) => {
             if scan.variable == variable {
@@ -2846,6 +2759,11 @@ pub(super) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<Bindi
             binding_kind(&expand.input, variable)
         }
         LogicalOperator::Filter(filter) => binding_kind(&filter.input, variable),
+        LogicalOperator::Project(project) if project.pass_through_input => {
+            let mut added = project.projections.iter().map(|added| &added.alias);
+            let kept = added.all(|name| name.as_deref() != Some(variable));
+            kept.then(|| binding_kind(&project.input, variable))?
+        }
         LogicalOperator::Sort(sort) => binding_kind(&sort.input, variable),
         LogicalOperator::Limit(limit) => binding_kind(&limit.input, variable),
         LogicalOperator::Skip(skip) => binding_kind(&skip.input, variable),
@@ -2853,6 +2771,7 @@ pub(super) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<Bindi
         LogicalOperator::Join(join) => join
             .passed_on()
             .find_map(|side| binding_kind(side, variable)),
+        LogicalOperator::SubqueryJoin(join) => binding_kind(&join.left, variable),
         LogicalOperator::LeftJoin(join) => {
             binding_kind(&join.left, variable).or_else(|| binding_kind(&join.right, variable))
         }
@@ -2860,12 +2779,12 @@ pub(super) fn binding_kind(op: &LogicalOperator, variable: &str) -> Option<Bindi
     }
 }
 
-/// Whether `subquery`, or an `EXISTS` of `rest`, shares with the rows of
-/// `input` a variable not known to be a node or an edge there (an item of a
-/// list, say).
+/// Whether the subquery of one of `joins`, or an `EXISTS` of `rest`, shares with
+/// the rows of `input` a variable not known to be a node or an edge there (an
+/// item of a list, say).
 fn joins_on_an_item(
     input: &LogicalOperator,
-    subquery: &LogicalOperator,
+    joins: &[(&LogicalOperator, bool)],
     rest: &LogicalExpression,
 ) -> bool {
     let Some(bound) = input.bound_variables(None) else {
@@ -2878,7 +2797,7 @@ fn joins_on_an_item(
                 .any(|name| bound.contains(name) && binding_kind(input, name).is_none())
         })
     };
-    shares_one(subquery)
+    joins.iter().any(|(subquery, _)| shares_one(subquery))
         || crate::query::plan::subqueries::exists_plans(rest)
             .iter()
             .any(shares_one)
@@ -2902,6 +2821,77 @@ fn split_conjuncts(predicate: &LogicalExpression, out: &mut Vec<LogicalExpressio
 /// The `AND` of `conjuncts`, or `None` when there are none.
 fn join_conjuncts(conjuncts: Vec<LogicalExpression>) -> Option<LogicalExpression> {
     LogicalExpression::conjunction(conjuncts)
+}
+
+/// The conjuncts of a filter over the variable-length `expand` that binds `path`: what the
+/// expand checks of each edge during its search, and the rest.
+pub(super) struct EdgeConditions<'a> {
+    pub(super) expand: &'a ExpandOp,
+    path: &'a str,
+    /// The name each condition reads the edge as, and the condition.
+    pub(super) taken: Vec<(String, LogicalExpression)>,
+    /// The conjuncts that stay in the filter.
+    pub(super) kept: Vec<LogicalExpression>,
+}
+
+/// The variable-length expand below `filter` that binds a path, and the path's name. Other
+/// filters may stand between the two.
+fn path_below(filter: &FilterOp) -> Option<(&ExpandOp, &str)> {
+    let mut below = filter.input.as_ref();
+    while let LogicalOperator::Filter(check) = below {
+        below = check.input.as_ref();
+    }
+    match below {
+        LogicalOperator::Expand(expand) if expand.is_variable_length() => {
+            Some((expand, expand.path_alias.as_deref()?))
+        }
+        _ => None,
+    }
+}
+
+/// The `all(hop IN edges(path) WHERE condition)` conjuncts of a filter over the variable-length
+/// expand that binds `path`, whose condition reads the one edge and the input row only (a
+/// conjunct that reads anything else is kept). Other filters may stand between the two, as the
+/// optimizer puts what cannot raise lowest: a condition that may raise passes none of them, not
+/// even a label check, and only its guard, if it has one, goes into the search. `None` when no
+/// conjunct qualifies. The search for reachability expands asks this too, so that both know the
+/// same conjuncts to leave the filter.
+pub(super) fn edge_conditions(
+    filter: &FilterOp,
+    kinds: grafeo_core::execution::operators::value_utils::EqualAcrossKinds,
+) -> Option<EdgeConditions<'_>> {
+    let (expand, path) = path_below(filter)?;
+    let row = expand.input.bound_variables(None)?;
+    let checked_before = matches!(*filter.input, LogicalOperator::Filter(_));
+    let mut conjuncts = Vec::new();
+    split_conjuncts(&filter.predicate, &mut conjuncts);
+    let mut taken = Vec::new();
+    let mut kept = Vec::new();
+    for conjunct in conjuncts {
+        match edge_condition_of(&conjunct, path, &row) {
+            Some(condition)
+                if !checked_before
+                    || crate::query::optimizer::cannot_raise(&condition.1, kinds) =>
+            {
+                taken.push(condition);
+            }
+            Some((hop, condition)) => {
+                // Over one edge there is no longer walk that the guard could end
+                if expand.max_hops != Some(1) {
+                    taken.extend(guard_of(&condition, &[]).map(|guard| (hop, guard)));
+                }
+                // Marked, so that the filter it stays in does not ask for its guard again
+                kept.push(held_in_place(conjunct));
+            }
+            None => kept.push(conjunct),
+        }
+    }
+    (!taken.is_empty()).then_some(EdgeConditions {
+        expand,
+        path,
+        taken,
+        kept,
+    })
 }
 
 /// The hop and the condition of `all(hop IN edges(path) WHERE condition)`
@@ -3132,7 +3122,10 @@ pub(super) struct RangeBounds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::plan::Callee;
+    use crate::query::plan::{
+        BuiltinFunction, Callee, ExpandDirection, ListPredicateKind, PathMode,
+    };
+    use grafeo_core::execution::operators::value_utils::EqualAcrossKinds;
 
     fn has_label(variable: &str, label: &str) -> LogicalExpression {
         LogicalExpression::FunctionCall {
@@ -3180,6 +3173,96 @@ mod tests {
             BinaryOp::Or,
             has_label("p", "Guest"),
         )
+    }
+
+    /// `all(hop IN edges(path) WHERE condition)`, joined for each of `conditions`, over an edge of
+    /// `hops` whose far node a filter checks before when `labelled`.
+    fn over_an_edge(
+        conditions: &[LogicalExpression],
+        hops: (u32, Option<u32>),
+        labelled: bool,
+    ) -> FilterOp {
+        let variable = |name: &str| LogicalExpression::Variable(name.to_string());
+        let over = |predicate, input| FilterOp {
+            predicate,
+            input: Box::new(input),
+            pushdown_hint: None,
+        };
+        let mut plan = LogicalOperator::Expand(ExpandOp {
+            from_variable: "a".to_string(),
+            to_variable: "b".to_string(),
+            edge_variable: Some("r".to_string()),
+            direction: ExpandDirection::Outgoing,
+            edge_types: Vec::new(),
+            min_hops: hops.0,
+            max_hops: hops.1,
+            input: Box::new(LogicalOperator::NodeScan(NodeScanOp {
+                variable: "a".to_string(),
+                label: None,
+                input: None,
+            })),
+            path_alias: Some("path".to_string()),
+            path_mode: PathMode::Walk,
+            quantified: true,
+        });
+        if labelled {
+            plan = LogicalOperator::Filter(over(has_label("b", "Person"), plan));
+        }
+        let of_each = conditions
+            .iter()
+            .map(|condition| LogicalExpression::ListPredicate {
+                kind: ListPredicateKind::All,
+                variable: "hop".to_string(),
+                list_expr: Box::new(LogicalExpression::builtin(
+                    BuiltinFunction::Edges,
+                    vec![variable("path")],
+                )),
+                predicate: Box::new(condition.clone()),
+            });
+        over(LogicalExpression::conjunction(of_each).unwrap(), plan)
+    }
+
+    /// A comparison that may raise waits above a label check and leaves its guard to the search,
+    /// but not to one of a single edge, which no guard shortens. What cannot raise goes there whole.
+    #[test]
+    fn a_search_of_one_edge_takes_no_guard() {
+        let w = LogicalExpression::Property {
+            variable: "hop".to_string(),
+            property: "w".to_string(),
+        };
+        let both = [
+            LogicalExpression::Unary {
+                op: UnaryOp::IsNotNull,
+                operand: Box::new(w.clone()),
+            },
+            joined(
+                w,
+                BinaryOp::Gt,
+                LogicalExpression::Literal(Value::Int64(100)),
+            ),
+        ];
+        let one = (1, Some(1));
+        for (conditions, hops, labelled, wanted) in [
+            // Taken, of which guards, and kept
+            (&both[..], one, false, Some((2, 0, 0))),
+            (&both, one, true, Some((1, 0, 1))),
+            (&both, (0, Some(1)), true, Some((1, 0, 1))),
+            (&both, (1, Some(2)), true, Some((2, 1, 1))),
+            (&both, (1, None), true, Some((2, 1, 1))),
+            (&both[1..], one, false, Some((1, 0, 0))),
+            (&both[1..], one, true, None),
+            (&both[1..], (1, Some(2)), true, Some((1, 1, 1))),
+        ] {
+            let filter = over_an_edge(conditions, hops, labelled);
+            let found = edge_conditions(&filter, EqualAcrossKinds::Raises).map(|split| {
+                let guards = split.taken.iter().filter(|(_, condition)| {
+                    matches!(condition, LogicalExpression::Binary { left, op: BinaryOp::Or, .. }
+                        if matches!(**left, LogicalExpression::Binary { op: BinaryOp::OfTwoKinds, .. }))
+                });
+                (split.taken.len(), guards.count(), split.kept.len())
+            });
+            assert_eq!(found, wanted, "{hops:?}, a label below: {labelled}");
+        }
     }
 
     #[test]

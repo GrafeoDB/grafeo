@@ -140,8 +140,9 @@ fn an_open_takes_memory_for_the_metadata_only() {
     let path = fixture(dir.path());
     let db = GrafeoDB::open(&path).unwrap();
     let held = |db: &GrafeoDB| {
-        let usage = db.memory_usage();
-        usage.store.total_bytes + usage.indexes.total_bytes
+        // The store's account: `memory_usage` reads rows to count the items of an index that waits.
+        let (store, indexes, ..) = db.store().unwrap().counted_breakdown();
+        store.total_bytes + indexes.total_bytes
     };
     let opened = held(&db);
     let empty = {

@@ -1,0 +1,49 @@
+# A COUNT that reads the row's edge counted a loop once in each direction, where
+# MATCH gives it one row.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: COUNT of the ends of a loop
+  dataset: empty
+
+tests:
+
+  - name: count_of_the_ends_of_a_loop_and_of_an_edge
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS {k: 1}]->(a), (a)-[:KNOWS {k: 2}]->(:Person {name: 'Mia'})"
+    query: "MATCH ()-[e:KNOWS]->() RETURN e.k, COUNT { MATCH ()-[e]-(c) } AS c"
+    expect:
+      rows:
+        - [1, 1]
+        - [2, 2]
+
+  - name: match_of_the_ends_of_a_loop_and_of_an_edge
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS {k: 1}]->(a), (a)-[:KNOWS {k: 2}]->(:Person {name: 'Mia'})"
+    query: "MATCH ()-[e:KNOWS]-(c) RETURN e.k, count(*) AS c"
+    expect:
+      rows:
+        - [1, 1]
+        - [2, 2]
+
+  - name: set_by_the_count_of_the_ends_of_an_edge
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS {k: 1}]->(a), (a)-[:KNOWS {k: 2}]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH ()-[e:KNOWS]->() WHERE COUNT { MATCH ()-[e]-(c) } = 2 SET e.two = true"
+      - "MATCH ()-[e:KNOWS]->() WHERE e.two RETURN e.k"
+    expect:
+      rows:
+        - [2]
+
+  - name: delete_by_the_count_of_the_ends_of_an_edge_keeps_a_loop
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS {k: 1}]->(a), (a)-[:KNOWS {k: 2}]->(:Person {name: 'Mia'})"
+    statements:
+      - "MATCH ()-[e:KNOWS]->() WHERE COUNT { MATCH ()-[e]-(c) } = 2 DELETE e"
+      - "MATCH ()-[e:KNOWS]->() RETURN e.k"
+    expect:
+      rows:
+        - [1]

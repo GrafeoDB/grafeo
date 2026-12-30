@@ -1,0 +1,64 @@
+# ORDER BY reads a variable that RETURN gives another name (#857): the rows
+# stayed unsorted without an error, or the statement was an internal error.
+# The Cypher cases are in lpg/cypher/return_ordering.gtest.
+# Reported by Meehai in #857.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: ORDER BY a variable that RETURN renames
+  dataset: empty
+
+tests:
+
+  - name: order_by_expression_over_a_property_of_a_renamed_node
+    setup:
+      - "INSERT (:Person {name: 'Gus'})"
+      - "INSERT (:Person {name: 'Alix'})"
+      - "INSERT (:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person) RETURN p AS person ORDER BY toLower(p.name)"
+    expect:
+      ordered: true
+      values: |
+        | person                      |
+        | (:Person {name: 'Alix'})    |
+        | (:Person {name: 'Gus'})     |
+        | (:Person {name: 'Vincent'}) |
+
+  - name: order_by_expression_over_a_renamed_column_of_with
+    setup:
+      - "INSERT (:Person {name: 'Gus'})"
+      - "INSERT (:Person {name: 'Alix'})"
+      - "INSERT (:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person) WITH p.name AS name RETURN name AS who ORDER BY toLower(name)"
+    expect:
+      ordered: true
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Vincent]
+
+  - name: order_by_expression_over_a_renamed_column_of_with_and_limit
+    setup:
+      - "INSERT (:Person {name: 'Gus'})"
+      - "INSERT (:Person {name: 'Alix'})"
+      - "INSERT (:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person) WITH p.name AS name RETURN name AS who ORDER BY toLower(name) LIMIT 1"
+    expect:
+      ordered: true
+      rows:
+        - [Alix]
+
+  - name: order_by_a_renamed_column_of_with
+    setup:
+      - "INSERT (:Person {name: 'Gus'})"
+      - "INSERT (:Person {name: 'Alix'})"
+      - "INSERT (:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person) WITH p.name AS name RETURN name AS who ORDER BY name"
+    expect:
+      ordered: true
+      rows:
+        - [Alix]
+        - [Gus]
+        - [Vincent]

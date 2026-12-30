@@ -1,0 +1,77 @@
+# A new node named twice in a path of an EXISTS was taken as two nodes (#865).
+# Reported by weeksie in #865.
+
+meta:
+  language: gql
+  model: lpg
+  section: regression
+  title: EXISTS of a path that comes back to its new node
+  dataset: empty
+
+tests:
+
+  - name: exists_of_a_new_node_named_twice
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person {name: 'Alix'}) WHERE EXISTS { MATCH DIFFERENT EDGES (n)<--()-->(n) } RETURN count(p)"
+    expect:
+      rows:
+        - [0]
+
+  - name: not_exists_of_a_new_node_named_twice
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person {name: 'Alix'}) WHERE NOT EXISTS { MATCH DIFFERENT EDGES (n)<--()-->(n) } RETURN count(p)"
+    expect:
+      rows:
+        - [1]
+
+  - name: match_of_a_node_named_twice
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH DIFFERENT EDGES (n)<--()-->(n) RETURN count(*)"
+    expect:
+      rows:
+        - [0]
+
+  - name: count_of_a_new_node_named_twice
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    query: "MATCH (p:Person {name: 'Alix'}) RETURN COUNT { MATCH DIFFERENT EDGES (n)<--()-->(n) } AS c"
+    expect:
+      rows:
+        - [0]
+
+  - name: delete_after_exists_of_a_new_node_named_twice
+    setup:
+      - "INSERT (a:Person {name: 'Alix'})-[:KNOWS]->(:Person {name: 'Gus'}), (a)-[:KNOWS]->(:Person {name: 'Vincent'})"
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH DIFFERENT EDGES (n)<--()-->(n) } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN count(p)"
+    expect:
+      rows:
+        - [3]
+
+  - name: delete_after_exists_of_a_ring_beside_the_node_q
+    setup:
+      - "INSERT (r:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Dinesh'})-[:KNOWS]->(r), (:Person {name: 'Jared'})-[:KNOWS]->(r)"
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q:Person) WHERE EXISTS { MATCH DIFFERENT EDGES (q), (p)-[:KNOWS]->(q)<-[:KNOWS]-(p) } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Jared]
+
+  - name: delete_after_exists_of_a_ring_beside_the_node_p
+    setup:
+      - "INSERT (r:Person {name: 'Richard'})-[:KNOWS]->(:Person {name: 'Dinesh'})-[:KNOWS]->(r), (:Person {name: 'Jared'})-[:KNOWS]->(r)"
+    statements:
+      - "MATCH (p:Person)-[:KNOWS]->(q:Person) WHERE EXISTS { MATCH DIFFERENT EDGES (p), (p)-[:KNOWS]->(q)<-[:KNOWS]-(p) } DETACH DELETE p"
+      - "MATCH (n:Person) RETURN n.name"
+    expect:
+      rows:
+        - [Richard]
+        - [Dinesh]
+        - [Jared]

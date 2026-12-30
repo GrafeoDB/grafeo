@@ -9,4 +9,4 @@ ignore = ["E501"]
 
 [lint.isort]
 # The difftest modules, imported from their own directory by the tests.
-known-first-party = ["corpus", "difftest"]
+known-first-party = ["corpus", "difftest", "query_answers", "query_model", "random_queries"]

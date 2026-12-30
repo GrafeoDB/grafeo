@@ -409,7 +409,7 @@ impl RowReads<'_> {
             | LogicalOperator::RemoveLabel(_)
             | LogicalOperator::Eager(_)
             | LogicalOperator::Return(_)
-            | LogicalOperator::MarkJoin(_)
+            | LogicalOperator::SubqueryJoin(_)
             | LogicalOperator::Construct(_)
             | LogicalOperator::Unwind(_)
             | LogicalOperator::MapCollect(_)

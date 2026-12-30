@@ -67,10 +67,16 @@ tests:
         - [true, true]
 
   - name: cast_text_to_a_zoned_time
-    query: "RETURN CAST('10:30:00+01:00' AS ZONED TIME) = toZonedTime('09:30:00Z') AS same_instant, CAST('25:00:00Z' AS ZONED TIME) AS invalid"
+    query: "RETURN CAST('10:30:00+01:00' AS ZONED TIME) = toZonedTime('09:30:00Z') AS same_instant"
     expect:
       rows:
-        - [true, null]
+        - [true]
+
+  - name: cast_text_out_of_range_to_a_zoned_time_is_an_error
+    query: "RETURN CAST('25:00:00Z' AS ZONED TIME) AS t"
+    expect:
+      error: "CAST('25:00:00Z' AS ZONED TIME)"
+      gql_status: "22007"
 
   - name: a_zoned_time_of_what_is_no_time_is_null
     query: "RETURN toZonedTime('25:00:00Z') AS hour, toZonedTime('Alix') AS text, toZonedTime(null) AS missing"

@@ -33,6 +33,8 @@ The simplest filter uses direct property equality:
 }
 ```
 
+In a query `id` is a property like any other: `Person(id: 7)` finds the people whose property `id` is 7. Only [updates and deletes](index.md#mutations) read the argument `id` as the node's internal id, the one that `id(n)` gives in GQL.
+
 ## Where Clause
 
 Use the `where` argument for advanced filtering with comparison operators:
@@ -77,6 +79,8 @@ Use the `where` argument for advanced filtering with comparison operators:
 | `_ends_with` | Ends with | `email_ends_with: ".com"` |
 | `_in` | In list | `status_in: ["active", "pending"]` |
 
+`_in` is an operator when its value is a list. With any other value the whole name is a property: `opt_in: true` compares the property `opt_in`.
+
 ## Multiple Conditions
 
 Multiple conditions in the `where` object are combined with AND:
@@ -99,6 +103,8 @@ Multiple conditions in the `where` object are combined with AND:
 }
 ```
 
+The value of `where` (or `filter`, which means the same) is an object that shows its conditions; variables stand inside it, as in `where: { age_gt: $age }`. An object in a variable (`where: $conditions`) is an error. An empty object adds no condition, and neither does null or a variable without a value.
+
 ## Combining with Pagination and Ordering
 
 Arguments can be used together:
@@ -116,6 +122,8 @@ Arguments can be used together:
   }
 }
 ```
+
+The order is written out in the query: `orderBy` with an object in a variable is an error. A null `first`, `skip` or `orderBy` is the same as none.
 
 ## Variable Definitions
 

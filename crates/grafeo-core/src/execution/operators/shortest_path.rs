@@ -241,6 +241,9 @@ pub struct ShortestPathOperator {
     outputs: PathOutputs,
     /// A condition every edge of a path meets (see [`Self::with_edge_condition`]).
     edge_condition: Option<Box<dyn Predicate>>,
+    /// Whether the condition of the last edge pattern reads the node its edge
+    /// leads to (see [`Self::with_target_in_last_condition`]).
+    target_in_last_condition: bool,
     /// The edge patterns after the first (see [`Self::with_step`]).
     steps: Vec<PathStep>,
     /// The bytes the search for one input row may hold (see
@@ -424,6 +427,8 @@ struct Hop<'a> {
     min_hops: u32,
     max_hops: Option<u32>,
     condition: Option<&'a dyn Predicate>,
+    /// Whether `condition` reads the node the edge leads to.
+    reads_neighbor: bool,
 }
 
 impl ShortestPathOperator {
@@ -498,6 +503,7 @@ impl ShortestPathOperator {
             expansions: None,
             outputs: PathOutputs::default(),
             edge_condition: None,
+            target_in_last_condition: false,
             steps: Vec::new(),
             budget: DEFAULT_PATH_SEARCH_BUDGET,
             memory: crate::execution::memory::capture(),
@@ -611,6 +617,15 @@ impl ShortestPathOperator {
         self
     }
 
+    /// Lets the condition of the last edge pattern, one edge, read the node
+    /// its edge leads to, in the column after the edge: the target of a search
+    /// to every node (see [`Self::from_source`]), which no column of the input
+    /// row holds.
+    pub fn with_target_in_last_condition(mut self) -> Self {
+        self.target_in_last_condition = true;
+        self
+    }
+
     /// Adds an edge pattern after the last: the path pattern is the chain of
     /// them (ISO/IEC 39075:2024 16.6), each path's length counts the edges
     /// of all of them, and the selection keeps whole paths of each pair of a
@@ -632,7 +647,8 @@ impl ShortestPathOperator {
         row: usize,
         allowance: Allowance,
     ) -> PathSearch<'_> {
-        let node_checks = self.steps.iter().any(|step| step.node_check.is_some());
+        let node_checks = self.target_in_last_condition
+            || self.steps.iter().any(|step| step.node_check.is_some());
         let conditions = self.edge_condition.is_some()
             || node_checks
             || self.steps.iter().any(|step| step.edge_condition.is_some());
@@ -679,7 +695,7 @@ struct PathSearch<'a> {
     /// The operator whose search this is.
     operator: &'a ShortestPathOperator,
     /// The input row, the edge a condition checks, then the node a node
-    /// check checks.
+    /// check, or the condition of the last edge, checks.
     condition_row: Option<RefCell<DataChunk>>,
     /// The column of the condition row with the edge, after the input row.
     edge_column: usize,
@@ -708,17 +724,20 @@ impl PathSearch<'_> {
             direction,
             &op.edge_types,
             op.edge_condition.as_deref(),
+            op.target_in_last_condition,
         )
     }
 
     /// The neighbors of [`neighbors`](Self::neighbors) along the edges of
-    /// `edge_types` that meet `condition`.
+    /// `edge_types` that meet `condition`, which reads the neighbor too with
+    /// `reads_neighbor`.
     fn edges_of(
         &self,
         node: NodeId,
         direction: Direction,
         edge_types: &[ArcStr],
         condition: Option<&dyn Predicate>,
+        reads_neighbor: bool,
     ) -> Vec<(NodeId, EdgeId)> {
         let op = self.operator;
         let found = visible_edges_from(
@@ -749,12 +768,19 @@ impl PathSearch<'_> {
         if let (Some(condition), Some(row)) = (condition, &self.condition_row) {
             let mut row = row.borrow_mut();
             let edge_column = self.edge_column;
-            edges.retain(|&(_, edge)| {
+            edges.retain(|&(neighbor, edge)| {
                 let Some(column) = row.column_mut(edge_column) else {
                     return false;
                 };
                 column.clear();
                 column.push_edge_id(edge);
+                if reads_neighbor {
+                    let Some(column) = row.column_mut(edge_column + 1) else {
+                        return false;
+                    };
+                    column.clear();
+                    column.push_node_id(neighbor);
+                }
                 match condition.evaluate(&row, 0) {
                     Ok(passes) => passes,
                     Err(error) => {
@@ -1457,13 +1483,15 @@ impl PathSearch<'_> {
                 min_hops: op.min_hops,
                 max_hops: op.max_hops,
                 condition: op.edge_condition.as_deref(),
+                reads_neighbor: op.target_in_last_condition && op.steps.is_empty(),
             },
-            Some(step) => Hop {
-                edge_types: &step.edge_types,
-                direction: step.direction,
-                min_hops: step.min_hops,
-                max_hops: step.max_hops,
-                condition: step.edge_condition.as_deref(),
+            Some(pattern) => Hop {
+                edge_types: &pattern.edge_types,
+                direction: pattern.direction,
+                min_hops: pattern.min_hops,
+                max_hops: pattern.max_hops,
+                condition: pattern.edge_condition.as_deref(),
+                reads_neighbor: op.target_in_last_condition && usize::from(step) == op.steps.len(),
             },
         }
     }
@@ -1626,9 +1654,13 @@ impl PathSearch<'_> {
             for &state in &frontier {
                 budget.tick()?;
                 let hop = self.hop(state.step);
-                for (neighbor, edge) in
-                    self.edges_of(state.node, hop.direction, hop.edge_types, hop.condition)
-                {
+                for (neighbor, edge) in self.edges_of(
+                    state.node,
+                    hop.direction,
+                    hop.edge_types,
+                    hop.condition,
+                    hop.reads_neighbor,
+                ) {
                     landed.clear();
                     self.arrive(neighbor, state.step, state.hops + 1, last, &mut landed);
                     for &next in &landed {
@@ -1809,9 +1841,13 @@ impl PathSearch<'_> {
                 continue;
             }
             let hop = self.hop(state.step);
-            for (neighbor, edge) in
-                self.edges_of(state.node, hop.direction, hop.edge_types, hop.condition)
-            {
+            for (neighbor, edge) in self.edges_of(
+                state.node,
+                hop.direction,
+                hop.edge_types,
+                hop.condition,
+                hop.reads_neighbor,
+            ) {
                 if !allowed(op.path_mode, &segments, segment, source, (neighbor, edge)) {
                     continue;
                 }
@@ -3513,6 +3549,78 @@ mod tests {
             vec![(Some(second), Some(second)), (Some(first), Some(first))],
             "each row's path takes the row's edge"
         );
+    }
+
+    /// A condition that only takes an edge to `target`, the node in the column
+    /// after the edge's.
+    struct EdgeTo {
+        edge_column: usize,
+        target: NodeId,
+    }
+
+    impl Predicate for EdgeTo {
+        fn evaluate(&self, chunk: &DataChunk, row: usize) -> Result<bool, OperatorError> {
+            let edge = chunk
+                .column(self.edge_column)
+                .and_then(|column| column.get_edge_id(row));
+            let node = chunk
+                .column(self.edge_column + 1)
+                .and_then(|column| column.get_node_id(row));
+            Ok(edge.is_some() && node == Some(self.target))
+        }
+    }
+
+    #[test]
+    fn the_last_condition_of_a_search_to_every_node_reads_the_node_it_reaches() {
+        // a -> b, a -> c, b -> c, c -> b
+        let store = Arc::new(RowGroupStore::new());
+        let a = store.create_node(&["Node"]);
+        let b = store.create_node(&["Node"]);
+        let c = store.create_node(&["Node"]);
+        store.create_edge(a, b, "KNOWS");
+        let ac = store.create_edge(a, c, "KNOWS");
+        let bc = store.create_edge(b, c, "KNOWS");
+        store.create_edge(c, b, "KNOWS");
+        for mode in [
+            PathMode::Walk,
+            PathMode::Trail,
+            PathMode::Simple,
+            PathMode::Acyclic,
+        ] {
+            let search = || {
+                selective_search(
+                    &store,
+                    vec![(a, a)],
+                    true,
+                    Direction::Outgoing,
+                    (PathSelection::Shortest(1), mode),
+                    (1, Some(1)),
+                )
+            };
+            let to_c = || {
+                Box::new(EdgeTo {
+                    edge_column: 2,
+                    target: c,
+                })
+            };
+            let mut one = search()
+                .with_edge_condition(to_c())
+                .with_target_in_last_condition();
+            assert_eq!(found(&mut one, true), [(c, edge_ids(&[ac]))], "{mode:?}");
+
+            // The condition is the second edge's: the first leads to b
+            let ab_then_bc = found(
+                &mut search()
+                    .with_step(
+                        PathStep::new(vec![], Direction::Outgoing).with_edge_condition(to_c()),
+                    )
+                    .with_target_in_last_condition(),
+                true,
+            );
+            assert_eq!(ab_then_bc.len(), 1, "{mode:?}");
+            assert_eq!(ab_then_bc[0].0, c, "{mode:?}");
+            assert_eq!(ab_then_bc[0].1.last(), edge_ids(&[bc]).last(), "{mode:?}");
+        }
     }
 
     #[test]

@@ -731,7 +731,7 @@ fn compact_leaves_no_deleted_vector_in_a_quantized_saved_index() {
     use grafeo_common::types::Value;
     use grafeo_core::index::vector::VectorIndexKind;
 
-    // Past the quantizers' training threshold of 1,000, so every member has a code.
+    // Past the training threshold of 1,000, where product quantization codes every member.
     const COUNT: u64 = 1_010;
     const QUANTIZED: [&str; 3] = ["scalar", "binary", "product"];
     let vector = |n: u64| -> Vec<f32> {
@@ -739,8 +739,8 @@ fn compact_leaves_no_deleted_vector_in_a_quantized_saved_index() {
         values.extend(f32_vector(embedding(n, 2)));
         values
     };
-    // Every quantized index of `db`: a live doc has a code, no deleted doc is a member or has
-    // a code, and a search for a deleted doc's vector returns no deleted doc.
+    // Every quantized index of `db`: a live doc has a code but in the scalar one, which keeps none,
+    // no deleted doc is a member or has a code, and a search for a deleted doc's vector returns no deleted doc.
     let no_deleted_doc = |db: &GrafeoDB, deleted: &[u64], when: &str| {
         let live = ids_of(db, &[6])[0];
         for quantization in QUANTIZED {
@@ -752,9 +752,10 @@ fn compact_leaves_no_deleted_vector_in_a_quantized_saved_index() {
             let VectorIndexKind::Quantized(quantized) = index.as_ref() else {
                 panic!("{when}, {quantization}: a quantized index")
             };
-            assert!(
+            assert_eq!(
                 quantized.code_of(NodeId::new(live)).is_some(),
-                "{when}, {quantization}: a live doc has a code"
+                quantization != "scalar",
+                "{when}, {quantization}: a live doc's code"
             );
             let members = quantized.hnsw().member_ids();
             for &id in deleted {

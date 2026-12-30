@@ -245,9 +245,15 @@ pub(crate) fn apply_to_catalog(op: &StandaloneOp, catalog: &Catalog) -> Result<(
 pub(crate) fn copy_of_catalog(catalog: &Catalog) -> Result<Catalog> {
     let names = super::catalog_section::index_names_of(catalog);
     let copy = Catalog::new();
+    let mut constraints = Vec::new();
     for record in super::catalog_section::catalog_records(catalog, Vec::new(), &names, true)? {
-        apply_to_catalog(&StandaloneOp::PutCatalog(record), &copy)?;
+        match record {
+            // The node types hold its rules already.
+            CatalogRecord::Constraint(record) => constraints.push(constraint_definition(record)),
+            record => apply_to_catalog(&StandaloneOp::PutCatalog(record), &copy)?,
+        }
     }
+    copy.restore_constraint_names(constraints);
     Ok(copy)
 }
 
@@ -294,11 +300,14 @@ pub(crate) fn index_new_graph_for_its_rules(
     let what_if = Arc::new(what_if);
     let validator = CatalogConstraintValidator::of_graph(&what_if, Some(graph));
     let mut indexes = std::collections::BTreeSet::new();
-    for def in what_if.all_node_type_defs() {
-        let label = crate::catalog::unqualified(&def.name);
-        if validator.node_type(label).is_some() {
+    for mut def in what_if.all_node_type_defs() {
+        let label = crate::catalog::unqualified(&def.name).to_string();
+        if let Some(here) = validator.node_type(&label) {
+            // A type a graph type lists may hold more rules than those that reach this graph.
+            def.constraints
+                .retain(|rule| here.constraints.contains(rule));
             for key in first_key(&def) {
-                indexes.insert((label.to_string(), key));
+                indexes.insert((label.clone(), key));
             }
         }
     }

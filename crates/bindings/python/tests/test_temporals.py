@@ -36,6 +36,10 @@ def text_of(db, v):
         ("localtime('12:31:14.645876123')", "12:31:14.645876123"),
         ("datetime('1984-10-11T12:31:14.645876+01:00')", "1984-10-11T12:31:14.645876+01:00"),
         ("time('12:31:14.645876123+01:30')", "12:31:14.645876123+01:30"),
+        ("time('12:31:14.645876123+02:05:59')", "12:31:14.645876123+02:05:59"),
+        ("time('12:31:14+02:05:59')", "12:31:14+02:05:59"),
+        ("time('12:31:14-02:05:07')", "12:31:14-02:05:07"),
+        ("datetime('1984-10-11T12:31:14+02:05:59')", "1984-10-11T12:31:14+02:05:59"),
     ],
 )
 def test_a_returned_temporal_passes_back_unchanged(db, expression, text):
@@ -263,3 +267,28 @@ def test_a_property_write_refuses_an_offset_that_is_not_whole_minutes(db):
     with pytest.raises(grafeo.GrafeoError) as raised:
         db.set_node_property(node.id, "since", time(12, 0, tzinfo=AMSTERDAM_1936))
     assert raised.value.gql_status == "22009"
+
+
+@pytest.mark.parametrize("offset", ["Z", "+02:05", "+02:05:59", "-17:59:59"])
+def test_the_text_of_a_grafeo_time_reads_back_with_its_offset(offset):
+    t = grafeo.Time(f"12:34:56{offset}")
+    assert str(t) == f"12:34:56{offset}"
+    assert grafeo.Time(str(t)).offset_seconds == t.offset_seconds
+    z = grafeo.ZonedDateTime(f"2024-03-15T12:34:56{offset}")
+    assert str(z) == f"2024-03-15T12:34:56{offset}"
+    assert grafeo.ZonedDateTime(str(z)).offset_seconds == z.offset_seconds
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["300000-01-01T00:00:00Z", "-300000-01-01T00:00:00Z", "294247-01-10T04:00:54.775808Z"],
+)
+def test_a_zoned_datetime_out_of_range_is_refused(text):
+    """It was another instant: the year 300000 read back as -284555."""
+    with pytest.raises(ValueError, match="not a zoned datetime"):
+        grafeo.ZonedDateTime(text)
+
+
+def test_the_last_zoned_datetime_is_kept():
+    text = "294247-01-10T04:00:54.775807Z"
+    assert str(grafeo.ZonedDateTime(text)) == text

@@ -1,7 +1,8 @@
 //! Functions and operators that need a feature this build may not have: a
 //! regular expression match (`=~`) and LIKE need `regex` or `regex-lite`,
 //! `text_score` and `text_match` need `text-index`, `point`, `distance` and
-//! `withinBBox` need `spatial`. Without the feature a query that uses one is
+//! `withinBBox` need `spatial`, and Cypher's own temporal constructors
+//! (`openCypher.date`) need `cypher`. Without the feature a query that uses one is
 //! an error that says what the build lacks, before any row is read; it used
 //! to be null for every row, so a WHERE kept none. With the feature, the text
 //! functions also need a text index on the property (#308). A stored point and
@@ -152,6 +153,79 @@ fn a_point_function_with_spatial_runs() {
         assert!(result.is_ok(), "{function}: {:?}", result.err());
         assert_eq!(result.unwrap().rows().len(), 1, "{function}");
     }
+}
+
+/// Cypher's own temporal constructors, each with a text only they read. GQL
+/// reads such a name in backquotes.
+const CYPHER_CONSTRUCTORS: &[(&str, &str, &str)] = &[
+    ("openCypher.date", "2015-W30-2", "2015-07-21"),
+    ("openCypher.localtime", "2140", "21:40:00"),
+    ("openCypher.time", "2140-02", "21:40:00-02:00"),
+    (
+        "openCypher.localdatetime",
+        "2015202T21",
+        "2015-07-21T21:00:00",
+    ),
+    (
+        "openCypher.datetime",
+        "20150721T21Z",
+        "2015-07-21T21:00:00Z",
+    ),
+    ("openCypher.duration", "P2.5W", "P17DT12H"),
+];
+
+#[test]
+fn a_temporal_constructor_of_cypher_needs_cypher() {
+    let db = GrafeoDB::new_in_memory();
+    for (function, text, expected) in CYPHER_CONSTRUCTORS {
+        let query = format!("RETURN CAST(`{function}`('{text}') AS STRING) AS t");
+        let result = db.execute(&query);
+        if cfg!(feature = "cypher") {
+            assert_eq!(
+                result.unwrap().rows()[0][0],
+                Value::from(*expected),
+                "{query}"
+            );
+            continue;
+        }
+        let error = error_of(&query, result);
+        assert!(
+            error.contains(&format!(
+                "Function '{function}' is not available in this build"
+            )) && error.contains("'cypher'"),
+            "{query}: {error}"
+        );
+    }
+}
+
+/// GQL calls openCypher's dotted functions by their names in backquotes, in
+/// a build with Cypher or without it.
+#[test]
+fn a_dotted_temporal_function_in_backquotes_needs_no_feature() {
+    let db = GrafeoDB::new_in_memory();
+    for (call, expected) in [
+        ("`date.truncate`('month', DATE '2024-05-17')", "2024-05-01"),
+        (
+            "`duration.between`(DATE '2024-05-17', DATE '2024-06-18')",
+            "P1M1D",
+        ),
+    ] {
+        let query = format!("RETURN CAST({call} AS STRING) AS t");
+        let result = db.execute(&query).unwrap();
+        assert_eq!(result.rows()[0][0], Value::from(expected), "{query}");
+    }
+}
+
+/// What GQL and Cypher share needs no feature: a map's fields, a text.
+#[test]
+fn a_temporal_constructor_of_gql_needs_no_feature() {
+    let db = GrafeoDB::new_in_memory();
+    let query = "RETURN CAST(date({year: 2020, week: 53}) AS STRING) AS a, \
+                 CAST(localtime('12:00:00+01:00') AS STRING) AS b";
+    assert_eq!(
+        db.execute(query).unwrap().rows(),
+        [["2020-12-28", "12:00:00"].map(Value::from).to_vec()]
+    );
 }
 
 /// Queries that call a text search function.

@@ -2,6 +2,6 @@
 
 from . import silicon_valley
 
-__version__ = "0.6.4"
+__version__ = "0.6.5"
 
-__all__ = ["silicon_valley", "__version__"]
+__all__ = ["__version__", "silicon_valley"]

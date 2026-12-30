@@ -12,7 +12,7 @@ use grafeo_common::utils::hash::FxHashSet;
 use super::super::account::Line;
 use super::super::residency::{Missing, ReadError};
 use super::super::{ABSENT, Inner, PENDING, ROWS_PER_GROUP, Read, RowGroupStore, Touched, locate};
-use super::key::{SearchKey, search_key};
+use super::key::{SearchKey, SearchKeyRef, search_key};
 use super::on_file::{SavedForm, TakenForm};
 use super::saved::{SavedDefinition, SavedIndexMeta, SavedMeta};
 use super::slots::{Kind, Slot};
@@ -46,17 +46,19 @@ pub(crate) fn built_cheaper(listed: usize, members: u64) -> bool {
 }
 
 /// About the heap bytes a vector index of `dimensions` takes per node it holds: its graph's
-/// neighbours and, under `quantization`, the node's code. The vectors stay in the rows, where the
-/// index reads them. What a build reserves before it reads the first row.
+/// neighbours and, under binary or product `quantization`, the node's code. The vectors stay in the
+/// rows, where the index reads them. What a build reserves before it reads the first row.
 #[must_use]
 pub fn vector_index_bytes_per_node(
     dimensions: Option<usize>,
     quantization: QuantizationType,
 ) -> usize {
-    // Without dimensions yet, a code of 192 (the guess of the estimate before).
-    quantization
-        .code_bytes(dimensions.unwrap_or(192))
-        .saturating_add(256)
+    let code = match quantization {
+        QuantizationType::None | QuantizationType::Scalar => 0,
+        // Without dimensions yet, a code of 192 (the guess of the estimate before).
+        coded => coded.code_bytes(dimensions.unwrap_or(192)),
+    };
+    code.saturating_add(256)
 }
 
 /// A vector index of the store, with the label and key it indexes.
@@ -397,6 +399,13 @@ impl Inner {
             }
             _ => None,
         })
+    }
+
+    /// Whether the vector index on `on` holds node `raw`, by its newest state.
+    pub(super) fn takes_vector(&self, raw: u64, on: SearchKeyRef<'_>) -> Result<bool, Missing> {
+        let entry = self.indexes.vector.get(&on);
+        let held = entry.map(|entry| self.newest_vector(raw, entry));
+        Ok(held.transpose()?.flatten().is_some())
     }
 
     /// Brings `entry`'s index in line with node `raw`'s newest state: it
@@ -1079,24 +1088,22 @@ impl RowGroupStore {
         &self,
         counted: bool,
     ) -> Vec<(String, String, usize, usize)> {
-        self.inner
-            .read()
-            .indexes
-            .vector
-            .iter()
-            .map(|(key, entry)| {
-                (
-                    key.label.clone(),
-                    key.property.clone(),
-                    if counted {
-                        entry.counted_bytes()
-                    } else {
-                        entry.walk_bytes()
-                    },
-                    entry.index.len(),
-                )
-            })
-            .collect()
+        let inner = self.inner.read();
+        let indexes = &inner.indexes;
+        let figures = indexes.vector.iter().map(|(key, entry)| {
+            let waiting = indexes.members_counted(Kind::Vector, key);
+            (
+                key.label.clone(),
+                key.property.clone(),
+                if counted {
+                    entry.counted_bytes()
+                } else {
+                    entry.walk_bytes()
+                },
+                waiting.unwrap_or_else(|| entry.index.len()),
+            )
+        });
+        figures.collect()
     }
 
     /// Whether a part its vector indexes read only the database file holds:
@@ -1150,7 +1157,7 @@ mod tests {
     fn a_vector_index_build_reserves_its_code_not_the_vector() {
         let per_node = |quantization| vector_index_bytes_per_node(Some(768), quantization);
         assert_eq!(per_node(QuantizationType::None), 256);
-        assert_eq!(per_node(QuantizationType::Scalar), 768 + 256);
+        assert_eq!(per_node(QuantizationType::Scalar), 256);
         assert_eq!(per_node(QuantizationType::Binary), 96 + 256);
         assert_eq!(
             per_node(QuantizationType::Product { num_subvectors: 16 }),

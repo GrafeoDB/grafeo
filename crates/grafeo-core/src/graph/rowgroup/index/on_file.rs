@@ -35,7 +35,7 @@ use super::super::versions::Versions;
 use super::super::{Inner, RowGroupStore, Touched};
 use super::key::search_key;
 use super::saved::{
-    SavedDefinition, SavedIndexMeta, VECTOR_INDEX_SECTION_VERSION, read_listed,
+    SavedDefinition, SavedIndexMeta, VECTOR_INDEX_SECTION_VERSION, holds_scalar_codes, read_listed,
     read_vector_index_listing,
 };
 use super::slots::{IndexNotice, Kind, Slot, room_of};
@@ -215,6 +215,12 @@ impl SavedForm {
     /// Its image; `None` when it is not used again.
     fn image(&self) -> Option<&Arc<SavedImage>> {
         (!self.outdated.load(Ordering::Relaxed)).then_some(&self.image)
+    }
+
+    /// The members it holds; `None` when a row of it changed since.
+    pub(super) fn members(&self) -> Option<usize> {
+        let image = self.image().filter(|_| self.noted.lock().is_empty())?;
+        usize::try_from(image.meta.members()).ok()
     }
 
     pub(super) fn counted_bytes(&self) -> usize {
@@ -568,26 +574,44 @@ impl RowGroupStore {
     }
 
     /// Restores each vector index on file, of this store and its named graphs, whose saved form
-    /// may hold something of a node that is gone: it has rows noted. The next checkpoint then
-    /// writes it anew, as `compact()` promises of deleted data.
+    /// may hold something of a node that is gone: it has rows noted, or it is a scalar index with
+    /// what 0.6.4 learned from its vectors. The next checkpoint then writes it anew, as `compact()`
+    /// promises of deleted data.
     ///
     /// # Errors
     ///
     /// As `restore_declared`.
     pub fn load_changed_vector_indexes(&self) -> Result<()> {
-        let changed: Vec<(String, String)> = {
+        // Each with its image when no row of it changed.
+        let on_file: Vec<(String, String, Option<Arc<SavedImage>>)> = {
             let inner = self.inner.read();
-            let on_file = inner.indexes.vector.values().filter(|entry| {
-                let form = entry.saved.as_ref();
-                form.is_some_and(|form| !form.noted.lock().is_empty())
-            });
-            let names = on_file.map(VectorEntry::on);
-            names
-                .map(|(label, property)| (label.to_string(), property.to_string()))
+            let entries = inner.indexes.vector.values();
+            entries
+                .filter_map(|entry| {
+                    let form = entry.saved.as_ref()?;
+                    let unchanged = form.noted.lock().is_empty();
+                    let image = if unchanged {
+                        Some(Arc::clone(form.image()?))
+                    } else {
+                        None
+                    };
+                    let (label, property) = entry.on();
+                    Some((label.to_string(), property.to_string(), image))
+                })
                 .collect()
         };
-        for (label, property) in changed {
-            self.require_search(Kind::Vector, &label, &property)?;
+        for (label, property, unchanged) in on_file {
+            let load = match (unchanged, self.files()) {
+                // The load tells what is wrong with one that does not read.
+                (Some(image), Some(files)) => {
+                    let source = image.source(&**files, &self.residency);
+                    holds_scalar_codes(&source, &image.meta).unwrap_or(true)
+                }
+                _ => true,
+            };
+            if load {
+                self.require_search(Kind::Vector, &label, &property)?;
+            }
         }
         for name in self.graph_names() {
             if let Some(graph) = self.graph(&name) {

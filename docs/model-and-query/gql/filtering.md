@@ -26,7 +26,7 @@ WHERE p.age >= 25
 WHERE p.age <= 40
 ```
 
-Two values of different types are never equal: `'42' = 42` is false and `'42' <> 42` true. `<`, `<=`, `>` and `>=` between them follow the order that [`ORDER BY`](basic-queries.md) uses, so a string is below every number and a node or an edge is below both. Compare with `id(n)` to compare a node's id.
+Two values of different types are never equal: `'42' = 42` is false and `'42' <> 42` true. `<`, `<=`, `>` and `>=` between them follow the order that [`ORDER BY`](basic-queries.md) uses, so a string is below every number and a node or an edge is below both. A list and a vector are the exception: they may be equal, and `<`, `<=`, `>` and `>=` between them give null. Compare with `id(n)` to compare a node's id.
 
 ## Boolean Logic
 
@@ -200,6 +200,10 @@ RETURN n.name
 MATCH (n)
 WHERE n IS NOT LABELED Inactive
 RETURN n.name
+
+MATCH (a)-[r]->(b)
+WHERE r IS LABELED KNOWS
+RETURN a.name, b.name
 ```
 
 ### IS SOURCE OF / IS DESTINATION OF

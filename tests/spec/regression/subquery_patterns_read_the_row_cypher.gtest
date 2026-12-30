@@ -1,0 +1,471 @@
+# A condition in the pattern of a subquery reads the row: a property map of a
+# node or an edge.
+# It read null in a second
+# pattern, so NOT EXISTS held for every row and a DELETE after it deleted all.
+# The GQL file has the same cases.
+#
+# Four people: Alix (30), another Alix (31), Gus (25) and Mia (28). Alix knows
+# Gus since 2012, the year Gus joined; Gus knows Mia since 2010.
+#
+# The same for a pattern outside a subquery that comes to the row's node after the
+# condition: an OPTIONAL MATCH gave null for each row. The last cases hold a name
+# that a subquery binds apart from the same name in a later MATCH.
+# A name of the same MATCH is one element, also where the MATCH binds it later.
+
+meta:
+  language: cypher
+  model: lpg
+  section: regression
+  title: Subquery patterns that read the row
+  dataset: empty
+
+tests:
+
+  - name: exists_with_a_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person {name: p.name}) WHERE q.age > p.age } RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 30]
+
+  - name: not_exists_with_a_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person {name: p.name}) WHERE q.age > p.age } RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 31]
+        - [Gus, 25]
+        - [Mia, 28]
+
+  - name: or_exists_with_a_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE p.age = 31 OR EXISTS { MATCH (q:Person {name: p.name}) WHERE q.age > p.age } RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Alix, 31]
+
+  - name: count_is_0_with_a_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE COUNT { MATCH (q:Person {name: p.name}) WHERE q.age > p.age } = 0 RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 31]
+        - [Gus, 25]
+        - [Mia, 28]
+
+  - name: delete_after_exists_with_a_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person {name: p.name}) WHERE q.age > p.age } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 31]
+        - [Gus, 25]
+        - [Mia, 28]
+
+  - name: delete_after_not_exists_with_a_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person {name: p.name}) WHERE q.age > p.age } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 30]
+
+  - name: exists_with_a_property_map_with_a_parameter
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person {name: p.name, age: $age}) WHERE q.age > p.age } RETURN p.name, p.age"
+    params:
+      age: 31
+    expect:
+      rows:
+        - [Alix, 30]
+
+  - name: not_exists_with_a_property_map_with_a_parameter
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person {name: p.name, age: $age}) WHERE q.age > p.age } RETURN p.name, p.age"
+    params:
+      age: 31
+    expect:
+      rows:
+        - [Alix, 31]
+        - [Gus, 25]
+        - [Mia, 28]
+
+  - name: or_exists_with_a_property_map_with_a_parameter
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE p.age = 31 OR EXISTS { MATCH (q:Person {name: p.name, age: $age}) WHERE q.age > p.age } RETURN p.name, p.age"
+    params:
+      age: 31
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Alix, 31]
+
+  - name: count_is_0_with_a_property_map_with_a_parameter
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE COUNT { MATCH (q:Person {name: p.name, age: $age}) WHERE q.age > p.age } = 0 RETURN p.name, p.age"
+    params:
+      age: 31
+    expect:
+      rows:
+        - [Alix, 31]
+        - [Gus, 25]
+        - [Mia, 28]
+
+  - name: delete_after_exists_with_a_property_map_with_a_parameter
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person {name: p.name, age: $age}) WHERE q.age > p.age } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name, p.age"
+    params:
+      age: 31
+    expect:
+      rows:
+        - [Alix, 31]
+        - [Gus, 25]
+        - [Mia, 28]
+
+  - name: delete_after_not_exists_with_a_property_map_with_a_parameter
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person {name: p.name, age: $age}) WHERE q.age > p.age } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name, p.age"
+    params:
+      age: 31
+    expect:
+      rows:
+        - [Alix, 30]
+
+  - name: exists_with_an_edge_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person)-[:KNOWS {since: p.joined}]->(r:Person) WHERE r.age >= p.age } RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Gus, 25]
+
+  - name: not_exists_with_an_edge_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person)-[:KNOWS {since: p.joined}]->(r:Person) WHERE r.age >= p.age } RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Alix, 31]
+        - [Mia, 28]
+
+  - name: or_exists_with_an_edge_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE p.age = 31 OR EXISTS { MATCH (q:Person)-[:KNOWS {since: p.joined}]->(r:Person) WHERE r.age >= p.age } RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 31]
+        - [Gus, 25]
+
+  - name: count_is_0_with_an_edge_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE COUNT { MATCH (q:Person)-[:KNOWS {since: p.joined}]->(r:Person) WHERE r.age >= p.age } = 0 RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Alix, 31]
+        - [Mia, 28]
+
+  - name: delete_after_exists_with_an_edge_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person)-[:KNOWS {since: p.joined}]->(r:Person) WHERE r.age >= p.age } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Alix, 31]
+        - [Mia, 28]
+
+  - name: delete_after_not_exists_with_an_edge_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person)-[:KNOWS {since: p.joined}]->(r:Person) WHERE r.age >= p.age } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Gus, 25]
+
+  - name: exists_with_a_map_in_the_second_pattern
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person)-[:KNOWS]->(r:Person), (r)-[:KNOWS]->(s:Person {age: p.age}) } RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Mia, 28]
+
+  - name: not_exists_with_a_map_in_the_second_pattern
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person)-[:KNOWS]->(r:Person), (r)-[:KNOWS]->(s:Person {age: p.age}) } RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Alix, 31]
+        - [Gus, 25]
+
+  - name: or_exists_with_a_map_in_the_second_pattern
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE p.age = 31 OR EXISTS { MATCH (q:Person)-[:KNOWS]->(r:Person), (r)-[:KNOWS]->(s:Person {age: p.age}) } RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 31]
+        - [Mia, 28]
+
+  - name: count_is_0_with_a_map_in_the_second_pattern
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    query: "MATCH (p:Person) WHERE COUNT { MATCH (q:Person)-[:KNOWS]->(r:Person), (r)-[:KNOWS]->(s:Person {age: p.age}) } = 0 RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Alix, 31]
+        - [Gus, 25]
+
+  - name: delete_after_exists_with_a_map_in_the_second_pattern
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    statements:
+      - "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person)-[:KNOWS]->(r:Person), (r)-[:KNOWS]->(s:Person {age: p.age}) } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Alix, 30]
+        - [Alix, 31]
+        - [Gus, 25]
+
+  - name: delete_after_not_exists_with_a_map_in_the_second_pattern
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', age: 30, joined: 2010}), (:Person {name: 'Alix', age: 31, joined: 2011}), (gus:Person {name: 'Gus', age: 25, joined: 2012}), (mia:Person {name: 'Mia', age: 28, joined: 2020}), (alix)-[:KNOWS {since: 2012}]->(gus), (gus)-[:KNOWS {since: 2010}]->(mia)"
+    statements:
+      - "MATCH (p:Person) WHERE NOT EXISTS { MATCH (q:Person)-[:KNOWS]->(r:Person), (r)-[:KNOWS]->(s:Person {age: p.age}) } DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name, p.age"
+    expect:
+      rows:
+        - [Mia, 28]
+
+  - name: optional_match_with_a_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    query: "MATCH (p:Person) OPTIONAL MATCH (x {home: p.home})-[:KNOWS]->(p) RETURN p.name, x.name"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, Alix]
+        - [Mia, null]
+
+  - name: delete_after_optional_match_with_a_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (x {home: p.home})-[:KNOWS]->(p) WITH p, count(x) AS n WHERE n = 0 DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: set_after_optional_match_with_a_property_map
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (x {home: p.home})-[:KNOWS]->(p) SET p.fan = x.name"
+      - "MATCH (p:Person) RETURN p.name, p.fan"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, Alix]
+        - [Mia, null]
+
+  - name: optional_match_with_the_where_of_the_clause
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    query: "MATCH (p:Person) OPTIONAL MATCH (x)-[:KNOWS]->(p) WHERE x.home = p.home RETURN p.name, x.name"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, Alix]
+        - [Mia, null]
+
+  - name: delete_after_optional_match_with_the_where_of_the_clause
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (x)-[:KNOWS]->(p) WHERE x.home = p.home WITH p, count(x) AS n WHERE n = 0 DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: set_after_optional_match_with_the_where_of_the_clause
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (x)-[:KNOWS]->(p) WHERE x.home = p.home SET p.fan = x.name"
+      - "MATCH (p:Person) RETURN p.name, p.fan"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, Alix]
+        - [Mia, null]
+
+  - name: optional_match_with_a_parameter
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    params:
+      name: Alix
+    query: "MATCH (p:Person) OPTIONAL MATCH (x {home: p.home, name: $name})-[:KNOWS]->(p) RETURN p.name, x.name"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, Alix]
+        - [Mia, null]
+
+  - name: optional_match_with_a_property_map_after_the_row_node
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    query: "MATCH (p:Person) OPTIONAL MATCH (p)<-[:KNOWS]-(x {home: p.home}) RETURN p.name, x.name"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, Alix]
+        - [Mia, null]
+
+  - name: delete_after_optional_match_with_a_property_map_after_the_row_node
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)<-[:KNOWS]-(x {home: p.home}) WITH p, count(x) AS n WHERE n = 0 DETACH DELETE p"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Gus]
+
+  - name: set_after_optional_match_with_a_property_map_after_the_row_node
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    statements:
+      - "MATCH (p:Person) OPTIONAL MATCH (p)<-[:KNOWS]-(x {home: p.home}) SET p.fan = x.name"
+      - "MATCH (p:Person) RETURN p.name, p.fan"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, Alix]
+        - [Mia, null]
+
+  - name: optional_match_with_an_edge_property
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    query: "MATCH (p:Person) OPTIONAL MATCH (x)-[:KNOWS {at: p.home}]->(p) RETURN p.name, x.name"
+    expect:
+      rows:
+        - [Alix, null]
+        - [Gus, Alix]
+        - [Gus, Mia]
+        - [Mia, null]
+
+  - name: a_second_pattern_that_comes_to_the_row_node
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    query: "MATCH (p:Person) MATCH (a), (a)-[:KNOWS]->(b {home: p.home})<-[:KNOWS]-(p) RETURN p.name, a.name"
+    expect:
+      rows:
+        - [Alix, Mia]
+
+  - name: a_name_in_exists_that_a_later_match_binds_too
+    setup:
+      - "CREATE (:City {name: 'Prague'}), (b:Person {name: 'Butch'}), (:Person {name: 'Alix'})-[:KNOWS]->(b), (:Person {name: 'Jules'})-[:KNOWS]->(b), (:Person {name: 'Vincent'})-[:KNOWS]->(b)"
+    query: "MATCH (a {name: 'Alix'}) WHERE EXISTS { MATCH (t:City) } MATCH (a)-[:KNOWS]->(t) RETURN a.name, t.name"
+    expect:
+      rows:
+        - [Alix, Butch]
+
+  - name: a_name_in_exists_with_an_edge_that_a_later_match_binds_too
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', home: 'Oslo'}), (gus:Person {name: 'Gus', home: 'Oslo'}), (mia:Person {name: 'Mia', home: 'Prague'}), (alix)-[:KNOWS {at: 'Oslo'}]->(gus), (mia)-[:KNOWS {at: 'Oslo'}]->(gus)"
+    query: "MATCH (x) WHERE EXISTS { MATCH (x)<-[:KNOWS]-(b {home: 'Oslo'}) } MATCH (x)<-[:KNOWS]-(b) RETURN x.name, b.name"
+    expect:
+      rows:
+        - [Gus, Alix]
+        - [Gus, Mia]
+
+  - name: a_name_in_count_that_a_later_join_binds_too
+    setup:
+      - "CREATE (:City {name: 'Prague'}), (b:Person {name: 'Butch'}), (:Person {name: 'Alix'})-[:KNOWS]->(b), (:Person {name: 'Jules'})-[:KNOWS]->(b), (:Person {name: 'Vincent'})-[:KNOWS]->(b)"
+    query: "MATCH (a {name: 'Alix'})-[:KNOWS]->(b) WHERE COUNT { MATCH (t:City) } = 1 MATCH (c)-[:KNOWS]->(b), (t)-[:KNOWS]->(b) RETURN DISTINCT t.name"
+    expect:
+      rows:
+        - [Alix]
+        - [Jules]
+        - [Vincent]
+
+  - name: delete_after_a_name_in_not_exists_that_a_later_match_binds_too
+    setup:
+      - "CREATE (:City {name: 'Prague'}), (b:Person {name: 'Butch'}), (:Person {name: 'Alix'})-[:KNOWS]->(b), (:Person {name: 'Jules'})-[:KNOWS]->(b), (:Person {name: 'Vincent'})-[:KNOWS]->(b)"
+    statements:
+      - "MATCH (a {name: 'Alix'}) WHERE NOT EXISTS { MATCH (t:City) } MATCH (a)-[:KNOWS]->(t) DETACH DELETE t"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+        - [Butch]
+        - [Jules]
+        - [Vincent]
+
+  - name: delete_after_a_name_in_count_that_a_later_match_binds_too
+    setup:
+      - "CREATE (:City {name: 'Prague'}), (b:Person {name: 'Butch'}), (:Person {name: 'Alix'})-[:KNOWS]->(b), (:Person {name: 'Jules'})-[:KNOWS]->(b), (:Person {name: 'Vincent'})-[:KNOWS]->(b)"
+    statements:
+      - "MATCH (a {name: 'Alix'})-[:KNOWS]->(b) WHERE COUNT { MATCH (t:City) } = 0 MATCH (c)-[:KNOWS]->(b), (t)-[:KNOWS]->(b) DETACH DELETE t"
+      - "MATCH (p:Person) RETURN p.name"
+    expect:
+      rows:
+        - [Alix]
+        - [Butch]
+        - [Jules]
+        - [Vincent]
+
+  - name: a_property_map_with_a_count_that_names_the_node_after_it
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', homes: 1}), (mia:Person {name: 'Mia', homes: 1}), (gus:Person {name: 'Gus', homes: 2}), (oslo:City {name: 'Oslo'}), (prague:City {name: 'Prague'}), (alix)-[:LIVES_IN {since: 2010}]->(oslo), (mia)-[:LIVES_IN {since: 2012}]->(prague), (gus)-[:LIVES_IN {since: 2012}]->(oslo), (alix)-[:KNOWS]->(gus)"
+    query: "MATCH (x:Person {homes: COUNT { MATCH (c {name: 'Oslo'}) }})-[:LIVES_IN]->(c) RETURN x.name, c.name"
+    expect:
+      rows:
+        - [Alix, Oslo]
+
+  - name: delete_with_a_property_map_that_names_the_node_after_it
+    setup:
+      - "CREATE (alix:Person {name: 'Alix', homes: 1}), (mia:Person {name: 'Mia', homes: 1}), (gus:Person {name: 'Gus', homes: 2}), (oslo:City {name: 'Oslo'}), (prague:City {name: 'Prague'}), (alix)-[:LIVES_IN {since: 2010}]->(oslo), (mia)-[:LIVES_IN {since: 2012}]->(prague), (gus)-[:LIVES_IN {since: 2012}]->(oslo), (alix)-[:KNOWS]->(gus)"
+    statements:
+      - "MATCH (x:Person {homes: COUNT { MATCH (c {name: 'Oslo'}) }})-[:LIVES_IN]->(c) DETACH DELETE x"
+      - "MATCH (n) RETURN n.name"
+    expect:
+      rows:
+        - [Gus]
+        - [Mia]
+        - [Oslo]
+        - [Prague]

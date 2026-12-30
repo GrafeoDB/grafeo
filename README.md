@@ -32,8 +32,6 @@ Grafeo is a graph database built in Rust from the ground up for speed and effici
 
 In [graph-bench](https://github.com/GrafeoDB/graph-bench) (which includes workloads inspired by the [LDBC Social Network Benchmark](https://ldbcouncil.org/benchmarks/snb/)), Grafeo answers every benchmark it supports correctly and is among the fastest embedded graph databases; see the [per-category results](https://github.com/GrafeoDB/graph-bench/blob/main/docs/results.md).
 
-[![The Grafeo Playground: a social network graph next to the GQL query that returns it](docs/assets/playground.png)](https://playground.grafeo.dev)
-
 Grafeo supports both **Labeled Property Graph (LPG)** and **Resource Description Framework (RDF)** data models and all major query languages.
 
 <details>
@@ -233,7 +231,7 @@ dotnet add package Grafeo
 ```yaml
 # pubspec.yaml
 dependencies:
-  grafeo: ^0.6.4
+  grafeo: ^0.6.5
 ```
 
 ## Quick Start
@@ -470,6 +468,8 @@ grafeo info ./mydb --format table # Human-readable table (default)
 | [**IDE**](https://ide.grafeo.dev/) | Graph database IDE in the browser: query tabs, transactions, vector search and 3D views; the data stays on the machine |
 | [**Grafeo AI**](https://grafeo.ai) | Agent memory, MCP tools and LangChain and LlamaIndex stores on Grafeo, in one file |
 | [**graph-bench**](https://github.com/GrafeoDB/graph-bench) | Head-to-head benchmark of embedded graph databases: the same data, one process each, every answer checked before it is timed |
+
+[![The Grafeo Playground: Pied Piper's people and companies next to the GQL query that returns them](docs/assets/playground.png)](https://playground.grafeo.dev)
 
 ## Documentation
 

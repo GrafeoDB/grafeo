@@ -2,7 +2,7 @@
 
 All notable changes to Grafeo, for future reference (and enjoyment).
 
-## [0.6.5] - Unreleased
+## [0.6.5] - 2026-12-30
 
 Correctness release: many queries that returned wrong rows, or changed the wrong data without an error, now give the right result or a clear error. A query that ran in 0.6.4 can therefore fail or return something else: names in subqueries and sort keys are checked, a name inside a repeated GQL pattern is a list, a null in a `MERGE` pattern and a `CAST` of text that gives no date are errors, and GraphQL queries with fragments or several root fields can return other columns and rows. [Upgrading to 0.6](https://docs.grafeo.dev/get-started/upgrading/0.6/) shows how to change such queries.
 

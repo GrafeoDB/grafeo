@@ -799,16 +799,17 @@ fn a_sql_range_fold_gives_todays_rows() {
 
 /// Statements with a projection below their sort: a RETURN whose other items wait for the LIMIT,
 /// and a WITH that renames, computes nothing and is followed by more of a query.
-const SORTED_PROJECTIONS: [&str; 12] = [
+const SORTED_PROJECTIONS: [&str; 13] = [
     "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.id AS messageId ORDER BY m.creationDate DESC LIMIT $n",
     "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m, m.id AS id, m.creationDate AS created ORDER BY created SKIP $s LIMIT $n",
     "MATCH (:Person {id: $personId})<-[h:HAS_CREATOR]-(m:Message) RETURN h, m.id ORDER BY m.missing, m.creationDate LIMIT $n",
     // The key repeats a column that hides its variable.
     "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) RETURN m.creationDate AS m ORDER BY m.creationDate LIMIT $n",
-    // Renamed names, and swapped ones, where the key reads a column that hides a variable: a
-    // computed key, which no recipe covers.
+    // Renamed names, and swapped ones, where the key reads the node in the column that hides a
+    // variable: as a property, and in a computed key, which no recipe covers.
     "MATCH (p:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) WITH m AS message, p AS writer ORDER BY message.creationDate LIMIT $n RETURN message.id AS id, writer.firstName AS name",
     "MATCH (p:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) WITH p AS m, m AS p ORDER BY p.creationDate LIMIT $n RETURN m.firstName AS name, p.id AS id",
+    "MATCH (p:Person {id: $personId})<-[:HAS_CREATOR]-(m:Message) WITH p AS m, m AS p ORDER BY coalesce(p.creationDate, 0) LIMIT $n RETURN m.firstName AS name, p.id AS id",
     // More of the query after the WITH: a pattern, a filter on its far node, a filter alone, a
     // key as a parameter, and patterns that close.
     "MATCH (a:Person)-[k:KNOWS]->(b:Person) WITH b, k.creationDate AS since ORDER BY since LIMIT $n MATCH (b)<-[:HAS_CREATOR]-(m:Message) RETURN b.id AS b, m.id AS m, since",
@@ -866,8 +867,7 @@ fn a_projection_below_a_sort_gives_todays_rows() {
     for (query, found) in SORTED_PROJECTIONS.iter().zip(&mut found) {
         // No recipe covers a computed key, nor a MATCH that starts at a node bound before it.
         #[cfg(grafeo_work_counters)]
-        let planned =
-            u64::from(query.contains("WITH p AS m, m AS p") || query.contains("$n MATCH"));
+        let planned = u64::from(query.contains("coalesce(") || query.contains("$n MATCH"));
         for cypher in [false, true] {
             for person in keys() {
                 for (skip, limit) in [(0, 2), (0, 0), (0, 1), (1, 1), (1, 3), (0, 100), (9, 100)] {

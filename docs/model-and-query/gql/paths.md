@@ -185,6 +185,11 @@ A parenthesized pattern of more than one edge repeats as a whole within its boun
 `((a)-[e1]->(m)-[e2]->(b)){1,3}` matches 1 to 3 repetitions of the segment, and its `WHERE` holds for each repetition.
 Such a pattern needs an upper bound of at most 16 repetitions; without one, or with a larger one, it fails with an error.
 
+Where the repeated pattern stands in a second pair of parentheses with a quantifier, as in
+`MATCH (s) ((()-[:KNOWS]->()){2}){1} (t)`, the nodes beside it cannot have a label, properties or a `WHERE` yet, and
+their names cannot be used elsewhere in the query; that is a syntax error. Where the outer parentheses repeat once,
+leave them out: `MATCH (s:Person) (()-[:KNOWS]->()){2} (t) RETURN t.name`.
+
 ### Names Inside a Repeated Pattern
 
 Inside a repeated pattern a name is the node or edge of one repetition. Outside it, the name is a list with one item

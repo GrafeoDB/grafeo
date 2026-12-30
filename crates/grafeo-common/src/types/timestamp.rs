@@ -226,6 +226,13 @@ impl Timestamp {
             + i128::from(dur.nanos() / 1000);
         i64::try_from(micros).ok().map(Self)
     }
+
+    /// Subtracts a duration from this timestamp, as
+    /// [`checked_add_duration`](Self::checked_add_duration).
+    #[must_use]
+    pub fn checked_sub_duration(self, dur: &super::Duration) -> Option<Self> {
+        self.checked_add_duration(&dur.checked_neg_for_datetime()?)
+    }
 }
 
 /// The microseconds from 1970 to `time` on `date`, whatever its offset. In `i128`: the midnight
@@ -395,6 +402,41 @@ mod tests {
         let second = super::super::Duration::from_seconds;
         assert_eq!(ts2.checked_duration_since(ts), Some(second(1)));
         assert_eq!(ts.checked_duration_since(ts2), Some(second(-1)));
+    }
+
+    /// The least nanoseconds have no negative, but a datetime keeps microseconds, and those do.
+    /// Reported by Threadwise in PR #888.
+    #[test]
+    fn a_datetime_minus_the_least_duration_is_exact() {
+        use crate::types::{Duration, ZonedDatetime};
+        let start = Timestamp::from_secs(1_704_067_200); // 2024-01-01T00:00:00Z
+        let zoned = ZonedDatetime::from_timestamp_offset(start, 7200);
+        let micros = i64::MAX / 1000;
+        let (last, fits) = (i64::MAX, i64::MAX - micros);
+        for nanos in [i64::MIN, i64::MIN + 1] {
+            let least = Duration::from_nanos(nanos);
+            let later = start.checked_sub_duration(&least).unwrap();
+            assert_eq!(later.to_local_text(), "2316-04-11T23:47:16.854775");
+            let later = zoned.checked_sub_duration(&least).unwrap();
+            assert_eq!(later.to_string(), "2316-04-12T01:47:16.854775+02:00");
+            // The last datetime, and one microsecond past it
+            let sum = |micros| Timestamp::from_micros(micros).checked_sub_duration(&least);
+            assert_eq!(sum(fits), Some(Timestamp::from_micros(last)));
+            assert_eq!(sum(fits + 1), None);
+        }
+        for least in [
+            Duration::from_months(i64::MIN),
+            Duration::from_days(i64::MIN),
+        ] {
+            for from in [Timestamp::from_micros(i64::MIN), start] {
+                assert_eq!(from.checked_sub_duration(&least), None, "{least}");
+            }
+            assert_eq!(zoned.checked_sub_duration(&least), None, "{least}");
+        }
+        // The other parts go back as for a date: the month first, then the days and the time
+        let part = Duration::new(1, 1, 1_000);
+        let earlier = start.checked_sub_duration(&part).unwrap();
+        assert_eq!(earlier.to_local_text(), "2023-11-29T23:59:59.999999");
     }
 
     #[test]

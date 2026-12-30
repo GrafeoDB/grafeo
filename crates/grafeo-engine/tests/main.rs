@@ -116,6 +116,7 @@ mod concurrent_sessions;
 mod conditions_after_a_union;
 mod connected_components_partition;
 mod constraints_in_a_schema;
+mod constraints_on_declared_labels;
 mod constraints_over_existing_data;
 mod correlated_label_seek;
 mod corruption;

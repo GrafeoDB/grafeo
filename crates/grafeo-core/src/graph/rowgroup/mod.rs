@@ -90,7 +90,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use grafeo_common::change::{DataOp, EdgeImage, Labels, NodeImage, Properties, Table};
 use grafeo_common::memory::buffer::BufferManager;
-use grafeo_common::types::{EdgeId, EpochId, NodeId, PropertyKey, PropertyMap, ReadView, Value};
+use grafeo_common::types::{
+    EdgeId, EpochId, NodeId, PropertyKey, PropertyMap, ReadView, Value, sort_entries,
+};
 use grafeo_common::utils::hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -1859,7 +1861,7 @@ impl Inner {
                 named.push((PropertyKey::new(name.clone()), value));
             }
         }
-        named.sort_by(|(a, _), (b, _)| a.cmp(b));
+        sort_entries(&mut named);
         Ok(named)
     }
 

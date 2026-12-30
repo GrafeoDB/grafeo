@@ -695,11 +695,16 @@ impl Catalog {
 
     /// The rules that the named constraints on `label` hold its node type to. A new definition of
     /// the type takes them over: they hold until `DROP CONSTRAINT`.
-    #[cfg(feature = "gql")]
     pub(crate) fn rules_on(&self, label: &str) -> Vec<TypeConstraint> {
-        let named = self.constraints().into_iter();
-        (named.filter(|def| def.label == label))
-            .flat_map(|def| def.type_constraints())
+        let Some(schema) = &self.schema else {
+            return Vec::new();
+        };
+        let constraints = schema.constraints.read();
+        let mut named: Vec<_> = (constraints.values().filter(|def| def.label == label)).collect();
+        // In a fixed order, as a type keeps them.
+        grafeo_common::utils::sorting::sort_rarely_by(&mut named, |a, b| a.name.cmp(&b.name));
+        (named.into_iter())
+            .flat_map(ConstraintDefinition::type_constraints)
             .collect()
     }
 
@@ -1688,6 +1693,20 @@ pub struct NodeTypeDefinition {
     pub standalone: bool,
 }
 
+impl NodeTypeDefinition {
+    /// The type of a label that has rules and no type of its own.
+    fn with_rules(name: String, constraints: Vec<TypeConstraint>) -> Self {
+        Self {
+            name,
+            properties: Vec::new(),
+            constraints,
+            parent_types: Vec::new(),
+            key_labels: Vec::new(),
+            standalone: false,
+        }
+    }
+}
+
 /// Definition of an edge type (relationship type schema).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EdgeTypeDefinition {
@@ -2177,22 +2196,9 @@ impl SchemaCatalog {
     ///
     pub fn add_constraint_to_type(&self, label: &str, constraint: TypeConstraint) {
         let mut types = self.node_types.write();
-        if let Some(def) = types.get_mut(label) {
-            def.constraints.push(constraint);
-        } else {
-            // Auto-create a minimal type definition for the label
-            types.insert(
-                label.to_string(),
-                NodeTypeDefinition {
-                    name: label.to_string(),
-                    properties: Vec::new(),
-                    constraints: vec![constraint],
-                    parent_types: Vec::new(),
-                    key_labels: Vec::new(),
-                    standalone: false,
-                },
-            );
-        }
+        let def = (types.entry(label.to_string()))
+            .or_insert_with(|| NodeTypeDefinition::with_rules(label.to_string(), Vec::new()));
+        def.constraints.push(constraint);
     }
 
     /// Adds a property to an existing node type.
@@ -2782,7 +2788,16 @@ impl CatalogConstraintValidator {
                 .catalog
                 .schema()
                 .is_some_and(|schema| schema.lists_node_type(&name));
-        (!listed).then_some(def)
+        if !listed {
+            return Some(def);
+        }
+        // The named constraints on the label hold in every graph. The type holds their rules too,
+        // through a new definition and a reopen, so a type without a rule has none to look for.
+        if def.constraints.is_empty() {
+            return None;
+        }
+        let constraints = self.catalog.rules_on(&name);
+        (!constraints.is_empty()).then(|| NodeTypeDefinition::with_rules(def.name, constraints))
     }
 
     /// Whether the node type with the name `key` in the catalog checks nodes of its label here:

@@ -2602,12 +2602,10 @@ impl ExpressionPredicate {
                     Some(Value::Time(a.add_duration(&back)))
                 }
                 (Value::Timestamp(a), Value::Duration(dur)) => {
-                    let sum = (dur.checked_neg()).and_then(|back| a.checked_add_duration(&back));
-                    held(sum.map(Value::Timestamp))
+                    held(a.checked_sub_duration(dur).map(Value::Timestamp))
                 }
                 (Value::ZonedDatetime(a), Value::Duration(dur)) => {
-                    let sum = (dur.checked_neg()).and_then(|back| a.checked_add_duration(&back));
-                    held(sum.map(Value::ZonedDatetime))
+                    held(a.checked_sub_duration(dur).map(Value::ZonedDatetime))
                 }
                 (Value::Date(a), Value::Date(b)) => {
                     let days = a.as_days() as i64 - b.as_days() as i64;
@@ -3549,12 +3547,12 @@ impl ExpressionPredicate {
                 // keys(n) or keys(r) on a node or an edge: the property
                 // keys from the store, sorted (as `properties` and map keys
                 // are), so their order does not depend on how they are stored
-                if let Some(properties) = self.properties_of(&args[0], chunk, row) {
-                    let mut keys: Vec<Value> = properties
+                if let Some(mut properties) = self.properties_of(&args[0], chunk, row) {
+                    properties.sort();
+                    let keys: Vec<Value> = properties
                         .into_iter()
                         .map(|(k, _)| Value::String(k.as_str().into()))
                         .collect();
-                    keys.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
                     return Some(Value::List(keys.into()));
                 }
                 // keys(map) on a map value
@@ -3592,11 +3590,8 @@ impl ExpressionPredicate {
                 };
                 // In key order, so they line up with keys(n) (a store keeps
                 // properties in no particular order).
-                let mut properties: Vec<(PropertyKey, Value)> = self
-                    .properties_of(argument, chunk, row)?
-                    .into_iter()
-                    .collect();
-                properties.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+                let mut properties = self.properties_of(argument, chunk, row)?;
+                properties.sort();
                 let values: Vec<Value> = properties.into_iter().map(|(_, v)| v).collect();
                 Some(Value::List(values.into()))
             }

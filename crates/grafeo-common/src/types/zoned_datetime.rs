@@ -122,6 +122,13 @@ impl ZonedDatetime {
         Some(Self::from_timestamp_offset(utc, self.offset_seconds))
     }
 
+    /// The zoned datetime a duration earlier, as
+    /// [`checked_add_duration`](Self::checked_add_duration).
+    #[must_use]
+    pub fn checked_sub_duration(&self, duration: &super::Duration) -> Option<Self> {
+        self.checked_add_duration(&duration.checked_neg_for_datetime()?)
+    }
+
     /// [`checked_add_duration`](Self::checked_add_duration), but past the range the first or the
     /// last one whose instant and local time both fit.
     #[deprecated(since = "0.6.5", note = "use `checked_add_duration`")]

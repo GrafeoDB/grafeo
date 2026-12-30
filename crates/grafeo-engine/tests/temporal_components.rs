@@ -794,12 +794,20 @@ fn a_temporal_sum_or_difference_out_of_range_fails() {
         let query = format!("RETURN date('2024-01-01') - duration('{least}') AS v");
         assert_eq!(status(&session, &query), "22008", "{query}");
     }
-    for least in ["PT-9223372036.854775808S", "P-9223372036854775808D"] {
+    let (nanoseconds, days, months) = (
+        "PT-9223372036.854775808S",
+        "P-9223372036854775808D",
+        "P-9223372036854775808M",
+    );
+    for (least, year) in [(nanoseconds, 294_000), (days, 2024), (months, 2024)] {
         for (expression, code) in [
-            ("-d", "22003"),
-            ("duration('PT0S') - d", "22003"),
-            ("localdatetime('2024-01-01T00:00') - d", "22008"),
-            ("datetime('2024-01-01T00:00+02:00') - d", "22008"),
+            ("-d".to_string(), "22003"),
+            ("duration('PT0S') - d".to_string(), "22003"),
+            (format!("localdatetime({{year: {year}}}) - d"), "22008"),
+            (
+                format!("datetime({{year: {year}, timezone: '+02:00'}}) - d"),
+                "22008",
+            ),
         ] {
             let query = format!("LET d = DURATION '{least}' RETURN {expression} AS v");
             assert_eq!(status(&session, &query), code, "GQL: {query}");
@@ -919,6 +927,37 @@ fn a_temporal_sum_or_difference_out_of_range_fails() {
             [vec![Value::from(text)]],
             "{query}"
         );
+    }
+}
+
+/// A datetime minus the longest negative duration, about 292 years, is the datetime that much
+/// later, as with the duration one nanosecond shorter: it was an error, and in 0.6.4 a datetime
+/// 292 years earlier. Reported by Threadwise in PR #888.
+#[test]
+fn a_datetime_minus_the_longest_negative_duration_is_later() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    for nanoseconds in ["-9223372036854775807 - 1", "-9223372036854775807"] {
+        for (from, text) in [
+            (
+                "localdatetime('1970-01-01T00:00')",
+                "2262-04-11T23:47:16.854775",
+            ),
+            ("ZONED('1970-01-01T00:00Z')", "2262-04-11T23:47:16.854775Z"),
+            (
+                "ZONED('2024-01-01T00:00+02:00')",
+                "2316-04-11T23:47:16.854775+02:00",
+            ),
+        ] {
+            let query =
+                format!("RETURN toString({from} - duration({{nanoseconds: {nanoseconds}}})) AS v");
+            let wanted = [vec![Value::from(text)]];
+            // GQL's `datetime` is a local one
+            let zoned = query.replace("ZONED", "zoned_datetime");
+            assert_eq!(gql(&session, &zoned), wanted, "GQL: {zoned}");
+            let zoned = query.replace("ZONED", "datetime");
+            assert_eq!(cypher(&session, &zoned), wanted, "Cypher: {zoned}");
+        }
     }
 }
 

@@ -5244,12 +5244,14 @@ case("HX3", "SELECT ?y ?z WHERE { VALUES ?z { 2 UNDEF } FILTER(!BOUND(?z)) { BIN
 case("HX4", "SELECT ?z WHERE { VALUES ?z { 1 2 } FILTER(?z > 1) VALUES ?z { 2 3 } }", SPARQL, "rdf")
 
 # A sum or a difference of dates, datetimes and durations that does not fit (0.6.5; a wrong value
-#     without an error), and a time that goes round the clock. HJ127 is right
+#     without an error), and a time that goes round the clock. HJ127 is right. HJ175: the longest
+#     negative duration, which has no opposite, taken from a datetime
 case("HJ124", "RETURN toString(localdatetime('2400-01-01T00:00') - localdatetime('2000-01-01T00:00')) AS d")
 case("HJ125", "RETURN toString(localdatetime('2024-01-01T00:00') + duration({days: 200000000})) AS a")
 case("HJ126", "RETURN toString(duration({hours: 2000000}) + duration({hours: 2000000})) AS d, toString(date('2024-01-01') + duration({years: 9000000})) AS a")
 case("HJ127", "RETURN toString(localdatetime('2292-01-01T00:00') - localdatetime('2000-01-01T00:00')) AS d, toString(date('2400-01-01') - date('2000-01-01')) AS e")
 case("HJ128", "RETURN toString(localtime('23:59') + duration({hours: 2562047})) AS a, toString(localtime('00:01') - duration({hours: 2562047})) AS b")
+case("HJ175", "RETURN toString(localdatetime('1970-01-01T00:00:00') - duration({nanoseconds: -9223372036854775807 - 1})) AS a, toString(datetime('2024-01-01T00:00:00+02:00') - duration({nanoseconds: -9223372036854775807 - 1})) AS b")
 case("HJ132", "RETURN CAST([1, null] AS LIST<INT64>) AS a, CAST(['2.5', ' 4 '] AS LIST<INT64>) AS b, CAST(['2024-03-15'] AS LIST<DATE>) AS c", GQL)
 case("HJ133", "RETURN CAST([1, 'Alix'] AS LIST<INT64>) AS a", GQL)
 case("HJ134", "RETURN CAST([1e300] AS LIST<INT64>) AS a", GQL)

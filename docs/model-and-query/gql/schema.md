@@ -208,7 +208,8 @@ A `NODE TYPE` or `EDGE TYPE` with a property list, even an empty one (`EDGE TYPE
 clause, defines the type in the graph type. A bare name (`EDGE TYPE KNOWS`) refers to a type that already exists
 in the catalog.
 
-A type the graph type defines applies only in the graphs bound to the graph type. A type made on its own with
+A type the graph type defines applies only in the graphs bound to the graph type; a [constraint](#constraints) made
+on its label still applies in every graph. A type made on its own with
 `CREATE NODE TYPE` or `CREATE EDGE TYPE` applies by its label in every graph, and still does once a graph type
 lists it; it then also applies in that graph type's graphs. A graph type names such a type only as it is: a pattern
 that gives it other properties or endpoints is refused. `DROP GRAPH TYPE` and `ALTER GRAPH TYPE ... DROP` leave
@@ -366,7 +367,7 @@ A write that breaks a key fails with `GRAFEO-V001`, and nothing of the statement
 
 A `NODE KEY` on several properties does what `UNIQUE` on those properties together and `NOT NULL` on each of them do, in one constraint with one name. `UNIQUE` alone accepts nodes that lack a key property, as a missing value is never a duplicate.
 
-`NODE KEY` is a Grafeo extension: ISO GQL has no constraint statements, and its `KEY` in a graph type is a set of labels that identifies an element type, not a property key. Cypher's spelling, `REQUIRE (p.firstName, p.lastName) IS NODE KEY`, is accepted too, and a `PRIMARY KEY` column in [SQL/PGQ](../sql-pgq/index.md) `CREATE PROPERTY GRAPH` is the same rule. It is part of the stable query language (see [Stability](../../project/stability.md)).
+`NODE KEY` is a Grafeo extension: ISO GQL has no constraint statements, and its `KEY` in a graph type is a set of labels that identifies an element type, not a property key. Cypher's spelling, `REQUIRE (p.firstName, p.lastName) IS NODE KEY`, is accepted too, and a `PRIMARY KEY` column in [SQL/PGQ](../sql-pgq/index.md) `CREATE PROPERTY GRAPH` is the same rule for the graphs of that definition only. It is part of the stable query language (see [Stability](../../project/stability.md)).
 
 ### NOT NULL
 

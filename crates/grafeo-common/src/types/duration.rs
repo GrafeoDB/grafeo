@@ -131,6 +131,17 @@ impl Duration {
         })
     }
 
+    /// The negative to add to a datetime; `None` for the least months or days, which no datetime
+    /// holds.
+    pub(super) fn checked_neg_for_datetime(self) -> Option<Self> {
+        Some(Self {
+            months: self.months.checked_neg()?,
+            days: self.days.checked_neg()?,
+            // Exact: a datetime keeps microseconds, and `i64::MIN` and the next share one
+            nanos: self.nanos.saturating_neg(),
+        })
+    }
+
     /// Whether a part of it is negative: a sum with it that does not fit is then taken to be
     /// before the first value, else after the last.
     pub(super) const fn goes_back(&self) -> bool {

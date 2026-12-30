@@ -62,3 +62,10 @@ GQL. The first was closed; of the second all of it is in the WAL. `tests/list_eq
 tables in several runs of rows, as 0.6.4 cut them. `tests/row_group_cuts.rs` continues a copy of it: a checkpoint after a
 few new and deleted rows keeps the runs they do not touch. `write_many_cuts.py` wrote it with the released wheel, run
 in the same way with `grafeo==0.6.4`.
+
+## A constraint 0.6.4 did not check
+
+`0.6.4/constraint-on-a-declared-label.grafeo` holds a graph type that declares `Stop`, a UNIQUE constraint on its name,
+two stops of one name in the default graph and one stop in the graph `plain`, which has no graph type. Neither graph has
+the constraint's index. `tests/constraints_on_declared_labels.rs` opens copies of it.
+`write_constraint_on_a_declared_label.py` wrote it with the released wheel, run in the same way with `grafeo==0.6.4`.

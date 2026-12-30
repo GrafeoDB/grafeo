@@ -572,28 +572,23 @@ fn a_type_two_graph_types_list_applies_in_both() {
     }
 }
 
-/// A named constraint on a listed label follows the type: it holds in the bound graph, and is no
-/// rule in the others.
+/// A named constraint on a listed label is a rule by label: it holds in the bound graph and in the
+/// others, where the type's own rules do not.
 #[test]
-fn a_named_constraint_on_a_listed_label_follows_the_type() {
+fn a_named_constraint_on_a_listed_label_holds_everywhere() {
     let db = GrafeoDB::new_in_memory();
     let session = typed_with(&db, REQUIRED);
     session
         .execute("CREATE CONSTRAINT one_name FOR (p:Person) ON (p.name) UNIQUE")
         .unwrap();
-    for _ in 0..2 {
+    session.execute("INSERT (:Person {age: 'old'})").unwrap();
+    for graph in ["default", "typed"] {
+        session.execute(&format!("USE GRAPH {graph}")).unwrap();
         session
             .execute("INSERT (:Person {name: 'Gus', age: 1})")
-            .unwrap_or_else(|error| panic!("the default graph: {error}"));
+            .unwrap();
+        breaks_a_type(&session, "INSERT (:Person {name: 'Gus', age: 2})", graph);
     }
-    session.execute("USE GRAPH typed").unwrap();
-    session
-        .execute("INSERT (:Person {name: 'Gus', age: 1})")
-        .unwrap();
-    let error = session
-        .execute("INSERT (:Person {name: 'Gus', age: 2})")
-        .expect_err("the constraint, in the bound graph");
-    assert!(error.to_string().contains("GRAFEO-V001"), "{error}");
 }
 
 /// A constraint on a label no graph type lists stays a rule by label, in every graph.
@@ -790,28 +785,22 @@ fn an_unlisted_types_check_reads_every_graph() {
     assert!(error.to_string().contains("GRAFEO-V001"), "{error}");
 }
 
-/// A named constraint on a listed label reads the bound graph only.
+/// A named constraint on a listed label reads every graph, bound or not.
 #[test]
-fn a_constraint_on_a_listed_label_checks_the_bound_graph_only() {
-    let db = GrafeoDB::new_in_memory();
-    let session = typed_with(&db, REQUIRED);
-    for _ in 0..2 {
-        session.execute("INSERT (:Person {name: 'Gus'})").unwrap();
+fn a_constraint_on_a_listed_label_checks_every_graph() {
+    for graph in ["default", "typed"] {
+        let db = GrafeoDB::new_in_memory();
+        let session = typed_with(&db, REQUIRED);
+        session.execute(&format!("USE GRAPH {graph}")).unwrap();
+        for _ in 0..2 {
+            session.execute("INSERT (:Person {name: 'Gus'})").unwrap();
+        }
+        breaks_a_type(
+            &session,
+            "CREATE CONSTRAINT one_name FOR (p:Person) ON (p.name) UNIQUE",
+            graph,
+        );
     }
-    session
-        .execute("CREATE CONSTRAINT one_name FOR (p:Person) ON (p.name) UNIQUE")
-        .unwrap_or_else(|error| panic!("the duplicates are in another graph: {error}"));
-
-    let db = GrafeoDB::new_in_memory();
-    let session = typed_with(&db, REQUIRED);
-    session.execute("USE GRAPH typed").unwrap();
-    for _ in 0..2 {
-        session.execute("INSERT (:Person {name: 'Gus'})").unwrap();
-    }
-    let error = session
-        .execute("CREATE CONSTRAINT one_name FOR (p:Person) ON (p.name) UNIQUE")
-        .expect_err("the duplicates are in the bound graph");
-    assert!(error.to_string().contains("GRAFEO-V001"), "{error}");
 }
 
 /// A rule of each kind after a reopen: a type the graph type declares stays in its graph, an

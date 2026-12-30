@@ -117,6 +117,11 @@ impl PropertyMap {
         }
     }
 
+    /// Puts the entries in key order.
+    pub fn sort(&mut self) {
+        sort_entries(&mut self.entries);
+    }
+
     /// Iterates over `(key, value)` pairs.
     pub fn iter(&self) -> impl Iterator<Item = (&PropertyKey, &Value)> {
         self.entries.iter().map(|(k, v)| (k, v))
@@ -138,6 +143,13 @@ impl PropertyMap {
 #[must_use]
 pub fn map_of_entries(entries: Vec<(PropertyKey, Value)>) -> BTreeMap<PropertyKey, Value> {
     entries.into_iter().collect()
+}
+
+/// Puts `entries` in key order: one function for every caller, so a build holds
+/// this sort once.
+#[inline(never)]
+pub fn sort_entries(entries: &mut [(PropertyKey, Value)]) {
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
 }
 
 impl Default for PropertyMap {
@@ -339,6 +351,17 @@ mod tests {
         let btree = map.to_btree_map();
         assert_eq!(btree.len(), 2);
         assert_eq!(btree[&PropertyKey::new("x")], Value::from(1i64));
+    }
+
+    #[test]
+    fn sort_puts_inline_and_spilled_entries_in_key_order() {
+        for count in [0, 1, 2, 4, 5, 40] {
+            let entry = |i: i64| (PropertyKey::new(format!("k{i:02}")), Value::from(i));
+            let mut map: PropertyMap = (0..count).rev().map(entry).collect();
+            map.sort();
+            let entries: Vec<_> = map.into_iter().collect();
+            assert_eq!(entries, (0..count).map(entry).collect::<Vec<_>>());
+        }
     }
 
     #[test]

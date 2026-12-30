@@ -468,6 +468,8 @@ HJ171|gql eb4494865d An age is no list of edges, so the longer edge of the CALL 
 HJ172|cypher 33d55e0ad8 A path search cannot match a list of edges, so it is an error that names the pattern without the search; 0.6.4 found no path.
 HJ173|gql 812a52198f p is a path and a node of its repeated part: an error (ISO/IEC 39075 16.3); 0.6.4 gave the path.
 HJ174|gql 36b8ec1fd4 p is the list of a repeated part, so it cannot be a path after it: an error; 0.6.4 gave the path.
+HJ175|cypher 2780de85a6 A datetime minus the longest negative duration is about 292 years later; 0.6.4 gave one that much earlier.
+HJ175|gql 3742fa409f As HJ175 in Cypher.
 HJ124|cypher 9785a15dd3 400 years are more than a duration holds (about 292 years), so the difference is an error; 0.6.4 wrapped to a negative one.
 HJ124|gql 9785a15dd3 As HJ124 in Cypher.
 HJ125|cypher aca117760f The day is past the last datetime, so the sum is an error; 0.6.4 wrapped to the year -34949.

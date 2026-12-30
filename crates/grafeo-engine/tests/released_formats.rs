@@ -813,20 +813,34 @@ fn check_constraints(fixture: Fixture, db: &GrafeoDB) {
     assert!(duplicate.contains("UNIQUE"), "{name}: {duplicate}");
     let unnamed = error("INSERT (:Person {email: 'jules@example.org'})");
     assert!(unnamed.contains("NOT NULL"), "{name}: {unnamed}");
-    // A constraint on a label a graph type lists holds in the graphs of that type: `Louvre` is
-    // in `museums`, and in the default graph, which that type does not bind, the name is free. A
-    // 0.5 log did not record the binding, so there `museums` has no type and no such rule.
-    if !fixture.replays_into_a_named_graph() {
-        let louvre = "USE GRAPH museums INSERT (:Museum {name: 'Louvre'})";
-        if fixture.second_session_schema_in_wal() {
-            db.execute(louvre)
-                .unwrap_or_else(|error| panic!("{name}: museums has no type: {error}"));
-        } else {
-            let museum = error(louvre);
-            assert!(museum.contains("UNIQUE"), "{name}: {museum}");
-        }
-        db.execute("INSERT (:Museum {name: 'Rijksmuseum'})")
-            .unwrap_or_else(|error| panic!("{name}: the default graph has no such rule: {error}"));
+    // A constraint on a label a graph type lists holds in every graph: `Louvre` is in `museums`,
+    // a graph of that type, and `Rijksmuseum` in the default graph.
+    let bound = "USE GRAPH museums INSERT (:Museum {name: 'Louvre'})";
+    let elsewhere = "INSERT (:Museum {name: 'Rijksmuseum'})";
+    let refused = |query: &str| {
+        let museum = error(query);
+        assert!(museum.contains("UNIQUE"), "{name}: {museum}");
+    };
+    if fixture.constraint_names().is_empty() {
+        // Without a name a rule looks like one the type declares, so it holds in `museums` only,
+        // until the constraint is made again. Dropped, it leaves the type's own.
+        let run = |query: &str| {
+            (db.execute(query)).unwrap_or_else(|error| panic!("{name}: {query}: {error}"));
+        };
+        let without_the_second =
+            "MATCH (m:Museum {name: 'Rijksmuseum'}) WITH m LIMIT 1 DETACH DELETE m";
+        refused(bound);
+        run(elsewhere);
+        run(without_the_second);
+        run("CREATE CONSTRAINT museum_name FOR (m:Museum) ON (m.name) UNIQUE");
+        refused(bound);
+        refused(elsewhere);
+        run("DROP CONSTRAINT museum_name");
+        refused(bound);
+        run(elsewhere);
+    } else if !fixture.replays_into_a_named_graph() {
+        refused(bound);
+        refused(elsewhere);
     }
     assert_eq!(
         names(db, "SHOW CONSTRAINTS"),

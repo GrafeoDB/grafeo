@@ -231,7 +231,7 @@ dotnet add package Grafeo
 ```yaml
 # pubspec.yaml
 dependencies:
-  grafeo: ^0.6.5
+  grafeo: ^0.6.4
 ```
 
 ## Quick Start

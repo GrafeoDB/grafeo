@@ -241,6 +241,7 @@ Correctness release: many queries that returned wrong rows, or changed the wrong
 - **A `CREATE` cannot read a procedure's column by the name it creates**: `CALL mine() CREATE (n:Q {v: n})` is an error now. `CALL mine() YIELD n AS m CREATE (n:Q {v: m})` does what it did.
 - **`memory_usage()` gives the items of a text or vector index before its first search**: after an open, `item_count` was 0 until a search used the index. The first call counts them, which reads the property of a text index from the file; until the first search the number may be older than the last writes.
 - **Parquet files with extreme date keys load**: `LOAD DATA ... FORMAT PARQUET` stopped with a panic on a map whose key is a date or timestamp far outside the usual years.
+- **An `ORDER BY` after a `WITH` keeps the imports of a `CALL` body**: in GQL and Cypher, `CALL (a) { MATCH (a)-[:R]->(m) WITH m.name AS name ORDER BY m.k LIMIT 1 MATCH (a)-[:S]->(x) DETACH DELETE x ... }` took any node for the last `a`, so it deleted too much; a `RETURN` of `a` there was "Undefined variable". It happened where the sort reads a variable that the `WITH` leaves out.
 
 ### Contributors
 

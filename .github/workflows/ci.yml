@@ -56,6 +56,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Every job that calls cargo names both components of rust-toolchain.toml:
+      # without them the first call adds them to the installed toolchain, which
+      # now and then fails on a conflict over bin/cargo-fmt.
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
@@ -110,6 +113,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -132,6 +137,8 @@ jobs:
           python-version: '3.14'
       - uses: astral-sh/setup-uv@v10.4.2
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -166,6 +173,8 @@ jobs:
         with:
           node-version: '22'
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -195,6 +204,8 @@ jobs:
           go-version: '1.22'
           cache: false
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -221,6 +232,8 @@ jobs:
         with:
           dotnet-version: '10.0'
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -249,6 +262,8 @@ jobs:
         with:
           sdk: stable
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -281,6 +296,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
       - uses: cargo-bins/cargo-binstall@main
       - run: cargo binstall wasm-bindgen-cli@0.2.131 --no-confirm
       - uses: actions/cache@v6
@@ -321,6 +337,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
       - uses: cargo-bins/cargo-binstall@main
       - run: cargo binstall wasm-bindgen-cli@0.2.131 --no-confirm
       - uses: actions/cache@v6
@@ -380,6 +397,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -443,6 +462,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -488,7 +509,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -575,7 +596,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -633,6 +654,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -694,6 +717,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       # Windows on sccache 0.16.0, as in rust-test (os error 206).
       - name: Configure sccache
@@ -791,6 +816,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -892,7 +919,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -950,6 +977,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -987,7 +1016,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -1077,7 +1106,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: llvm-tools-preview
+          components: rustfmt, clippy, llvm-tools-preview
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
@@ -1131,6 +1160,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1203,6 +1234,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1287,6 +1320,8 @@ jobs:
       - name: Install Rust toolchain
         if: steps.gate.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         if: steps.gate.outputs.run == 'true'
@@ -1391,6 +1426,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1440,6 +1477,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1499,6 +1538,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1564,6 +1605,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1623,7 +1666,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Install wasm-bindgen-cli
         uses: cargo-bins/cargo-binstall@main
@@ -1711,6 +1754,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1779,6 +1824,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1870,6 +1917,8 @@ jobs:
           python-version: '3.14'
       - uses: astral-sh/setup-uv@v10.4.2
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |

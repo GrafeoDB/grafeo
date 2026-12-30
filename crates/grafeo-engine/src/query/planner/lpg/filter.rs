@@ -660,6 +660,14 @@ impl super::Planner {
             taken,
             kept,
         } = conditions;
+        // A condition of which the search takes the guard alone still reads the path
+        let mut read = Vec::new();
+        for condition in &kept {
+            super::project::collect_vars(condition, &mut read);
+        }
+        if read.iter().any(|name| name == path) {
+            self.paths_of_conditions.borrow_mut().remove(path);
+        }
         self.pending_edge_conditions
             .borrow_mut()
             .extend(
@@ -667,7 +675,7 @@ impl super::Planner {
                     .into_iter()
                     .map(|(hop, predicate)| PendingEdgeCondition {
                         path: path.to_string(),
-                        hops: vec![hop],
+                        hop,
                         predicate,
                     }),
             );
@@ -693,6 +701,18 @@ impl super::Planner {
             )));
         }
         planned
+    }
+
+    /// [`check_names_beside_calls`](Self::check_names_beside_calls) for a planned filter with the
+    /// columns `row`: it also knows the path of the expand below it, which has no column when the
+    /// search took all that read it.
+    #[inline(never)]
+    pub(super) fn check_filter_names(&self, filter: &FilterOp, row: &[String]) -> Result<()> {
+        match path_below(filter) {
+            Some((_, path)) if self.names_beside_calls.borrow().is_some() => self
+                .check_names_beside_calls(&filter.predicate, &[row, &[path.to_string()]].concat()),
+            _ => self.check_names_beside_calls(&filter.predicate, row),
+        }
     }
 
     /// Plans a filter whose predicate has `EXISTS` or `COUNT` subqueries that

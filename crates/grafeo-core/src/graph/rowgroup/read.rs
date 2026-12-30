@@ -1893,6 +1893,16 @@ impl GraphStore for RowGroupStore {
         })
     }
 
+    fn edge_ends(&self, id: EdgeId, view: ReadView) -> Result<Option<(NodeId, NodeId)>> {
+        self.read_with(|inner| {
+            let Some((group, row)) = inner.edge_seen(id.as_u64(), Read::view(view))? else {
+                return Ok(None);
+            };
+            let (start, end, _) = group.ends(row)?;
+            Ok(Some((NodeId::new(start), NodeId::new(end))))
+        })
+    }
+
     fn node_property_batch(
         &self,
         ids: &[NodeId],

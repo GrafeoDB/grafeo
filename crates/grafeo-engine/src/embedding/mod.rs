@@ -6,13 +6,16 @@
 //! # Example
 //!
 //! ```no_run
-//! use grafeo_engine::embedding::{EmbeddingModel, OnnxEmbeddingModel};
+//! use grafeo_engine::embedding::{
+//!     EmbeddingModel, EmbeddingOptions, OnnxEmbeddingModel, Pooling,
+//! };
 //!
 //! # fn main() -> grafeo_common::utils::error::Result<()> {
-//! let model = OnnxEmbeddingModel::from_files(
+//! let model = OnnxEmbeddingModel::from_files_with_options(
 //!     "all-MiniLM-L6-v2",
 //!     "model.onnx",
 //!     "tokenizer.json",
+//!     EmbeddingOptions::new().with_pooling(Pooling::Mean).with_normalize(true),
 //! )?;
 //! let vectors = model.embed(&["Hello world", "Graph databases"])?;
 //! assert_eq!(vectors.len(), 2);
@@ -26,7 +29,7 @@ mod config;
 mod download;
 mod onnx;
 
-pub use config::{EmbeddingModelConfig, EmbeddingOptions};
+pub use config::{EmbeddingModelConfig, EmbeddingOptions, Pooling};
 pub use onnx::OnnxEmbeddingModel;
 
 use grafeo_common::utils::error::Result;

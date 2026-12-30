@@ -1827,6 +1827,10 @@ impl JsGrafeoDB {
     /// Register an ONNX embedding model for text-to-vector conversion.
     ///
     /// Once registered, use embedText() and vectorSearchText() with the model name.
+    ///
+    /// `pooling` is 'mean' or 'cls', as the model's card says: how the vectors of the tokens
+    /// become the vector of the text. A model that gives one per token needs it. `normalize`
+    /// scales each vector to length 1 (default: false).
     #[napi(js_name = "registerEmbeddingModel")]
     pub async fn register_embedding_model(
         &self,
@@ -1834,19 +1838,29 @@ impl JsGrafeoDB {
         model_path: String,
         tokenizer_path: String,
         batch_size: Option<u32>,
+        pooling: Option<String>,
+        normalize: Option<bool>,
     ) -> Result<()> {
+        use grafeo_engine::embedding::{EmbeddingOptions, OnnxEmbeddingModel};
+
         let db = self.inner.share()?;
+        let mut options = EmbeddingOptions::new();
+        options.batch_size = batch_size.map_or(options.batch_size, |size| size as usize);
+        options.pooling = pooling
+            .map(|name| name.parse())
+            .transpose()
+            .map_err(NodeGrafeoError::from)
+            .map_err(napi::Error::from)?;
+        options.normalize = normalize;
         tokio::task::spawn_blocking(move || {
-            let mut model = grafeo_engine::embedding::OnnxEmbeddingModel::from_files(
+            let model = OnnxEmbeddingModel::from_files_with_options(
                 &name,
                 &model_path,
                 &tokenizer_path,
+                options,
             )
             .map_err(NodeGrafeoError::from)
             .map_err(napi::Error::from)?;
-            if let Some(bs) = batch_size {
-                model = model.with_batch_size(bs as usize);
-            }
             let db = db.read()?;
             db.register_embedding_model(&name, std::sync::Arc::new(model));
             Ok(())

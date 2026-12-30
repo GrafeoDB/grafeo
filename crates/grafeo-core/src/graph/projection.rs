@@ -1177,6 +1177,28 @@ mod tests {
 
     // 2. get_node_versioned and get_edge_versioned
 
+    /// The ends of an edge are those of the edge the projection gives, none for one it hides.
+    #[test]
+    fn the_ends_of_a_hidden_edge_are_hidden() {
+        let (store, _, edges) = setup_social_graph_with_ids();
+        for spec in [
+            ProjectionSpec::new().with_edge_types(["KNOWS"]),
+            ProjectionSpec::new().with_node_labels(["Person"]),
+        ] {
+            let proj = GraphProjection::new(store.clone(), spec);
+            let mut hidden = 0;
+            for &id in &edges {
+                let edge = proj.edge(id, ReadView::latest()).unwrap();
+                hidden += usize::from(edge.is_none());
+                assert_eq!(
+                    proj.edge_ends(id, ReadView::latest()).unwrap(),
+                    edge.map(|edge| (edge.src, edge.dst))
+                );
+            }
+            assert!(hidden > 0 && hidden < edges.len(), "{hidden}");
+        }
+    }
+
     #[test]
     fn a_transaction_view_of_a_node_respects_the_filter() {
         let (store, nodes, _) = setup_social_graph_with_ids();

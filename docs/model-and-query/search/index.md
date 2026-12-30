@@ -169,16 +169,37 @@ results = db.hybrid_search(
 
 ## Built-in Embeddings
 
-Generate embeddings in-process with ONNX Runtime (requires the `embed` feature):
+Generate embeddings in-process with ONNX Runtime. This needs a build with the `embed` feature, which no published
+package has, and the ONNX Runtime library (1.24 or later): set `ORT_DYLIB_PATH` to it, or put it where the system finds
+its libraries.
 
-```python
-from grafeo import load_embedding_model, EmbeddingModelConfig
+In Rust, a preset is downloaded from the Hugging Face Hub on first use:
 
-model = load_embedding_model(EmbeddingModelConfig.MiniLM_L6_v2)
-vectors = model.embed(["graph databases are fast", "hello world"])
+```rust
+use grafeo_engine::{GrafeoDB, embedding::EmbeddingModelConfig};
+
+let db = GrafeoDB::new_in_memory();
+db.load_embedding_model(EmbeddingModelConfig::MiniLmL6v2)?;
+let vectors = db.embed_text("all-MiniLM-L6-v2", &["graph databases are fast", "hello world"])?;
 ```
 
-Three presets are available: MiniLM-L6-v2 (22M params), MiniLM-L12-v2 (33M) and BGE-small-en-v1.5 (33M). Models are auto-downloaded from HuggingFace Hub on first use.
+| Preset | Dimensions | Download | A text is cut after |
+| --- | --- | --- | --- |
+| `MiniLmL6v2` | 384 | 90 MB | 256 tokens |
+| `MiniLmL12v2` | 384 | 133 MB | 128 tokens |
+| `BgeSmallEnV15` | 384 | 133 MB | 512 tokens |
+
+In Python and Node.js, register the files of a model:
+
+```python
+db.register_embedding_model(
+    "minilm", "model.onnx", "tokenizer.json", pooling="mean", normalize=True
+)
+vectors = db.embed_text("minilm", ["graph databases are fast", "hello world"])
+```
+
+A model that gives one vector per token needs `pooling`, `"mean"` or `"cls"`: its model card says which. A text is cut
+where the model's `tokenizer.json` says.
 
 ## Documentation
 

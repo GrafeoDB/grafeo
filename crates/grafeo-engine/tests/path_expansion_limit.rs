@@ -82,6 +82,25 @@ fn a_search_runs_at_its_exact_count_and_fails_one_below() {
             5 + 5,
             5,
         ),
+        (
+            // Conditions on each edge are checked as the search goes: they need no path
+            "a condition on each edge copies nothing",
+            "MATCH (s:Star) (()-[e:E WHERE id(e) >= 0]->()){1,2} (t) RETURN t.n AS n",
+            5,
+            5,
+        ),
+        (
+            "nor do labels in a repeated part",
+            "MATCH ((:Star)-[:E]->(:Leaf)){1,2} RETURN 1 AS one",
+            5,
+            5,
+        ),
+        (
+            "a path that is read beside its conditions is copied",
+            "MATCH p = ((:Star)-[:E]->(:Leaf)){1,2} RETURN length(p) AS l",
+            5 + 5 * 3,
+            5,
+        ),
     ] {
         let result = limited(expansions).execute(query);
         assert_eq!(

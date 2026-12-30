@@ -451,6 +451,19 @@ pub trait GraphStore: Send + Sync {
         Ok(self.edge(id, view)?.map(|edge| edge.edge_type))
     }
 
+    /// The start and the end node of edge `id` as `view` sees the edge, `None`
+    /// when the view does not see it.
+    ///
+    /// A store that can give them without the edge's properties overrides
+    /// this; it then sees exactly the edges [`edge`](Self::edge) sees.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a read the store cannot do.
+    fn edge_ends(&self, id: EdgeId, view: ReadView) -> Result<Option<(NodeId, NodeId)>> {
+        Ok(self.edge(id, view)?.map(|edge| (edge.src, edge.dst)))
+    }
+
     // --- Batch reads ---
 
     /// The value of `key` of each node of `ids` as `view` sees it, in their

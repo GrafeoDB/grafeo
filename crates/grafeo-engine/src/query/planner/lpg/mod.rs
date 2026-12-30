@@ -437,6 +437,9 @@ pub struct Planner {
     /// `None` with the search turned off, which only tests do.
     reachability_expands:
         std::cell::RefCell<Option<Vec<(usize, (reachability::ReachabilityMode, usize))>>>,
+    /// The paths of the plan being planned that only conditions on their edges read, with how
+    /// many there are (see [`LogicalPlan::paths_of_conditions`]).
+    paths_of_conditions: std::cell::RefCell<std::collections::HashMap<String, usize>>,
     /// The bytes one path search may hold: a variable-length expand from
     /// one input row, or a shortest-path search for one (see
     /// [`Self::with_path_search_budget`]).
@@ -509,6 +512,7 @@ impl Planner {
             read_only: false,
             limit_hint: std::cell::Cell::new(None),
             reachability_expands: std::cell::RefCell::new(Some(Vec::new())),
+            paths_of_conditions: std::cell::RefCell::default(),
             path_search_budget: grafeo_core::execution::operators::DEFAULT_PATH_SEARCH_BUDGET,
             path_expansions: Arc::default(),
             #[cfg(stored_procedures)]
@@ -598,6 +602,7 @@ impl Planner {
             read_only: false,
             limit_hint: std::cell::Cell::new(None),
             reachability_expands: std::cell::RefCell::new(Some(Vec::new())),
+            paths_of_conditions: std::cell::RefCell::default(),
             path_search_budget: grafeo_core::execution::operators::DEFAULT_PATH_SEARCH_BUDGET,
             path_expansions: Arc::default(),
             #[cfg(stored_procedures)]
@@ -1311,6 +1316,7 @@ impl Planner {
         let _warnings = grafeo_core::execution::warnings::enter(warnings);
         self.take_names(logical_plan);
         self.no_rows_first.set(logical_plan.no_rows_first);
+        (self.paths_of_conditions).replace(logical_plan.paths_of_conditions.clone());
         self.find_reachability_expands(&logical_plan.root);
         let (operator, columns) = self.plan_operator(&logical_plan.root)?;
         let operator = self.shuffled_root(logical_plan, operator);
@@ -1341,6 +1347,7 @@ impl Planner {
         self.take_names(logical_plan);
         self.take_results(logical_plan);
         self.no_rows_first.set(logical_plan.no_rows_first);
+        (self.paths_of_conditions).replace(logical_plan.paths_of_conditions.clone());
         self.find_reachability_expands(&logical_plan.root);
 
         let result = self.plan_operator(&logical_plan.root);
@@ -1519,7 +1526,7 @@ impl Planner {
             LogicalOperator::Return(ret) => self.plan_return(ret),
             LogicalOperator::Filter(filter) => {
                 let (operator, row) = self.plan_filter(filter)?;
-                self.check_names_beside_calls(&filter.predicate, &row)?;
+                self.check_filter_names(filter, &row)?;
                 Ok((operator, row))
             }
             LogicalOperator::Project(project) => self.plan_project(project),

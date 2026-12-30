@@ -380,7 +380,7 @@ fn output(
 }
 
 /// Whether `expr` is a function of the row that reads only `names`.
-fn reads_only(expr: &LogicalExpression, names: &HashSet<String>) -> bool {
+pub(crate) fn reads_only(expr: &LogicalExpression, names: &HashSet<String>) -> bool {
     let mut reads = HashSet::new();
     row_reads(expr, &mut reads) && reads.is_subset(names)
 }

@@ -16,8 +16,9 @@ use crate::query::limits::{
     operator_expressions_mut,
 };
 use crate::query::plan::{
-    ApplyOp, DistinctColumns, DistinctOp, LogicalExpression, LogicalOperator, ParameterScanOp,
-    ProjectOp, ReturnItem, collect_expression_variables, has_subquery,
+    ApplyOp, BuiltinFunction, Callee, DistinctColumns, DistinctOp, LogicalExpression,
+    LogicalOperator, ParameterScanOp, ProjectOp, ReturnItem, collect_expression_variables,
+    has_subquery,
 };
 
 /// `root` without the lists, the edge variables of repeated edges and the names of paths that
@@ -103,6 +104,51 @@ fn holds_lists(root: &LogicalOperator) -> bool {
     found
 }
 
+/// The paths of repeated edges in the plan `root` that only conditions on each edge read
+/// (`all(e IN edges(p) WHERE ...)`), with how many there are. An expand that checks them all as it
+/// searches needs no columns for its path.
+pub(super) fn paths_of_conditions(root: &LogicalOperator) -> HashMap<String, usize> {
+    let mut checks: HashMap<&str, usize> = HashMap::new();
+    walk(Node::Operator(root), true, &mut |node, _| {
+        if let Node::Expression(LogicalExpression::ListPredicate { list_expr, .. }) = node
+            && let LogicalExpression::FunctionCall { callee, args, .. } = &**list_expr
+            && *callee == Callee::Builtin(BuiltinFunction::Edges)
+            && let [LogicalExpression::Variable(path)] = args.as_slice()
+        {
+            *checks.entry(path).or_default() += 1;
+        }
+        true
+    });
+    // Most plans have none, and their names need no count
+    if checks.is_empty() {
+        return HashMap::new();
+    }
+    let mut spelled: HashMap<&str, usize> = HashMap::new();
+    let mut paths = HashSet::new();
+    let mut known = true;
+    walk(Node::Operator(root), true, &mut |node, all_read| {
+        let mut spell = |name| *spelled.entry(name).or_default() += 1;
+        known &= match node {
+            Node::Operator(op) => {
+                if let LogicalOperator::Expand(expand) = op
+                    && !all_read
+                {
+                    paths.extend(expand.path_alias.as_deref());
+                }
+                names_of(op, &mut spell)
+            }
+            Node::Expression(expression) => names_in(expression, &mut spell),
+        };
+        known
+    });
+    (checks.into_iter())
+        .filter(|(path, count)| {
+            known && paths.contains(path) && spelled.get(path) == Some(&(1 + count))
+        })
+        .map(|(path, count)| (path.to_string(), count))
+        .collect()
+}
+
 /// The names of a plan that nothing reads.
 #[derive(Default)]
 struct Unread {
@@ -121,9 +167,11 @@ impl Unread {
     /// Those of the plan `root`, `None` without one, or when an operator in it is not known here.
     fn in_plan(root: &LogicalOperator) -> Option<Self> {
         let mut spelled: HashMap<&str, usize> = HashMap::new();
-        // How often a name is spelled without reading a list: by the operators that make it, or
-        // pass it on, where nothing reads all columns, and by conditions that bind it themselves
+        // How often a name is spelled without reading a list or an edge: by the operators that
+        // make it, or pass it on, where nothing reads all columns ...
         let mut own: HashMap<&str, usize> = HashMap::new();
+        // ... and by conditions that bind it themselves
+        let mut bound_there: HashMap<&str, usize> = HashMap::new();
         let mut made = HashSet::new();
         let mut edges = HashSet::new();
         let mut paths = HashSet::new();
@@ -159,7 +207,7 @@ impl Unread {
                                     };
                                     names_in(inner, &mut |name| {
                                         if bound.contains(name) {
-                                            *own.entry(name).or_default() += 1;
+                                            *bound_there.entry(name).or_default() += 1;
                                         }
                                     })
                                 },
@@ -183,17 +231,21 @@ impl Unread {
         if !known {
             return None;
         }
+        let bound_there = |name: &str| bound_there.get(name).copied().unwrap_or_default();
         let once = |names: HashSet<&str>| -> HashSet<String> {
             names
                 .into_iter()
-                .filter(|name| spelled.get(name) == Some(&1))
+                .filter(|name| spelled.get(name) == Some(&(1 + bound_there(name))))
                 .map(str::to_string)
                 .collect()
         };
         let unread = Self {
             lists: own
                 .iter()
-                .filter(|(name, count)| made.contains(*name) && spelled.get(*name) == Some(*count))
+                .filter(|(name, count)| {
+                    made.contains(*name)
+                        && spelled.get(*name) == Some(&(*count + bound_there(name)))
+                })
                 .map(|(name, _)| (*name).to_string())
                 .collect(),
             edges: once(edges),

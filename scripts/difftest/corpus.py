@@ -5311,4 +5311,10 @@ case("HJ168", "MATCH (p:Person) CALL grafeo.labels() WITH DISTINCT p WHERE COUNT
 case("HJ169", "CALL grafeo.labels() YIELD label AS l MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(label) } RETURN DISTINCT p.name AS n")
 case("HJ170", "CALL grafeo.labels() MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) } RETURN DISTINCT p.name AS n")
 
+# Two conditions on the edges of one path, one of which calls its edge as the row calls a node
+# (0.6.5; the other one read the edge for the node). HJ178 names the edges apart
+case("HJ176", "MATCH (f:Person) MATCH p = (f)-[:KNOWS*1..2]->(t) WHERE all(e IN edges(p) WHERE e.since > f.age) AND all(f IN edges(p) WHERE f.w > 0) RETURN f.name AS n, count(*) AS c ORDER BY n")
+case("HJ177", "MATCH (f:Person) MATCH p = (f)-[:KNOWS*1..2]->(t) WHERE all(f IN edges(p) WHERE f.w > 0) AND all(e IN edges(p) WHERE f.age IS NULL) RETURN f.name AS n, count(*) AS c ORDER BY n")
+case("HJ178", "MATCH (f:Person) MATCH p = (f)-[:KNOWS*1..2]->(t) WHERE all(e IN edges(p) WHERE e.since > f.age) AND all(g IN edges(p) WHERE g.w > 0) RETURN f.name AS n, count(*) AS c ORDER BY n")
+
 # fmt: on

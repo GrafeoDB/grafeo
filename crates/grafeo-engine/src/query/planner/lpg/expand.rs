@@ -1,27 +1,48 @@
 //! Relationship expansion planning.
 
 use grafeo_common::types::Value;
-use grafeo_core::execution::operators::{IntersectExpandOperator, IntersectSide, SeekKey};
+use grafeo_core::execution::DataChunk;
+use grafeo_core::execution::operators::{
+    IntersectExpandOperator, IntersectSide, OperatorError, Predicate, SeekKey,
+};
 
-use super::reachability::ReachabilityMode;
+use super::reachability::{ReachabilityMode, reads_only};
 use super::seek::constant_seek;
 use super::{
-    Arc, Direction, Error, ExecutionPathMode, ExpandDirection, ExpandOp, ExpandOperator, FilterOp,
-    GraphStore, LogicalExpression, LogicalOperator, Operator, PathMode, Result,
-    VariableLengthExpandOperator,
+    Arc, Direction, Error, ExecutionPathMode, ExpandDirection, ExpandOp, ExpandOperator,
+    ExpressionPredicate, FilterOp, GraphStore, LogicalExpression, LogicalOperator, Operator,
+    PathMode, Result, VariableLengthExpandOperator,
 };
 use crate::query::plan::PushdownHint;
 
 /// A condition on every edge of the path a variable-length expand binds: the
-/// edge is `hops` (each of them names it), the predicate may read the input
-/// row's columns too.
+/// edge is `hop`, the predicate may read the input row's columns too.
 pub(crate) struct PendingEdgeCondition {
     /// The path variable of the expand that checks it.
     pub(crate) path: String,
-    /// The names the predicate reads the candidate edge as.
-    pub(crate) hops: Vec<String>,
+    /// The name the predicate reads the candidate edge as.
+    pub(crate) hop: String,
     /// The condition.
     pub(crate) predicate: LogicalExpression,
+}
+
+/// The conditions on an edge of a path, all of which it has to meet. Each has names of its own:
+/// one may call its edge as another one calls a column of the row.
+struct EveryCondition(Vec<ExpressionPredicate>);
+
+impl Predicate for EveryCondition {
+    /// As `AND` does it: only a false one ends the search for an error.
+    fn evaluate(&self, row: &DataChunk, index: usize) -> std::result::Result<bool, OperatorError> {
+        let mut holds = true;
+        for condition in &self.0 {
+            match condition.eval_at(row, index)? {
+                Some(Value::Bool(true)) => {}
+                Some(Value::Bool(false)) => return Ok(false),
+                _ => holds = false,
+            }
+        }
+        Ok(holds)
+    }
 }
 
 /// What a filter knows of the target of the expand below it (see
@@ -224,7 +245,8 @@ impl super::Planner {
 
         // Use VariableLengthExpandOperator when multi-hop OR when a named path
         // needs path detail columns (length, nodes, edges)
-        let needs_path_details = expand.path_alias.is_some();
+        let path = expand.path_alias.as_ref();
+        let mut path_columns = path;
         // A named edge variable of a variable-length pattern binds the list of
         // the path's edges. The variable a translator adds for an anonymous
         // edge with a property map gets one too: that map is checked over
@@ -233,7 +255,7 @@ impl super::Planner {
         // null for the path without one.
         let binds_edge_list = !expand.binds_one_edge() && expand.edge_variable.is_some();
 
-        let operator: Box<dyn Operator> = if is_variable_length || needs_path_details {
+        let operator: Box<dyn Operator> = if is_variable_length || path.is_some() {
             // Use VariableLengthExpandOperator for multi-hop paths or named paths
             let min_hops = if is_variable_length {
                 expand.min_hops
@@ -251,12 +273,12 @@ impl super::Planner {
             };
             // The conditions a filter over this expand handed over: checked
             // on each candidate edge, with the input row's columns
-            let conditions: Vec<PendingEdgeCondition> = match &expand.path_alias {
+            let conditions: Vec<PendingEdgeCondition> = match path {
                 Some(path) => {
                     let mut pending = self.pending_edge_conditions.borrow_mut();
                     let (taken, kept) = std::mem::take(&mut *pending)
                         .into_iter()
-                        .partition(|condition| &condition.path == path);
+                        .partition(|condition| condition.path == *path);
                     *pending = kept;
                     taken
                 }
@@ -297,8 +319,14 @@ impl super::Planner {
             .with_memory_budget(self.path_search_budget)
             .with_path_expansions(self.path_expansions());
 
+            // The conditions checked on the edges were all that read the path
+            if let Some(path) = path
+                && self.paths_of_conditions.borrow().get(path) == Some(&conditions.len())
+            {
+                path_columns = None;
+            }
             // If a path alias is set, enable path length and detail output
-            if needs_path_details {
+            if path_columns.is_some() {
                 expand_op = expand_op
                     .with_path_length_output()
                     .with_path_detail_output();
@@ -307,28 +335,39 @@ impl super::Planner {
                 expand_op = expand_op.with_edge_list_output();
             }
             if !conditions.is_empty() {
-                let mut variable_columns: std::collections::HashMap<String, usize> = input_columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| (name.clone(), i))
-                    .collect();
                 let mut predicates = Vec::with_capacity(conditions.len());
+                // Over one edge, and where a node is searched once, hardly any walk meets an edge again.
+                // An edge changes while the plan runs when its statement writes, or when it is a
+                // stream left open in a transaction that goes on writing
+                let mut of_the_edge = expand.max_hops != Some(1)
+                    && reachability != Some(ReachabilityMode::AcrossInputRows)
+                    && self.statement_writes.get().is_some_and(|w| !w.writes)
+                    && !(self.delivery == super::Delivery::Streamed
+                        && self.read_view().transaction.is_some());
                 for condition in conditions {
-                    for hop in condition.hops {
-                        variable_columns.insert(hop, input_columns.len());
-                    }
-                    predicates.push(condition.predicate);
+                    of_the_edge &= reads_only(
+                        &condition.predicate,
+                        &std::collections::HashSet::from([condition.hop.clone()]),
+                    );
+                    let mut variable_columns: std::collections::HashMap<String, usize> =
+                        input_columns
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| (name.clone(), i))
+                            .collect();
+                    variable_columns.insert(condition.hop, input_columns.len());
+                    predicates.push(
+                        ExpressionPredicate::new(
+                            self.convert_predicate(&condition.predicate)?,
+                            variable_columns,
+                            Arc::clone(&self.store),
+                            self.read_view(),
+                        )
+                        .with_session_context(self.session_context.clone()),
+                    );
                 }
-                let predicate =
-                    LogicalExpression::conjunction(predicates).expect("at least one condition");
-                let predicate = grafeo_core::execution::operators::ExpressionPredicate::new(
-                    self.convert_predicate(&predicate)?,
-                    variable_columns,
-                    Arc::clone(&self.store),
-                    self.read_view(),
-                )
-                .with_session_context(self.session_context.clone());
-                expand_op = expand_op.with_edge_condition(Box::new(predicate));
+                expand_op = expand_op
+                    .with_edge_condition(Box::new(EveryCondition(predicates)), of_the_edge);
             }
             match reachability {
                 Some(ReachabilityMode::PerInputRow) => {
@@ -389,7 +428,7 @@ impl super::Planner {
         columns.push(expand.to_variable.clone());
 
         // If a path alias is set, add columns for path length, nodes, edges, and the path itself
-        if let Some(ref path_alias) = expand.path_alias {
+        if let Some(path_alias) = path_columns {
             let length_col = format!("_path_length_{}", path_alias);
             let nodes_col = format!("_path_nodes_{}", path_alias);
             let edges_col = format!("_path_edges_{}", path_alias);

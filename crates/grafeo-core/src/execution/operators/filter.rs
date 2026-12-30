@@ -1853,6 +1853,18 @@ impl ExpressionPredicate {
         self.resolve_edge(self.edge_id_of(expr, chunk, row)?)
     }
 
+    /// The start and the end node of the edge [`edge_of`](Self::edge_of) finds,
+    /// without building the edge.
+    fn edge_ends_of(
+        &self,
+        expr: &FilterExpression,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<(NodeId, NodeId)> {
+        let id = self.edge_id_of(expr, chunk, row)?;
+        self.seen(self.store.edge_ends(id, self.view), None)
+    }
+
     /// The ID of the edge [`edge_of`](Self::edge_of) finds, without
     /// building the edge.
     fn edge_id_of(&self, expr: &FilterExpression, chunk: &DataChunk, row: usize) -> Option<EdgeId> {
@@ -3224,19 +3236,16 @@ impl ExpressionPredicate {
             // startNode(edge) and endNode(edge): the edge's source and
             // destination node, as the node's ID in a node column (RETURN
             // gives the node, and a property read reads the node's).
-            BuiltinFunction::StartNode => {
+            BuiltinFunction::StartNode | BuiltinFunction::EndNode => {
                 if args.len() != 1 {
                     return None;
                 }
-                let edge = self.edge_of(&args[0], chunk, row)?;
-                Some(Value::NodeRef(edge.src))
-            }
-            BuiltinFunction::EndNode => {
-                if args.len() != 1 {
-                    return None;
-                }
-                let edge = self.edge_of(&args[0], chunk, row)?;
-                Some(Value::NodeRef(edge.dst))
+                let (start, end) = self.edge_ends_of(&args[0], chunk, row)?;
+                Some(Value::NodeRef(if function == BuiltinFunction::StartNode {
+                    start
+                } else {
+                    end
+                }))
             }
             BuiltinFunction::PropertyExists => {
                 // property_exists(entity, key) - checks if a property key exists on an entity
@@ -3281,11 +3290,11 @@ impl ExpressionPredicate {
                     return None;
                 }
                 let node_id = self.node_id_of(&args[0], chunk, row)?;
-                let edge = self.edge_of(&args[1], chunk, row)?;
+                let (start, end) = self.edge_ends_of(&args[1], chunk, row)?;
                 let end = if function == BuiltinFunction::IsSource {
-                    edge.src
+                    start
                 } else {
-                    edge.dst
+                    end
                 };
                 Some(Value::Bool(end == node_id))
             }

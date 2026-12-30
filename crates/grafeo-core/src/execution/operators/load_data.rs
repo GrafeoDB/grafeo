@@ -1478,5 +1478,41 @@ mod tests {
             arrivals.insert(PropertyKey::from("Berlin"), timestamp(5));
             assert_eq!(get("arrivals"), Value::Map(Arc::new(arrivals)));
         }
+
+        /// The parquet crate writes such a key as text; 60.2 panicked on it.
+        #[test]
+        fn a_map_key_far_outside_the_usual_years_loads() {
+            let map = |name: &str, key: &str| {
+                format!(
+                    "REQUIRED group {name} (MAP) {{
+                        REPEATED group key_value {{
+                            REQUIRED {key};
+                            REQUIRED INT64 value;
+                        }}
+                    }}"
+                )
+            };
+            let days = map("days", "INT32 key (DATE)");
+            let stamps = map("stamps", "INT64 key (TIMESTAMP(MILLIS,true))");
+            let entry = || (Some(vec![1]), Some(vec![0]));
+            let value = |of| column::<Int64Type>(vec![of], entry().0, entry().1);
+            let file = write_columns(
+                &format!("message far {{ {days} {stamps} }}"),
+                vec![
+                    column::<Int32Type>(vec![800_000_000], entry().0, entry().1),
+                    value(1),
+                    column::<Int64Type>(vec![i64::MAX], entry().0, entry().1),
+                    value(2),
+                ],
+            );
+            let rows = load_rows(&file);
+            for (name, expected) in [("days", 1), ("stamps", 2)] {
+                let Some(Value::Map(map)) = rows[0].get(&PropertyKey::from(name)) else {
+                    panic!("{name}: {rows:?}");
+                };
+                let values: Vec<_> = map.values().cloned().collect();
+                assert_eq!(values, [Value::Int64(expected)], "{name}");
+            }
+        }
     }
 }

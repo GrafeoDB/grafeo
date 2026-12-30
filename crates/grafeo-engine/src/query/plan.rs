@@ -192,6 +192,10 @@ pub struct LogicalPlan {
     /// planner then decides for each write. It follows from the plan alone, so
     /// it holds as long as the plan does.
     pub(crate) no_rows_first: bool,
+    /// The paths that only conditions on their edges read, with how many there
+    /// are, as the optimizer found them (see `paths_of_conditions` there). A
+    /// plan that nobody optimized has none, and keeps the columns of its paths.
+    pub(crate) paths_of_conditions: HashMap<String, usize>,
     /// The words of the statement that start with `_`, as the names the
     /// engine makes up do: a `*` stands for a column of such a name only when
     /// the statement writes it (set by the GQL and Cypher translators, see
@@ -212,6 +216,7 @@ impl LogicalPlan {
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
             no_rows_first: false,
+            paths_of_conditions: HashMap::new(),
             written_names: BTreeSet::new(),
         }
     }
@@ -228,6 +233,7 @@ impl LogicalPlan {
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
             no_rows_first: false,
+            paths_of_conditions: HashMap::new(),
             written_names: BTreeSet::new(),
         }
     }
@@ -248,10 +254,14 @@ impl LogicalPlan {
             .iter()
             .map(|name| std::mem::size_of::<String>() + name.capacity())
             .fold(0, usize::saturating_add);
+        let paths = (self.paths_of_conditions.keys())
+            .map(|name| std::mem::size_of::<(String, usize)>() + name.capacity())
+            .fold(0, usize::saturating_add);
         std::mem::size_of::<Self>()
             .saturating_add(operator_heap_bytes(&self.root))
             .saturating_add(params)
             .saturating_add(written)
+            .saturating_add(paths)
             .saturating_add(self.graph.as_ref().map_or(0, String::capacity))
     }
 
@@ -274,6 +284,7 @@ impl LogicalPlan {
             count_clauses: CountClauses::SkipLimit,
             warnings: grafeo_common::utils::warning::WarningSet::EMPTY,
             no_rows_first: false,
+            paths_of_conditions: HashMap::new(),
             written_names: BTreeSet::new(),
         }
     }

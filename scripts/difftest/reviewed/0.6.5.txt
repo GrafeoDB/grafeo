@@ -470,6 +470,10 @@ HJ173|gql 812a52198f p is a path and a node of its repeated part: an error (ISO/
 HJ174|gql 36b8ec1fd4 p is the list of a repeated part, so it cannot be a path after it: an error; 0.6.4 gave the path.
 HJ175|cypher 2780de85a6 A datetime minus the longest negative duration is about 292 years later; 0.6.4 gave one that much earlier.
 HJ175|gql 3742fa409f As HJ175 in Cypher.
+HJ176|cypher 099817c7ea Each condition on the edges of a path reads its own names, so f.age is the age of the person; 0.6.4 read it from the edge that the other condition calls f and found no path.
+HJ176|gql 099817c7ea As HJ176 in Cypher.
+HJ177|cypher c71d94d8ec Everyone has an age, so nobody is found; 0.6.4 looked for the age on the edge and found everyone with a path.
+HJ177|gql c71d94d8ec As HJ177 in Cypher.
 HJ124|cypher 9785a15dd3 400 years are more than a duration holds (about 292 years), so the difference is an error; 0.6.4 wrapped to a negative one.
 HJ124|gql 9785a15dd3 As HJ124 in Cypher.
 HJ125|cypher aca117760f The day is past the last datetime, so the sum is an error; 0.6.4 wrapped to the year -34949.

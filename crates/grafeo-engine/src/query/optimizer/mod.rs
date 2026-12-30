@@ -579,9 +579,17 @@ impl Optimizer {
             root = kinds_guards::drop_idle_guards(root);
         }
 
-        // Last, as the passes above move what a write reads.
+        // Last, as the passes above move what a write and a condition read.
         let no_rows_first =
             super::planner::lpg::after_write::writes_without_their_rows_first(&root);
+        #[cfg(feature = "gql")]
+        let paths_of_conditions = if over_triples {
+            HashMap::new()
+        } else {
+            unread_lists::paths_of_conditions(&root)
+        };
+        #[cfg(not(feature = "gql"))]
+        let paths_of_conditions = HashMap::new();
 
         Ok(LogicalPlan {
             root,
@@ -593,6 +601,7 @@ impl Optimizer {
             count_clauses: plan.count_clauses,
             warnings: plan.warnings,
             no_rows_first,
+            paths_of_conditions,
             written_names: plan.written_names,
         })
     }

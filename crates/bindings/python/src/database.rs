@@ -2823,33 +2823,49 @@ impl PyGrafeoDB {
     ///     name: Model name for later reference (e.g., "minilm")
     ///     model_path: Path to the .onnx model file
     ///     tokenizer_path: Path to the tokenizer.json file
-    ///     batch_size: Maximum batch size for embedding (default: 32)
+    ///     batch_size: Maximum batch size for embedding (default: 32). A model without an
+    ///         attention_mask input gets its texts one by one.
+    ///     pooling: "mean" or "cls", as the model's card says: how the vectors of the tokens
+    ///         become the vector of the text. Required for a model that gives one per token.
+    ///     normalize: Whether to scale each vector to length 1 (default: False)
     ///
     /// Example:
-    ///     db.register_embedding_model("minilm", "model.onnx", "tokenizer.json")
+    ///     db.register_embedding_model("minilm", "model.onnx", "tokenizer.json",
+    ///                                 pooling="mean", normalize=True)
     #[cfg(feature = "embed")]
-    #[pyo3(signature = (name, model_path, tokenizer_path, batch_size=None))]
+    #[pyo3(signature = (name, model_path, tokenizer_path, batch_size=None, pooling=None, normalize=None))]
     fn register_embedding_model(
         &self,
         name: &str,
         model_path: &str,
         tokenizer_path: &str,
         batch_size: Option<usize>,
-        py: Python<'_>,
+        pooling: Option<&str>,
+        normalize: Option<bool>,
     ) -> PyResult<()> {
+        use grafeo_engine::embedding::{EmbeddingOptions, OnnxEmbeddingModel};
+
         self.inner.check()?;
-        // Loading the model reads and parses its files.
-        let mut model = without_gil(py, || {
-            Ok(grafeo_engine::embedding::OnnxEmbeddingModel::from_files(
-                name,
-                model_path,
-                tokenizer_path,
-            ))
+        let mut options = EmbeddingOptions::new();
+        options.batch_size = batch_size.unwrap_or(options.batch_size);
+        options.pooling = pooling
+            .map(str::parse)
+            .transpose()
+            .map_err(PyGrafeoError::from)?;
+        options.normalize = normalize;
+        // Loading the model reads and parses its files, without the GIL. Its token comes from
+        // `attach`, which keeps the arguments at seven.
+        let model = Python::attach(|py| {
+            without_gil(py, || {
+                Ok(OnnxEmbeddingModel::from_files_with_options(
+                    name,
+                    model_path,
+                    tokenizer_path,
+                    options,
+                ))
+            })
         })?
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        if let Some(bs) = batch_size {
-            model = model.with_batch_size(bs);
-        }
+        .map_err(PyGrafeoError::from)?;
         let db = self.inner.read()?;
         db.register_embedding_model(name, std::sync::Arc::new(model));
         Ok(())

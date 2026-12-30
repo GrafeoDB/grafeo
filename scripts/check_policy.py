@@ -171,6 +171,13 @@ BOUNDARIES: dict[str, dict[str, set[str]]] = {
     },
 }
 
+# T1 reads the dependencies of every platform. It leaves out those under these conditions, which no
+# Grafeo build meets: js-sys (0.3.108) runs its futures on tokio only on Emscripten, and only with
+# this `--cfg` set by hand.
+UNMET_CONDITIONS = {
+    'cfg(all(target_os = "emscripten", wasm_bindgen_unstable_tokio))',
+}
+
 # T10: per build, a crate it must not reach, and the crates allowed to depend on that one directly
 # (a binding's own async API). `None`: the package's default features.
 RUNTIME_RULES: list[tuple[str, str | None, str, frozenset[str]]] = [
@@ -399,7 +406,11 @@ def boundary_findings(metadata: dict) -> list[Finding]:
         edges[node["id"]] = [
             dep["pkg"]
             for dep in node["deps"]
-            if any(kind.get("kind") in (None, "build") for kind in dep["dep_kinds"])
+            if any(
+                kind.get("kind") in (None, "build")
+                and kind.get("target") not in UNMET_CONDITIONS
+                for kind in dep["dep_kinds"]
+            )
         ]
 
     def name(package_id: str) -> str:

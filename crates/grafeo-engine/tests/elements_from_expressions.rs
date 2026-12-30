@@ -719,3 +719,50 @@ fn a_delete_after_a_label_test_of_an_expression_removes_the_right_elements() {
         }
     }
 }
+
+/// The ends of an edge are read as the edge is: null once the statement deleted it, there for one
+/// it just wrote, and still there for a transaction that began before another one deleted it.
+#[test]
+fn the_ends_of_an_edge_follow_what_the_reader_sees() {
+    let ends = |start: Value, end: Value| [[start, end]];
+    for language in ["gql", "cypher"] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute("INSERT (:P {i: 1})-[:KNOWS]->(:P {i: 2})")
+            .unwrap();
+        let run = |session: &grafeo_engine::Session, query: &str| {
+            session
+                .execute_language(query, language, None)
+                .unwrap_or_else(|error| panic!("{language} `{query}`: {error}"))
+                .rows()
+                .to_vec()
+        };
+        let read = "MATCH ()-[e]->() RETURN startNode(e).i AS a, endNode(e).i AS b";
+        let (mut writer, mut reader) = (db.session(), db.session());
+        reader.begin_transaction().unwrap();
+        assert_eq!(run(&reader, read), ends(1.into(), 2.into()), "{language}");
+        writer.begin_transaction().unwrap();
+        assert_eq!(
+            run(
+                &writer,
+                "MATCH ()-[e:KNOWS]->() DELETE e \
+                 WITH e RETURN startNode(e).i AS a, endNode(e).i AS b"
+            ),
+            ends(Value::Null, Value::Null),
+            "{language}"
+        );
+        assert_eq!(
+            run(
+                &writer,
+                "MATCH (a:P {i: 1}), (b:P {i: 2}) CREATE (b)-[e:KNOWS]->(a) \
+                 RETURN startNode(e).i AS a, endNode(e).i AS b"
+            ),
+            ends(2.into(), 1.into()),
+            "{language}"
+        );
+        assert_eq!(run(&writer, read), ends(2.into(), 1.into()), "{language}");
+        writer.commit().unwrap();
+        assert_eq!(run(&reader, read), ends(1.into(), 2.into()), "{language}");
+        reader.commit().unwrap();
+        assert_eq!(run(&reader, read), ends(2.into(), 1.into()), "{language}");
+    }
+}

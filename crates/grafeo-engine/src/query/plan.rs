@@ -5658,6 +5658,52 @@ mod tests {
         }
     }
 
+    /// No language has a subquery expression that loads or calls today, so the plans are made by
+    /// hand: a check of what a statement may reach does not lean on that.
+    #[test]
+    fn a_load_or_a_call_in_a_subquery_of_an_expression_reaches_outside() {
+        let load = LogicalOperator::LoadData(LoadDataOp {
+            format: LoadDataFormat::Csv,
+            with_headers: true,
+            path: "people.csv".to_string(),
+            variable: "row".to_string(),
+            field_terminator: None,
+        });
+        let call = LogicalOperator::CallProcedure(CallProcedureOp {
+            name: vec!["fetch".to_string()],
+            arguments: Vec::new(),
+            yield_items: None,
+            writes: CallWrites::Nothing,
+        });
+        for (inner, what) in [(load, "LOAD DATA FROM 'people.csv'"), (call, "fetch")] {
+            for subquery in [
+                LogicalExpression::ExistsSubquery,
+                LogicalExpression::CountSubquery,
+                LogicalExpression::ValueSubquery,
+            ] {
+                // NOT (subquery), as the predicate of a filter below another operator.
+                let plan = LogicalOperator::Limit(LimitOp {
+                    count: 1.into(),
+                    input: Box::new(LogicalOperator::Filter(FilterOp {
+                        predicate: LogicalExpression::Unary {
+                            op: UnaryOp::Not,
+                            operand: Box::new(subquery(Box::new(inner.clone()))),
+                        },
+                        input: Box::new(LogicalOperator::Empty),
+                        pushdown_hint: None,
+                    })),
+                });
+                let reach = plan.reaches_outside(&mut |call| {
+                    Some(OutsideReach {
+                        what: call.name.join("."),
+                        how: ExternalAccess::Reads,
+                    })
+                });
+                assert_eq!(reach.map(|reach| reach.what).as_deref(), Some(what));
+            }
+        }
+    }
+
     #[test]
     fn test_filter_plan() {
         let plan = LogicalPlan::new(LogicalOperator::Return(ReturnOp {

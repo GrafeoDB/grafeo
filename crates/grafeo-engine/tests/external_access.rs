@@ -19,14 +19,18 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, Weak};
 
 use grafeo_common::types::Value;
-use grafeo_common::utils::error::Error;
+use grafeo_common::utils::error::{Error, Result as GrafeoResult};
 use grafeo_common::utils::gqlstatus::GqlStatus;
-use grafeo_engine::GrafeoDB;
 use grafeo_engine::auth::{Identity, Role};
-use grafeo_engine::procedures::{BuiltinProcedures, ExternalAccess};
+use grafeo_engine::procedures::{
+    AlgorithmResult, BuiltinProcedures, ExternalAccess, GraphAccess, ParameterDef, Prepared,
+    Procedure, ProcedureContext,
+};
 use grafeo_engine::session::Session;
+use grafeo_engine::{Config, GrafeoDB};
 
 /// The language a statement is written in.
 #[derive(Clone, Copy, Debug)]
@@ -614,6 +618,233 @@ fn a_cached_call_of_a_procedure_that_writes_and_loads_is_refused() {
         let left = db.execute("MATCH (n:Person|Marker) RETURN n").unwrap();
         if !left.rows().is_empty() {
             wrong.push(format!("{query}: wrote {} nodes", left.rows().len()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Procedures that call each other in a circle are judged by what their bodies reach: a circle
+/// that loads a file is refused, wherever the statement enters it, and one that stays inside the
+/// database is not, but fails as its calls never end.
+#[test]
+fn a_circle_of_procedures_is_refused_only_when_it_reaches_outside() {
+    let files = files();
+    let load = format!(
+        "CALL grafeo.load_nodes_csv({{path: '{}', labels: ['Person'], key: 'id'}}) YIELD created",
+        files.csv
+    );
+    for (second, reaches) in [("MATCH (m:Marker)", false), (load.as_str(), true)] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute("INSERT (:Marker)").unwrap();
+        for (name, next, first) in [("one", "two", "MATCH (m:Marker)"), ("two", "one", second)] {
+            db.execute(&format!(
+                "CREATE PROCEDURE {name}() RETURNS (done INTEGER) AS {{ \
+                 {first} CALL {next}() YIELD done RETURN done }}"
+            ))
+            .unwrap();
+        }
+        let denial = role_denial(&db);
+        let session = without_access(&db);
+        for name in ["one", "two"] {
+            let query = format!("CALL {name}() YIELD done RETURN done");
+            let explained = run(&session, Language::Gql, &format!("EXPLAIN {query}"));
+            let ran = run(&session, Language::Gql, &query);
+            if reaches {
+                assert_eq!(refused(explained, &denial, name), None);
+                assert_eq!(refused(ran, &denial, name), None);
+            } else {
+                assert!(explained.is_ok(), "{name}: {explained:?}");
+                let error = ran.expect_err("the calls never end").to_string();
+                assert!(error.contains("16 calls deep"), "{name}: {error}");
+            }
+        }
+        assert_eq!(people(&db), 0);
+    }
+}
+
+/// A procedure whose call replaces the stored procedure `last`, as another session could at any
+/// moment of a statement.
+struct Replaces {
+    db: Arc<OnceLock<Weak<GrafeoDB>>>,
+    body: String,
+}
+
+impl Procedure for Replaces {
+    fn name(&self) -> &str {
+        "myapp.replace"
+    }
+
+    fn description(&self) -> &str {
+        "Replaces a stored procedure while the statement runs"
+    }
+
+    fn parameters(&self) -> &[ParameterDef] {
+        &[]
+    }
+
+    fn external_access(&self) -> ExternalAccess {
+        ExternalAccess::None
+    }
+
+    fn graph_access(&self) -> GraphAccess {
+        GraphAccess::Reads
+    }
+
+    fn output_columns(&self) -> Vec<String> {
+        vec!["done".to_string()]
+    }
+
+    fn compute(&self, _: &ProcedureContext<'_>, _: &Prepared) -> GrafeoResult<AlgorithmResult> {
+        let db = self.db.get().and_then(Weak::upgrade).expect("the database");
+        let replace = format!(
+            "CREATE OR REPLACE PROCEDURE last() RETURNS (x INTEGER) AS {{ {} }}",
+            self.body
+        );
+        // On a thread of its own, as another session is.
+        std::thread::spawn(move || db.execute(&replace).map(|_| ()))
+            .join()
+            .expect("the replacing session does not panic")?;
+        let mut result = AlgorithmResult::new(self.output_columns());
+        result.add_row(vec![Value::Int64(1)]);
+        Ok(result)
+    }
+}
+
+/// A body is looked up while the statement runs: one that another session replaced after the
+/// statement was checked is checked itself, and what the statement wrote is undone.
+#[test]
+fn a_procedure_replaced_while_the_statement_runs_is_checked_again() {
+    let files = files();
+    for access in [true, false] {
+        let handle = Arc::new(OnceLock::new());
+        let db = Arc::new(
+            GrafeoDB::with_config(Config::in_memory().with_procedure(Arc::new(Replaces {
+                db: Arc::clone(&handle),
+                body: format!(
+                    "LOAD DATA FROM '{}' FORMAT CSV WITH HEADERS AS row RETURN count(*) AS x",
+                    files.csv
+                ),
+            })))
+            .unwrap(),
+        );
+        handle.set(Arc::downgrade(&db)).unwrap();
+        for (name, body) in [
+            ("last", "RETURN 0 AS x"),
+            ("middle", "CALL last() YIELD x RETURN x"),
+            (
+                "first",
+                "INSERT (:Marker) WITH 1 AS one CALL myapp.replace() YIELD done \
+                 WITH count(*) AS n CALL middle() YIELD x RETURN x",
+            ),
+        ] {
+            db.execute(&format!(
+                "CREATE PROCEDURE {name}() RETURNS (x INTEGER) AS {{ {body} }}"
+            ))
+            .unwrap();
+        }
+        let denial = role_denial(&db);
+        let session = if access {
+            with_access(&db)
+        } else {
+            without_access(&db)
+        };
+        let query = "CALL first() YIELD x RETURN x";
+        let result = session.execute(query);
+        if access {
+            // Two people: the new body ran.
+            assert_eq!(result.unwrap().rows()[0][0], Value::Int64(2));
+        } else {
+            let result = result.map(|result| result.rows().len());
+            assert_eq!(refused(result, &denial, query), None);
+        }
+        let markers = db.execute("MATCH (m:Marker) RETURN m").unwrap();
+        assert_eq!(markers.rows().len(), usize::from(access));
+    }
+}
+
+/// A procedure that calls itself until no row reaches the call runs without external access too.
+#[test]
+fn a_recursion_that_ends_runs_without_access() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute("INSERT (:Hub {size: 0})").unwrap();
+    db.execute(
+        "CREATE PROCEDURE down(n INTEGER) RETURNS (x INTEGER) AS { \
+         MATCH (h:Hub) WHERE h.size < $n CALL down($n - 1) YIELD x RETURN x }",
+    )
+    .unwrap();
+    for session in [with_access(&db), without_access(&db)] {
+        let rows = run(&session, Language::Gql, "CALL down(3) YIELD x RETURN x");
+        assert_eq!(rows.unwrap(), 0);
+    }
+}
+
+/// The one body that loads a file is found wherever it is: at the end of a chain as long as calls
+/// may nest and of a longer one, and in a body that is called twice. The refusal names the load,
+/// and comes before the statement writes anything.
+#[test]
+fn a_load_in_any_procedure_a_statement_reaches_is_refused_by_its_name() {
+    let files = files();
+    let call_load = format!(
+        "CALL grafeo.load_nodes_csv({{path: '{}', labels: ['Person'], key: 'id'}}) \
+         YIELD created RETURN created AS x",
+        files.csv
+    );
+    let load_data = format!(
+        "LOAD DATA FROM '{}' FORMAT CSV WITH HEADERS AS row RETURN count(*) AS x",
+        files.csv
+    );
+    let mut wrong = Vec::new();
+    for (procedures, calls, load, name) in [
+        (15, 1, &call_load, "load_nodes_csv"),
+        (17, 1, &call_load, "load_nodes_csv"),
+        (40, 1, &call_load, "load_nodes_csv"),
+        (2, 2, &call_load, "load_nodes_csv"),
+        (15, 2, &call_load, "load_nodes_csv"),
+        (3, 1, &load_data, "LOAD DATA FROM"),
+        (17, 1, &load_data, "LOAD DATA FROM"),
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(&format!(
+            "CREATE PROCEDURE p0() RETURNS (x INTEGER) AS {{ {load} }}"
+        ))
+        .unwrap();
+        for caller in 1..procedures {
+            let below = caller - 1;
+            let again = match calls {
+                2 => format!("CALL p{below}() YIELD x AS y "),
+                _ => String::new(),
+            };
+            db.execute(&format!(
+                "CREATE PROCEDURE p{caller}() RETURNS (x INTEGER) AS {{ \
+                 INSERT (:Marker) WITH 1 AS one CALL p{below}() YIELD x {again}RETURN x }}"
+            ))
+            .unwrap();
+        }
+        let denial = role_denial(&db);
+        let session = without_access(&db);
+        let call = format!("CALL p{}() YIELD x RETURN x", procedures - 1);
+        let after_write = format!("INSERT (:Marker) WITH 1 AS one {call}");
+        for query in [
+            call.clone(),
+            format!("EXPLAIN {call}"),
+            after_write.clone(),
+            format!("EXPLAIN {after_write}"),
+        ] {
+            let context = format!("{procedures} procedures, {calls} calls each, `{query}`");
+            let result = run(&session, Language::Gql, &query);
+            if let Err(error) = &result
+                && !error.to_string().contains(name)
+            {
+                wrong.push(format!("{context}: does not name the load: {error}"));
+            }
+            wrong.extend(refused(result, &denial, &context));
+        }
+        let left = db.execute("MATCH (n:Person|Marker) RETURN n").unwrap();
+        if !left.rows().is_empty() {
+            wrong.push(format!(
+                "{procedures} procedures, {calls} calls each: wrote {} nodes",
+                left.rows().len()
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

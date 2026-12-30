@@ -740,7 +740,7 @@ jobs:
 
       - name: Run statement depth tests (release)
         run: |
-          cargo test --all-features --workspace --exclude grafeo-spec-tests --release --test main statement_depth::
+          cargo test --all-features --workspace --exclude grafeo-spec-tests --release --test main -- statement_depth:: stored_procedure_depth::
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"

@@ -384,16 +384,20 @@ impl ExternalAccess {
 }
 
 /// The refusal of a statement that reaches outside the database on a session whose identity
-/// has no external access (see [`Identity::with_external_access`]): `what` names the statement
-/// or procedure, `how` what it does there.
+/// has no external access (see [`Identity::with_external_access`]): `GRAFEO-Q008` (GQLSTATUS
+/// 42501, as a role's refusal), naming what reaches outside and what it does there.
 #[cfg(query_language)]
 #[must_use]
-pub(crate) fn external_access_denied(what: &str, how: ExternalAccess) -> String {
-    format!(
-        "this session has no external access: {what} {} data outside the database \
+pub(crate) fn external_access_denied(
+    reach: &crate::query::plan::OutsideReach,
+) -> grafeo_common::utils::error::Error {
+    grafeo_common::utils::error::QueryError::external_access_denied(format!(
+        "this session has no external access: {} {} data outside the database \
          (Identity::with_external_access)",
-        how.verb()
-    )
+        reach.what,
+        reach.how.verb()
+    ))
+    .into()
 }
 
 /// Permission denied error with context about what was attempted.

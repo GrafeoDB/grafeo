@@ -588,6 +588,7 @@ mod stored_config;
 mod stored_procedure_arguments;
 mod stored_procedure_bodies;
 mod stored_procedure_calls;
+mod stored_procedure_depth;
 mod stored_procedure_nodes;
 mod stored_procedure_result_width;
 mod stored_procedure_writes;

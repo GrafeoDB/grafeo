@@ -7477,72 +7477,63 @@ impl SessionInner {
         if self.identity.can_access_external() {
             return Ok(());
         }
-        match plan
-            .root
-            .reaches_outside(&mut |call| self.call_reaches_outside(call, 0))
-        {
+        match self.outside_reach(plan) {
             None => Ok(()),
-            Some(reach) => Err(grafeo_common::utils::error::Error::from(
-                grafeo_common::utils::error::QueryError::external_access_denied(
-                    crate::auth::external_access_denied(&reach.what, reach.how),
-                ),
-            )),
+            Some(reach) => Err(crate::auth::external_access_denied(&reach)),
         }
     }
 
-    /// What the procedure `call` calls reaches outside the database, resolved
-    /// as the planner resolves it: a load procedure, else a stored procedure
-    /// by its body (and the procedures that calls, a call nested deeper than
-    /// any that runs taken to reach outside), else the built-in or registered
-    /// procedure by the access it states. An unknown name reaches nothing:
-    /// planning refuses it.
-    #[cfg(query_language)]
-    fn call_reaches_outside(
+    /// The first part of `plan`, or of a stored procedure it reaches, that
+    /// reaches outside the database. The body of each procedure is read once
+    /// and one after another, in the order they are called: a long chain of
+    /// calls takes no more stack than one, and a circle ends.
+    #[cfg(stored_procedures)]
+    fn outside_reach(
         &self,
-        call: &crate::query::plan::CallProcedureOp,
-        depth: u8,
+        plan: &crate::query::plan::LogicalPlan,
     ) -> Option<crate::query::plan::OutsideReach> {
-        use crate::procedures::ExternalAccess;
-        use crate::query::plan::OutsideReach;
-
-        #[cfg(stored_procedures)]
-        if !crate::loader::is_load(&call.name)
-            // The planner looks a stored procedure up by its whole name.
-            && let Some(procedure) = self.effective_catalog().get_procedure(&call.stored_name())
+        let catalog = self.effective_catalog();
+        let mut seen = std::collections::HashSet::new();
+        let mut called = std::collections::VecDeque::new();
+        let mut reach_of = |root: &crate::query::plan::LogicalOperator,
+                            called: &mut std::collections::VecDeque<_>| {
+            root.reaches_outside(&mut |call| {
+                // As the planner resolves a call: a load procedure first, then a
+                // stored one by its whole name.
+                if !crate::loader::is_load(&call.name)
+                    && let Some(procedure) = catalog.get_procedure(&call.stored_name())
+                {
+                    if seen.insert(call.stored_name()) {
+                        called.push_back(procedure);
+                    }
+                    return None;
+                }
+                self.procedures.outside_reach(call)
+            })
+        };
+        let mut reach = reach_of(&plan.root, &mut called);
+        while reach.is_none()
+            && let Some(procedure) = called.pop_front()
         {
-            if depth >= crate::query::executor::user_procedure::MAX_CALL_DEPTH {
-                return Some(OutsideReach {
-                    what: format!("procedure '{}'", procedure.name),
-                    how: ExternalAccess::Reads,
-                });
-            }
             // A body that does not translate fails when the call is planned.
-            let body = crate::query::translators::gql::translate(
+            if let Ok(body) = crate::query::translators::gql::translate(
                 &procedure.body,
                 &self.plan_options.parse_limits,
-            )
-            .ok()?;
-            return body
-                .root
-                .reaches_outside(&mut |inner| self.call_reaches_outside(inner, depth + 1));
-        }
-        let _ = depth;
-        let (procedure, what) = match crate::procedures::registry().get(&call.name) {
-            Some(procedure) => {
-                let what = format!("grafeo.{}", procedure.name());
-                (procedure, what)
+            ) {
+                reach = reach_of(&body.root, &mut called);
             }
-            // A procedure registered on the database's configuration, by its whole name.
-            None => {
-                let procedure = self.procedures.get(&call.name)?;
-                let what = procedure.name().to_string();
-                (procedure, what)
-            }
-        };
-        match procedure.external_access() {
-            ExternalAccess::None => None,
-            how => Some(OutsideReach { what, how }),
         }
+        reach
+    }
+
+    /// The first part of `plan` that reaches outside the database.
+    #[cfg(all(query_language, not(stored_procedures)))]
+    fn outside_reach(
+        &self,
+        plan: &crate::query::plan::LogicalPlan,
+    ) -> Option<crate::query::plan::OutsideReach> {
+        plan.root
+            .reaches_outside(&mut |call| self.procedures.outside_reach(call))
     }
 
     /// What the statement being run writes through and what checks its

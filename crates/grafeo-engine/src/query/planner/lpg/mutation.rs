@@ -1384,6 +1384,7 @@ impl super::Planner {
             &session.parse_limits(),
             session.known_writes(),
         )?;
+        session.check_body_access(&plan.root)?;
         // The statement, taken from the cache as another session replaced the
         // procedure, was planned to read: it would lose writes.
         if !call.writes() && plan.root.has_mutations() {

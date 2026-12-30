@@ -82,7 +82,7 @@ fn execute(
     result.map(|r| r.rows().to_vec())
 }
 
-fn on_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) fn on_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     on_stack(STACK, work)
 }
 

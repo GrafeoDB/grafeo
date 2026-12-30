@@ -1098,6 +1098,30 @@ impl RegisteredProcedures {
             .find(|procedure| procedure.name() == name)
     }
 
+    /// What the load, built-in or registered procedure `call` calls reaches outside the database,
+    /// by the access it states. An unknown name reaches nothing: planning refuses it.
+    #[cfg(query_language)]
+    pub(crate) fn outside_reach(
+        &self,
+        call: &crate::query::plan::CallProcedureOp,
+    ) -> Option<crate::query::plan::OutsideReach> {
+        let (procedure, what) = match registry().get(&call.name) {
+            Some(procedure) => {
+                let what = format!("grafeo.{}", procedure.name());
+                (procedure, what)
+            }
+            None => {
+                let procedure = self.get(&call.name)?;
+                let what = procedure.name().to_string();
+                (procedure, what)
+            }
+        };
+        match procedure.external_access() {
+            ExternalAccess::None => None,
+            how => Some(crate::query::plan::OutsideReach { what, how }),
+        }
+    }
+
     /// Checks the registrations: each name is a namespace and a name (`myapp.score`), each
     /// part an identifier, the namespace none of the built-in ones (`grafeo`, `db`, `search`,
     /// in any case), no two names the same or the same but for case, and no procedure writes

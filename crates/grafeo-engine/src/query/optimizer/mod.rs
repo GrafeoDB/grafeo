@@ -2017,8 +2017,9 @@ impl Optimizer {
 
     /// `join`, whose sides only keep or drop rows, under a filter by `predicate`: the
     /// conjuncts that read only what its rows bind filter them before the subqueries
-    /// start from them. In a frame of its own: the caller's is on the stack once per
-    /// level of the plan.
+    /// start from them. One that may raise stays above, as the subqueries are written
+    /// before it and drop rows it must not meet. In a frame of its own: the caller's is
+    /// on the stack once per level of the plan.
     #[inline(never)]
     fn push_filter_below_subqueries(
         &self,
@@ -2027,9 +2028,10 @@ impl Optimizer {
     ) -> LogicalOperator {
         let bound = bound_columns(&join.left);
         let (below, above) = self.keeping_written_order(conjuncts(predicate), |conjunct| {
-            bound
-                .as_ref()
-                .is_none_or(|bound| !self.extract_variables(conjunct).is_subset(bound))
+            !cannot_raise(conjunct, self.equal_across_kinds)
+                || bound
+                    .as_ref()
+                    .is_none_or(|bound| !self.extract_variables(conjunct).is_subset(bound))
         });
         if let Some(predicate) = conjunction(below) {
             join.left = Box::new(self.try_push_filter_into(predicate, *join.left));

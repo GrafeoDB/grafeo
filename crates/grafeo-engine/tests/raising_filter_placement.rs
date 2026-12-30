@@ -738,3 +738,25 @@ fn a_comparison_that_waits_for_a_label_still_ends_the_search() {
         .unwrap();
     assert_eq!(found.rows()[0][0], Value::Int64(0));
 }
+
+/// A filter that can raise, written after an EXISTS that runs as a join, reads only the rows the
+/// EXISTS keeps: `100 / a.k` met the `a.k = 0` that the FILTER before it drops.
+#[test]
+fn a_filter_after_an_exists_reads_only_the_rows_it_keeps() {
+    for (exists, with_path, alone) in [("EXISTS", 5, 0), ("NOT EXISTS", 0, 5)] {
+        let db = GrafeoDB::new_in_memory();
+        db.execute(&format!(
+            "INSERT (:P {{k: {alone}}}), (:P {{k: {with_path}}})-[:R]->(:Q)-[:R]->(:Q)"
+        ))
+        .unwrap();
+
+        let found = db
+            .execute(&format!(
+                "MATCH (a:P) FILTER {exists} {{ MATCH (a)-[:R]->()-[:R]->() }} \
+                 FILTER 100 / a.k > 1 RETURN a.k"
+            ))
+            .unwrap_or_else(|error| panic!("{exists}: {error}"));
+
+        assert_eq!(found.rows(), [vec![Value::Int64(5)]], "{exists}");
+    }
+}

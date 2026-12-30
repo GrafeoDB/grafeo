@@ -244,6 +244,7 @@ Correctness release: many queries that returned wrong rows, or changed the wrong
 - **An `ORDER BY` after a `WITH` keeps the imports of a `CALL` body**: in GQL and Cypher, `CALL (a) { MATCH (a)-[:R]->(m) WITH m.name AS name ORDER BY m.k LIMIT 1 MATCH (a)-[:S]->(x) DETACH DELETE x ... }` took any node for the last `a`, so it deleted too much; a `RETURN` of `a` there was "Undefined variable". It happened where the sort reads a variable that the `WITH` leaves out.
 - **An `ORDER BY` right after `NEXT` sorts the columns before it**: `WITH p.name AS n, p.age AS a RETURN a AS x NEXT ORDER BY x` failed with "Undefined variable", or lost the columns that the `WITH` did not have.
 - **A `FILTER` after an `EXISTS` reads only the rows the `EXISTS` keeps**: `FILTER EXISTS { MATCH (a)-[:R]->()-[:R]->() } FILTER 100 / a.k > 1` failed with a division by zero from a row the first filter drops.
+- **A write after a `text_score` reaches every row**: `MATCH (n:Doc) WHERE text_score(n.body, 'lisbon') < 0.5 SET n.body = 'porto'` scored the rows after the first 2,048 against the texts it had just written, so some were left out without an error. The same held for an `INSERT` of texts. Such a write now reads its rows first.
 
 ### Contributors
 

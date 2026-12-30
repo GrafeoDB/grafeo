@@ -1352,3 +1352,91 @@ fn left_after(db: &GrafeoDB, language: &str, query: &str) -> Vec<Vec<Value>> {
     run(db, language, query);
     run(db, "gql", "MATCH (a:Acc) RETURN a.k, a.n ORDER BY a.k, a.n")
 }
+
+/// `rows` documents with one text, in a text index.
+#[cfg(feature = "text-index")]
+fn documents(rows: usize) -> GrafeoDB {
+    let db = GrafeoDB::with_config(Config::in_memory().with_query_timeout(SLOW_BUILD)).unwrap();
+    run(
+        &db,
+        "gql",
+        &format!("UNWIND range(1, {rows}) AS i INSERT (:Doc {{body: 'lisbon'}})"),
+    );
+    db.create_text_index("Doc", "body").unwrap();
+    db
+}
+
+/// A text score weighs every text of the index, so a `SET` of the texts a `WHERE` scores waits for
+/// all rows: the rows after the first chunk were scored against the new texts, and stayed as they
+/// were.
+#[cfg(feature = "text-index")]
+#[test]
+fn a_text_score_in_a_where_is_read_before_the_texts_change() {
+    let write = "MATCH (n:Doc) WHERE text_score(n.body, 'lisbon') < 0.5 SET n.body = 'porto'";
+    for language in LANGUAGES {
+        for rows in SIZES {
+            let db = documents(rows);
+
+            run(&db, language, write);
+
+            assert_eq!(
+                number(
+                    &db,
+                    language,
+                    "MATCH (n:Doc) WHERE n.body = 'porto' RETURN count(n)"
+                ),
+                i64::try_from(rows).unwrap(),
+                "{language}, {rows} rows"
+            );
+        }
+    }
+}
+
+/// An `INSERT` adds texts to the index, so it waits for the scores of all rows too: it made 2,048
+/// documents for 2,049 rows.
+#[cfg(feature = "text-index")]
+#[test]
+fn a_text_score_in_a_where_is_read_before_texts_are_added() {
+    let write = "MATCH (n:Doc) WHERE text_score(n.body, 'lisbon') < 0.5 \
+                 INSERT (:Doc {body: 'porto'})";
+    for rows in SIZES {
+        let db = documents(rows);
+
+        run(&db, "gql", write);
+
+        assert_eq!(
+            number(
+                &db,
+                "gql",
+                "MATCH (n:Doc) WHERE n.body = 'porto' RETURN count(n)"
+            ),
+            i64::try_from(rows).unwrap(),
+            "{rows} rows"
+        );
+    }
+}
+
+/// A `WITH` before the `SET` reads the score every row has before the first text changes.
+#[cfg(feature = "text-index")]
+#[test]
+fn a_text_score_in_a_with_is_read_before_the_texts_change() {
+    let write = "MATCH (n:Doc) WITH n, text_score(n.body, 'lisbon') AS score \
+                 SET n.body = 'porto', n.score = score";
+    for language in LANGUAGES {
+        for rows in SIZES {
+            let db = documents(rows);
+
+            run(&db, language, write);
+
+            assert_eq!(
+                number(
+                    &db,
+                    language,
+                    "MATCH (n:Doc) RETURN count(DISTINCT n.score)"
+                ),
+                1,
+                "{language}, {rows} rows"
+            );
+        }
+    }
+}

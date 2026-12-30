@@ -43,11 +43,11 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::Result;
+use crate::query::limits::{Node, expression_children};
 use crate::query::plan::{
     AggregateOp, ApplyOp, CreateElement, CreateOp, DeleteOp, LogicalExpression, LogicalOperator,
     MergeOp, MergeRelationshipOp, ProjectOp, ReturnOp, SortOp, UnwindOp,
 };
-#[cfg(any(feature = "gql", feature = "cypher", test))]
 use crate::query::plan::{BuiltinFunction, Callee};
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 use grafeo_common::types::STAR;
@@ -127,7 +127,8 @@ pub(crate) fn deletes_at_the_end(delete: &DeleteOp) -> bool {
 /// file, the row of a subquery or no input; an aggregate or a sort, which read
 /// their whole input before their first row; and another write, whose own input
 /// is read whole first when it is not one pass. A join, an expand, a scan or a
-/// lookup per input row, a subquery in an expression, a `MERGE` and anything
+/// lookup per input row, a subquery in an expression, a text score (it weighs
+/// every text of its index, those just written too), a `MERGE` and anything
 /// else read the store again after the write's first rows, and would see them: a
 /// statement reads the graph as it was when it started (ISO/IEC 39075:2024 and
 /// openCypher), so their rows are read whole first (see
@@ -223,7 +224,10 @@ impl<'a> Rows<'a> {
                 LogicalOperator::Aggregate(AggregateOp { having: None, .. })
                     | LogicalOperator::Sort(_)
             )
-            && op.expressions().into_iter().any(has_subquery)
+            && op
+                .expressions()
+                .into_iter()
+                .any(|expression| has_subquery(expression) || scores_a_text(expression))
         {
             return None;
         }
@@ -1053,6 +1057,27 @@ pub(crate) fn sort_reads(sort: &SortOp) -> bool {
 /// Whether an `UNWIND` reads the graph: its list does.
 pub(crate) fn unwind_reads(unwind: &UnwindOp) -> bool {
     reads_the_graph(&unwind.expression)
+}
+
+/// Whether `expression` scores a text, which weighs it against all the others
+/// of its index. A `text_match` reads the text of its own node alone.
+fn scores_a_text(expression: &LogicalExpression) -> bool {
+    let mut pending = vec![expression];
+    while let Some(expression) = pending.pop() {
+        if let LogicalExpression::FunctionCall {
+            callee: Callee::Builtin(BuiltinFunction::TextScore),
+            ..
+        } = expression
+        {
+            return true;
+        }
+        expression_children(expression, &mut |child| {
+            if let Node::Expression(child) = child {
+                pending.push(child);
+            }
+        });
+    }
+    false
 }
 
 /// Whether evaluating `expression` may read the graph: a property, labels,

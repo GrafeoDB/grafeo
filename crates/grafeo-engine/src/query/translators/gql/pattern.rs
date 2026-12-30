@@ -917,7 +917,8 @@ fn written_labels(node: &ast::NodePattern, statement: &str) -> Result<Vec<String
     Err(Error::from(QueryError::new(
         QueryErrorKind::Semantic,
         format!(
-            "{statement} gives a node the labels it names, as `:A&B` or `IS A&B`: `|`, `!`, `%` and              parentheses name no labels to give"
+            "{statement} gives a node the labels it names, as `:A&B` or `IS A&B`: `|`, `!`, `%` and \
+             parentheses name no labels to give"
         ),
     )))
 }

@@ -2035,7 +2035,14 @@ impl super::Planner {
             self.chain_rows_first.set(None);
             return planned;
         }
-        let (op, columns) = self.plan_operator(input)?;
+        // A write in the body of a subquery runs again for the next row
+        let before_the_writes = first
+            && !input.has_mutations()
+            && self.statement_writes.get().is_some_and(|w| !w.per_row);
+        let outer = self.before_the_writes.replace(before_the_writes);
+        let planned = self.plan_operator(input);
+        self.before_the_writes.set(outer);
+        let (op, columns) = planned?;
         let op = if first { self.read_whole(op) } else { op };
         Ok((
             Box::new(grafeo_core::execution::operators::OneRowAtATimeOperator::new(op)),

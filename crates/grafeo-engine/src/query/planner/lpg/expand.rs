@@ -336,12 +336,12 @@ impl super::Planner {
             }
             if !conditions.is_empty() {
                 let mut predicates = Vec::with_capacity(conditions.len());
-                // Over one edge, and where a node is searched once, hardly any walk meets an edge again.
-                // An edge changes while the plan runs when its statement writes, or when it is a
-                // stream left open in a transaction that goes on writing
+                // Over one edge hardly any walk meets an edge again. An edge changes while the search
+                // runs when its statement writes before the last row, or when it is a stream left
+                // open in a transaction that goes on writing
                 let mut of_the_edge = expand.max_hops != Some(1)
-                    && reachability != Some(ReachabilityMode::AcrossInputRows)
-                    && self.statement_writes.get().is_some_and(|w| !w.writes)
+                    && (self.before_the_writes.get()
+                        || self.statement_writes.get().is_some_and(|w| !w.writes))
                     && !(self.delivery == super::Delivery::Streamed
                         && self.read_view().transaction.is_some());
                 for condition in conditions {

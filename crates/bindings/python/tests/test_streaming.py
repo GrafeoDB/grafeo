@@ -12,6 +12,7 @@ Focus:
 import threading
 import time
 
+import grafeo
 import pytest
 
 pytestmark = pytest.mark.gql
@@ -161,6 +162,20 @@ def test_a_lazy_stream_of_a_temporary_session_reads_every_row(people_db):
     """The session goes when the expression ends; outside a transaction its stream reads on."""
     rows = list(people_db.session().execute_lazy("MATCH (p:Person) RETURN p.name"))
     assert sorted(row["p.name"] for row in rows) == ["Alix", "Gus", "Jules", "Mia", "Vincent"]
+
+
+def test_a_write_in_a_loop_over_a_lazy_stream_is_refused_and_later_writes_are_kept(people_db):
+    """Beside its open stream a session refuses a write, every time; after it, writes are kept."""
+    session = people_db.session()
+    refused = 0
+    for _ in session.execute_lazy("MATCH (p:Person) RETURN p.name"):
+        with pytest.raises(grafeo.GrafeoError, match="while streaming results are active"):
+            session.execute("INSERT (:Visit)")
+        refused += 1
+    assert refused == 5
+    session.execute("INSERT (:Visit)")
+    visits = people_db.execute("MATCH (v:Visit) RETURN count(v) AS c")
+    assert [row["c"] for row in visits] == [1]
 
 
 def test_a_lazy_stream_reads_on_after_its_session_closes(people_db):

@@ -543,6 +543,65 @@ fn other_clauses_keep_their_plan() {
         ("MATCH (n:A) SET n.c = COUNT { (n)-[:R]->(:M) }", false),
         ("MATCH (a:A) CREATE (:B {c: COUNT { (a)-[:R]->() }})", false),
         ("MATCH (a:A) CREATE (a)-[:R {n: a.k}]->(:B)", false),
+        // A count along one edge of a type the clause does not make.
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->() }}]->(:B)",
+            false,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: 1 + COUNT { (a)<-[:S|T]-() }}]->(:B)",
+            false,
+        ),
+        (
+            "MATCH (a:A) SET a.c = COUNT { (a)-[:S]->() } + 1, a:M",
+            false,
+        ),
+        ("MATCH (a:A) SET a:M, a.c = EXISTS { (a)-->() }", false),
+        // The clause makes such an edge, in any letter case, or it may.
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:r]->() }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-->() }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->() }}]->(:B)-[:S]->(a)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->() }}]->(:B), (a)-[:S]->(:B)",
+            true,
+        ),
+        // One of the two needs it.
+        (
+            "MATCH (a:A) \
+             CREATE (a)-[:R {n: COUNT { (a)-[:S]->() } + COUNT { (a)-[:R]->() }}]->(:B)",
+            true,
+        ),
+        // The clause cannot answer these without a column.
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->({k: 1}) }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->()-[:S]->() }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S*1..1]->() }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->(a) }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (b:B) }}]->(:B)",
+            true,
+        ),
+        ("MATCH (a:A) SET a.c = COUNT { (a)-[:S]->(:M) }, a:M", true),
         (
             "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:R]->() }}]->(:B)",
             true,
@@ -551,5 +610,166 @@ fn other_clauses_keep_their_plan() {
         let plan = run(&db, Cypher, &format!("EXPLAIN {statement}"));
         let text = format!("{:?}", plan.rows());
         assert_eq!(text.contains("_key_"), lifted, "{statement}: {text}");
+    }
+}
+
+/// Three nodes `A` with relationships `S` and `T`, one of them a loop.
+const WEB: &str = "INSERT (x:A {k: 1}), (y:A {k: 2}), (z:A {k: 3}), (:B {k: 4}), \
+     (x)-[:S]->(y), (x)-[:S]->(z), (y)-[:S]->(y), (z)-[:T]->(x)";
+
+/// What `statement` leaves in the graph, or the code of its error.
+fn stored(language: Language, statement: &str) -> Result<Vec<Vec<Value>>, String> {
+    let db = GrafeoDB::new_in_memory();
+    run(&db, Gql, WEB);
+    match language {
+        Gql => db.execute(statement),
+        Cypher => db.execute_cypher(statement),
+    }
+    .map_err(|error| error.to_string().chars().take(11).collect::<String>())?;
+    let nodes =
+        "MATCH (n) RETURN labels(n), n.k, n.c, COUNT { (n)-->() } AS d ORDER BY n.k, n.c, d";
+    let edges = "MATCH (n)-[r]->(m) RETURN type(r) AS t, r.n AS v, n.k AS k, m.k AS l \
+                 ORDER BY t, v, k, l";
+    Ok([nodes, edges]
+        .iter()
+        .flat_map(|query| run(&db, Cypher, query).rows().to_vec())
+        .collect())
+}
+
+/// A count that the clause cannot change runs in the clause itself. It gives what the same count
+/// gives in a `WITH` or `LET` before the clause, after the clause that wrote before it, and the
+/// same error where the start is no node.
+#[test]
+fn a_count_in_the_clause_is_the_one_before_it() {
+    let rows = [
+        (Gql, "MATCH (b:A) LET a = b"),
+        (Gql, "MATCH (a:A), (b:A)"),
+        (Gql, "MATCH (b:A) OPTIONAL MATCH (a:Missing)"),
+        (Gql, "MATCH (b:A) FOR i IN [1, 2] MATCH (a:A {k: i})"),
+        (Gql, "MATCH (b:A) FOR a IN [b, null]"),
+        (Gql, "MATCH (b:A) FOR a IN [b, 7, null]"),
+        (Cypher, "MATCH (a:A)-->(b:A)"),
+        (Cypher, "MATCH (a:A)-[r]->(b:A)"),
+        (Cypher, "MATCH (b:A) WITH b, b AS a ORDER BY b.k LIMIT 2"),
+        (Cypher, "MATCH (b:A) OPTIONAL MATCH (b)-[:T]->(a)"),
+        (Cypher, "MATCH (b:A) UNWIND [b, null] AS a"),
+        (Cypher, "MATCH (b:A) UNWIND [b, 7, null] AS a"),
+        (Cypher, "MATCH (b:A) UNWIND [b.k, 7] AS a"),
+        // A clause before this one that writes what is counted.
+        (Cypher, "MATCH (a:A), (b:A) CREATE (a)-[:S]->(b)"),
+        (Cypher, "MATCH (a:A) SET a:M WITH a, a AS b"),
+        (Cypher, "MATCH (a:A)-[r:S]->(b) DELETE r"),
+    ];
+    let patterns = [
+        "(a)-[:S]->()",
+        "(a)<-[:S]-()",
+        "(a)-[:S]-()",
+        "()-[:S]->(a)",
+        "(a)-[:s]->()",
+        "(a)-[:S|T]->()",
+        "(a)-[:S|r]->()",
+        "(a)-[e:S]->(z)",
+        "(a)-[r:S]->()",
+        "(a)-[:S]->(b)",
+        "(a)-[:S]->(a)",
+        "(a)-[:Missing]->()",
+        "(a)-->()",
+        "(a)-[:R]->()",
+        "(a)-[:S]->(:A)",
+        "(a)-[:S]->(:M)",
+        "(a:A)-[:S]->()",
+        "(a)-[:S]->({k: 2})",
+        "(a)-[:S]->()-[:S]->()",
+        "(a)-[:S]->{1,1}()",
+        "(a)-[:S]->?()",
+        "(a)",
+        "(:B)",
+        "MATCH (a)-[:S]->(z) WHERE COUNT { (z)-[:S]->() } > 0",
+    ];
+    // A `SET` refuses a condition on more than a label, and a longer pattern in a list.
+    let refused = [
+        "(a)-[:S]->(a)",
+        "(a)-[:S]->({k: 2})",
+        "(a)-[:S]->()-[:S]->()",
+        "(a)-[:S]->{1,1}()",
+        "(a)-[:S]->?()",
+        "MATCH (a)-[:S]->(z) WHERE COUNT { (z)-[:S]->() } > 0",
+    ];
+    let mut same = 0;
+    for (language, rows) in rows {
+        let (create, before) = match language {
+            Gql => ("INSERT", "LET v = V"),
+            Cypher => ("CREATE", "WITH *, V AS v"),
+        };
+        for clause in [
+            format!("{create} (b)-[:R {{n: V}}]->(:B)"),
+            format!("{create} (b)-[:R {{n: V}}]->(:B)-[:S]->(b)"),
+            format!("{create} (:B {{c: V}})-[:R]->(b)"),
+            format!("{create} (b)-[:R {{n: V}}]->(:B), (b)-[:S {{n: V}}]->(b)"),
+            "SET b.c = V, b:M".to_string(),
+            "SET b:M, b.c = V".to_string(),
+        ] {
+            for pattern in patterns {
+                for value in [
+                    format!("COUNT {{ {pattern} }}"),
+                    format!("CASE WHEN EXISTS {{ {pattern} }} THEN 1 ELSE 2 END"),
+                    format!("[x IN [1, 2] | x + COUNT {{ {pattern} }}][1]"),
+                ] {
+                    let statement = format!("{rows} {}", clause.replace('V', &value));
+                    let given = stored(language, &statement);
+                    if clause.starts_with("SET")
+                        && refused.contains(&pattern)
+                        && given == Err("GRAFEO-Q004".to_string())
+                    {
+                        continue;
+                    }
+                    let first = before.replace('V', &value);
+                    let oracle = format!("{rows} {first} {}", clause.replace('V', "v"));
+                    let wanted = stored(language, &oracle);
+                    assert_eq!(given, wanted, "{language:?}: {statement}");
+                    same += usize::from(given.is_ok());
+                }
+            }
+        }
+    }
+    // The rest are errors: a number is no node.
+    assert!(same > 4000, "{same} statements left a graph to compare");
+}
+
+/// The same in the body of a `CALL`, before a clause that writes what is counted, and past a chunk
+/// of rows.
+#[test]
+fn a_count_in_the_clause_reads_nothing_of_a_later_clause() {
+    let both = |clause: &str| {
+        format!("MATCH (a:A) WITH a ORDER BY a.k {clause}").replace('V', "COUNT { (a)-[:S]->() }")
+    };
+    let counts: &[i64] = &[0, 1, 2];
+    for (statement, check) in [
+        (
+            both("CREATE (a)-[:R {n: V}]->(:B) CREATE (a)-[:S]->(:B)"),
+            EDGES,
+        ),
+        (
+            both("SET a.c = V, a:M CREATE (a)-[:S]->(:B)"),
+            "MATCH (a:A) RETURN a.c ORDER BY a.c",
+        ),
+        (both("CALL (a) { CREATE (a)-[:R {n: V}]->(:B) }"), EDGES),
+        (
+            both("CALL (*) { CREATE (a)-[:R {n: V}]->(:B) CREATE (a)-[:S]->(:B) }"),
+            EDGES,
+        ),
+    ] {
+        assert_written((Cypher, WEB, &statement), check, counts);
+    }
+    let check = "MATCH ()-[r:R]->() RETURN count(*) * 100 + min(r.n) * 10 + max(r.n)";
+    for later in [
+        "CREATE (a)-[:S]->(:B)",
+        "WITH a MATCH (a)-[s:S]->() DELETE s",
+    ] {
+        let statement = format!(
+            "MATCH (a:A {{k: 1}}) UNWIND range(1, 5000) AS i \
+             CREATE (a)-[:R {{n: COUNT {{ (a)-[:S]->() }}}}]->(:B) {later}"
+        );
+        assert_written((Cypher, WEB, &statement), check, &[500_022_i64]);
     }
 }

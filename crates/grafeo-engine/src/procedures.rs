@@ -78,7 +78,8 @@ pub enum GraphAccess {
 /// without external access refuses one that reaches outside. It reads the
 /// graph through its [`ProcedureContext`], as the calling query sees it; it
 /// polls a [`Ticker`] in its work loops to stop at the query timeout, and the
-/// rows it returns count against the query's memory limit.
+/// rows it returns count against the query's memory limit. It may use the session that calls it,
+/// but must not wait for another thread that uses that session: neither would ever go on.
 ///
 /// # Stability: Experimental
 ///

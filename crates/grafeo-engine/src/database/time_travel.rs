@@ -72,6 +72,9 @@ impl From<ZonedDatetime> for TimePoint {
 /// [`GrafeoDB::as_of`](super::GrafeoDB::as_of)): its queries and reads see
 /// the committed state of that epoch, and a write is refused. It pins its
 /// epoch while it lives, so garbage collection keeps what it reads.
+///
+/// A view runs one call at a time, as a [`Session`] does: open one per thread for reads side by
+/// side.
 pub struct AsOfView {
     session: Session,
     epoch: EpochId,

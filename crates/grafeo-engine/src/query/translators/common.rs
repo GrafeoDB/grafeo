@@ -3227,7 +3227,8 @@ pub(crate) fn add_write_clause(
 /// clause creates; then the subqueries that do not are moved. In a `SET` an item may read what the
 /// one before it wrote, so there a subquery moves only when labels are all it checks. Where a value
 /// of it keeps one, in a comprehension, the labels it names are added last, once every row has its
-/// values; the others stay, since a property may need them (a closed graph type).
+/// values; the others stay, since a property may need them (a closed graph type). A count along
+/// one edge from a node of the row, of a type the clause does not make, needs no column.
 #[cfg(any(feature = "gql", feature = "cypher"))]
 fn values_before_the_clause(
     mut plan: LogicalOperator,
@@ -3245,12 +3246,17 @@ fn values_before_the_clause(
             || matches!(op, LogicalOperator::SetProperty(set) if adds_a_label(&set.input))
     }
     let edge = |element: &CreateElement| matches!(element, CreateElement::Edge { .. });
+    let mut types = Vec::new();
     let made: HashSet<String> = match &plan {
         LogicalOperator::Create(create)
             if create.elements.iter().any(edge) && create.property_values().any(has_subquery) =>
         {
             let bound = (create.input.as_ref()).and_then(|input| input.bound_variables(row));
             let own = (create.variables()).filter(|name| !bound.iter().any(|b| b.contains(*name)));
+            types.extend(create.elements.iter().filter_map(|element| match element {
+                CreateElement::Edge { edge_type, .. } => Some(edge_type.to_lowercase()),
+                CreateElement::Node { .. } => None,
+            }));
             own.map(ToString::to_string).collect()
         }
         op if adds_a_label(op) => HashSet::new(),
@@ -3262,11 +3268,22 @@ fn values_before_the_clause(
     let reads = |plan: &LogicalOperator| {
         (creates || checks_only_labels(plan)).then(|| subplan_variables(plan))?
     };
+    let bound = plan.bound_variables(row).unwrap_or_default();
+    let unchanged = |plan: &LogicalOperator| {
+        matches!(plan, LogicalOperator::Expand(edge)
+            if matches!(&*edge.input, LogicalOperator::NodeScan(from)
+                if from.label.is_none() && from.input.is_none())
+                && !edge.is_variable_length()
+                && plan.bound_variables(None)?.intersection(&bound).eq([&edge.from_variable])
+                && (types.is_empty() || !edge.edge_types.is_empty())
+                && !edge.edge_types.iter().any(|name| types.contains(&name.to_lowercase())))
+        .then(HashSet::new)
+    };
     // The plans of the values that keep a subquery, as text. Each label such a subquery checks is a
     // literal of its own, so it stands there in quotes; a chance match moves a label for nothing.
     let mut kept = Vec::new();
     let mut take = |value: &mut LogicalExpression| {
-        if !has_subquery(value) {
+        if !has_subquery(value) || names_in_subqueries(value, &unchanged).is_some() {
             return;
         }
         let mut read = HashSet::new();

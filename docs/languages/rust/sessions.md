@@ -65,3 +65,7 @@ session1.execute("INSERT (:Person {name: 'Alix'})")?;
 session1.commit()?;
 // Now session2 can see Alix
 ```
+
+## Threads
+
+A session runs one call at a time: threads that share a session wait for each other, reads included. To run statements side by side, open one session per thread.

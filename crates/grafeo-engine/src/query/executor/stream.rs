@@ -107,7 +107,7 @@ impl Drop for OwnedStreamGuard {
 ///
 /// # Stability: Experimental
 pub struct ResultStream<'session> {
-    operator: crate::session::OperatorSlot,
+    pub(crate) operator: crate::session::OperatorSlot,
     columns: Vec<String>,
     column_types: Vec<LogicalType>,
     deadline: Option<Instant>,
@@ -314,7 +314,7 @@ impl Iterator for RowIterator<'_> {
 ///
 /// # Stability: Experimental
 pub struct OwnedResultStream {
-    operator: crate::session::OperatorSlot,
+    pub(crate) operator: crate::session::OperatorSlot,
     columns: Vec<String>,
     column_types: Vec<LogicalType>,
     deadline: Option<Instant>,

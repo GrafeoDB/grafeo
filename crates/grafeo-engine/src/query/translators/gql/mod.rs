@@ -1202,6 +1202,9 @@ impl GqlTranslator {
                 after_optional_match =
                     matches!(clause, ast::QueryClause::Match(found) if found.optional);
             }
+            // The RETURN comes next, so an ORDER BY that starts the part after
+            // a NEXT sorts the columns of that, not those of the last WITH.
+            self.sort_scope.replace(None);
         } else {
             // Legacy path: process MATCH, then UNWIND, then MERGE separately
             for match_clause in &query.match_clauses {

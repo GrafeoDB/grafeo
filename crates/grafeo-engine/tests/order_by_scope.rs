@@ -1559,3 +1559,26 @@ fn a_return_after_a_sort_in_a_call_reads_the_import() {
         }
     }
 }
+
+/// An ORDER BY that starts the part after a NEXT reads the columns of the RETURN before it, not
+/// what an earlier WITH projected: it lost columns, or was "Undefined variable".
+#[test]
+fn an_order_by_after_next_reads_the_columns_of_the_return() {
+    let db = people();
+
+    for with in [
+        "WITH p.name AS n, p.age AS a",
+        "WITH DISTINCT p.name AS n, p.age AS a",
+    ] {
+        let query =
+            format!("MATCH (p:P) {with} RETURN a AS x, 5 AS c NEXT ORDER BY x LIMIT 1 RETURN *");
+        let result = db.execute(&query).unwrap();
+
+        assert_eq!(result.columns, ["x", "c"], "{query}");
+        assert_eq!(
+            result.rows(),
+            [vec![Value::Int64(19), Value::Int64(5)]],
+            "{query}"
+        );
+    }
+}

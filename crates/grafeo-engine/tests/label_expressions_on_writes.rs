@@ -508,3 +508,30 @@ fn cypher_refuses_an_expression_on_a_write() {
     session.execute_cypher("MERGE (n:A:B {k: 1})").unwrap();
     assert_eq!(nodes(&session), vec!["1:A,B"]);
 }
+
+// ---------------------------------------------------------------------------
+// A WHERE inside the pattern of a write
+// ---------------------------------------------------------------------------
+
+/// A write makes what its pattern names, so a condition inside it is an error. It was ignored:
+/// `MERGE (n:P WHERE n.age > 30)` found Mia, who is 20.
+#[test]
+fn a_write_refuses_a_where_inside_its_pattern() {
+    for statement in [
+        "MERGE (n:P WHERE n.age > 30) RETURN n.k",
+        "INSERT (n:P WHERE n.age > 30)",
+        "INSERT (:P WHERE true)",
+        "INSERT (:P)-[:R]->(n:P WHERE n.age > 30)",
+        "INSERT (:P)-[r:R WHERE r.w > 1]->(:P)",
+        "MATCH (m:P) INSERT (m WHERE m.age > 30)-[:R]->(:P)",
+        "MATCH (m:P) INSERT (n:P WHERE n.age > 30)",
+    ] {
+        let (_db, session) = fresh();
+        run_all(&session, &["INSERT (:P {k: 1, age: 20})"]);
+
+        let error = session.execute(statement).expect_err(statement).to_string();
+
+        assert!(error.contains("not a WHERE"), "{statement}: {error}");
+        assert_eq!(nodes(&session), ["1:P"], "{statement}");
+    }
+}

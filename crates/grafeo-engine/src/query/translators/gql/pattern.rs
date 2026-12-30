@@ -30,6 +30,12 @@ impl GqlTranslator {
                 ),
             )));
         }
+        if lone.is_some_and(|node| node.where_clause.is_some()) {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                "MERGE takes labels and properties on its node, not a WHERE",
+            )));
+        }
         let (variable, labels, match_properties) = match &merge_clause.pattern {
             ast::Pattern::Node(node) => {
                 let var = node
@@ -865,6 +871,7 @@ impl GqlTranslator {
         from_variable: String,
         to_variable: String,
     ) -> Result<CreateElement> {
+        refuse_inserted_where(edge.where_clause.as_ref())?;
         Ok(CreateElement::Edge {
             variable: edge.variable.clone(),
             from_variable,
@@ -915,6 +922,23 @@ fn written_labels(node: &ast::NodePattern, statement: &str) -> Result<Vec<String
     )))
 }
 
+/// Checks that a node or edge of an INSERT has no `condition`: the INSERT makes
+/// what the pattern names, so there is nothing to choose from.
+///
+/// # Errors
+///
+/// A semantic error for a WHERE inside the pattern.
+fn refuse_inserted_where(condition: Option<&ast::Expression>) -> Result<()> {
+    if condition.is_none() {
+        return Ok(());
+    }
+    Err(Error::from(QueryError::new(
+        QueryErrorKind::Semantic,
+        "INSERT takes labels and properties on its nodes and edges, not a WHERE: put the \
+         condition in a WHERE before the INSERT",
+    )))
+}
+
 /// How an INSERT treats a node pattern: returns its variable and whether it is
 /// a new node.
 ///
@@ -931,6 +955,7 @@ pub(super) fn insert_endpoint(
     bare_is_new: bool,
     names: &GeneratedNames,
 ) -> Result<(String, bool)> {
+    refuse_inserted_where(node.where_clause.as_ref())?;
     let Some(variable) = &node.variable else {
         return Ok((names.next_unnamed("_anon_"), true));
     };

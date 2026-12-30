@@ -246,6 +246,7 @@ Correctness release: many queries that returned wrong rows, or changed the wrong
 - **A `FILTER` after an `EXISTS` reads only the rows the `EXISTS` keeps**: `FILTER EXISTS { MATCH (a)-[:R]->()-[:R]->() } FILTER 100 / a.k > 1` failed with a division by zero from a row the first filter drops.
 - **A write after a `text_score` reaches every row**: `MATCH (n:Doc) WHERE text_score(n.body, 'lisbon') < 0.5 SET n.body = 'porto'` scored the rows after the first 2,048 against the texts it had just written, so some were left out without an error. The same held for an `INSERT` of texts. Such a write now reads its rows first.
 - **A `WHERE` inside the pattern of an `INSERT` or a `MERGE` of one node is an error**: it was ignored, so `MERGE (n:P WHERE n.age > 30)` found a node of any age. Put the condition in a `WHERE` before the write.
+- **A datetime from the epoch whose local time is out of range is an error**: `datetime({epochMillis: 9223372036854775, timezone: '+02:00'})` was in the year -290308; it is `22008` now, as from other fields.
 
 ### Contributors
 

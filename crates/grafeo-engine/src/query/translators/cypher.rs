@@ -3433,6 +3433,13 @@ impl CypherTranslator {
                              (a)-[:TYPE]->(b) or (a)<-[:TYPE]-(b)",
                         )));
                     }
+                    if rel.where_clause.is_some() {
+                        return Err(Error::from(QueryError::new(
+                            QueryErrorKind::Semantic,
+                            "CREATE takes a type and properties on a relationship, not a WHERE: \
+                             put the condition in a WHERE before the CREATE",
+                        )));
+                    }
                     let target_variable = self.push_created_node(&rel.target, elements)?;
                     // openCypher gives a created relationship exactly one type.
                     let edge_type = rel.types.first().cloned().ok_or_else(|| {

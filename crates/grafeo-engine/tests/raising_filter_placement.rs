@@ -24,6 +24,8 @@
 )]
 
 use grafeo_common::types::{NodeId, Value};
+#[cfg(feature = "sql-pgq")]
+use grafeo_common::utils::gqlstatus::GqlStatus;
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::query::optimizer::{PlannerRule, PlannerRules};
 use grafeo_engine::session::Session;
@@ -758,5 +760,111 @@ fn a_filter_after_an_exists_reads_only_the_rows_it_keeps() {
             .unwrap_or_else(|error| panic!("{exists}: {error}"));
 
         assert_eq!(found.rows(), [vec![Value::Int64(5)]], "{exists}");
+    }
+}
+
+/// `:P` nodes with a two-hop path, one per kind of `k`, and one of `k = 5` without it.
+fn paths_from_every_kind() -> GrafeoDB {
+    let db = GrafeoDB::new_in_memory();
+    for k in ["0", "5", "'x'", "true", "1.5", "[5]", "null"] {
+        db.execute(&format!(
+            "INSERT (:P {{k: {k}, name: \"{k}\"}})-[:R]->(:Q)-[:R]->(:Q)"
+        ))
+        .unwrap();
+    }
+    db.execute("INSERT (:P {k: 5, name: 'alone'})").unwrap();
+    db
+}
+
+/// The query of `filter`, written after an EXISTS that runs as a join.
+fn after_an_exists(filter: &str) -> String {
+    format!(
+        "MATCH (a:P) FILTER EXISTS {{ MATCH (a)-[:R]->()-[:R]->() }} FILTER {filter} \
+         RETURN a.name"
+    )
+}
+
+/// An `IN` over values raises on no kind of value, so it filters the rows before the EXISTS
+/// starts from them: it waited for the EXISTS of every node.
+#[test]
+fn an_in_after_an_exists_runs_before_it() {
+    let session = paths_from_every_kind().session();
+    let depth = |plan: &str, text: &str| {
+        let line = plan.lines().find(|line| line.contains(text));
+        let line = line.unwrap_or_else(|| panic!("no `{text}` in {plan}"));
+        line.len() - line.trim_start().len()
+    };
+    for (filter, runs_before) in [
+        ("a.k IN [5, 'x']", true),
+        ("NOT a.k IN [5, 'x']", true),
+        ("id(a) IN [0, 1]", true),
+        ("a.k IN [5, 100 / a.j]", false),
+    ] {
+        let plan = plan_of(&session, &after_an_exists(filter));
+        assert_eq!(
+            depth(&plan, " In ") > depth(&plan, "Semi"),
+            runs_before,
+            "{filter}: {plan}"
+        );
+    }
+}
+
+/// The rows of such an `IN` over every kind of value, and beside a check that raises on a row it
+/// drops, which stays after it.
+#[test]
+fn an_in_after_an_exists_keeps_its_rows() {
+    let session = paths_from_every_kind().session();
+    for (filter, expected) in [
+        ("a.k IN [5, 'x', null]", vec!["'x'", "5"]),
+        ("NOT a.k IN [5, 'x']", vec!["0", "1.5", "[5]", "true"]),
+        ("NOT a.k IN [5, null]", vec![]),
+        ("a.k IN [[5], true]", vec!["[5]", "true"]),
+        ("a.k IN []", vec![]),
+        ("a.k IN [5, 1.5] AND 100 / a.k > 1", vec!["1.5", "5"]),
+    ] {
+        let expected: Vec<String> = (expected.iter())
+            .map(|name| format!("{:?}", [Value::from(*name)]))
+            .collect();
+        assert_eq!(
+            sorted(&session, &after_an_exists(filter)),
+            Ok(expected),
+            "{filter}"
+        );
+    }
+}
+
+/// SQL/PGQ compares no string with a number, so an `IN` raises there: it keeps its place after
+/// the check written before it, and its error on a row that check keeps.
+#[cfg(feature = "sql-pgq")]
+#[test]
+fn an_in_of_sql_pgq_keeps_its_place_and_its_error() {
+    let db = GrafeoDB::new_in_memory();
+    db.execute(
+        "INSERT (:P {k: 5, name: 'Gus'})-[:R]->(:Q {k: 1}), (:P {k: 'x', name: 'Mia'})-[:R]->(:Q {k: 1})",
+    )
+    .unwrap();
+    for check in ["a.k IN [5, 7]", "NOT a.k IN [6, 7]"] {
+        for pattern in ["(a:P)", "(a:P)-[:R]->(b:Q)"] {
+            let names = |before: &str| {
+                db.execute_sql(&format!(
+                    "SELECT name FROM GRAPH_TABLE (MATCH {pattern} WHERE {before}{check} \
+                     COLUMNS (a.name AS name))"
+                ))
+                .map(|found| found.rows().to_vec())
+                .map_err(|error| GqlStatus::from(&error).as_str().to_string())
+            };
+            assert_eq!(
+                names("a.name = 'Gus' AND "),
+                Ok(vec![vec![Value::from("Gus")]]),
+                "{pattern} {check}"
+            );
+            for before in ["", "a.name = 'Mia' AND "] {
+                assert_eq!(
+                    names(before),
+                    Err("22G04".to_string()),
+                    "{pattern} {before}{check}"
+                );
+            }
+        }
     }
 }

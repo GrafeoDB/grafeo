@@ -524,3 +524,20 @@ HZ4|gql 389fc8842d The value reads the graph before the clause, for every row (I
 HZ5|cypher 0197c21812 A SET that also adds a label computes a COUNT with a MATCH before the clause; 0.6.4 refused it with an internal error.
 HZ6|cypher e77fdc296f The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 refused the SET, so nothing was stored.
 HZ6|gql e77fdc296f The value reads the graph before the clause, for every row (ISO/IEC 39075 13.2); 0.6.4 refused the SET, so nothing was stored.
+DX17|gql 74fc72ae5f #901 removed stray spaces from the message; same code
+DX18|gql 74fc72ae5f #901 removed stray spaces from the message; same code
+DX19|gql 74fc72ae5f #901 removed stray spaces from the message; same code
+DX20|gql 74fc72ae5f #901 removed stray spaces from the message; same code
+DX24|gql 167ee536df #901 removed stray spaces from the message; same code
+HY1|cypher 900faffff2 A WHERE inside a relationship of a CREATE is refused, as inside a node; 0.6.4 ignored it and created the relationship.
+HY2|gql 873e5862c6 An INSERT makes one edge for each it names, so a quantifier is refused; 0.6.4 ignored it.
+HY3|gql 873e5862c6 As HY2.
+HY4|gql 873e5862c6 As HY2, for a path length.
+HY5|cypher b16b37e1c6 The refused statements HY1 to HY4 created nothing; 0.6.4 made an edge for each.
+HY5|gql b16b37e1c6 As HY5 in Cypher.
+IA31|gql 1ff05d4abc A SET reads the other node before the clause, for every row (ISO/IEC 39075 13.3); 0.6.4 read what the row before had written.
+IA32|cypher 1ff05d4abc A SET reads the other node before the clause, for every row (ISO/IEC 39075 13.3); 0.6.4 read what the row before had written.
+IA61|gql cb68b51e19 As IA31, with a map; the sums over the rows of one node are as before.
+IA62|cypher cb68b51e19 As IA32, with a map; the sums over the rows of one node are as before.
+IA101|gql d57a90a339 Equal texts get one score, computed before the item writes; 0.6.4 scored each row against the texts the rows before it had changed.
+IA102|cypher d57a90a339 Equal texts get one score, computed before the item writes; 0.6.4 scored each row against the texts the rows before it had changed.

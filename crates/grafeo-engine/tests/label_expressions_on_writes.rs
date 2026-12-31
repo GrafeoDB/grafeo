@@ -535,3 +535,86 @@ fn a_write_refuses_a_where_inside_its_pattern() {
         assert_eq!(nodes(&session), ["1:P"], "{statement}");
     }
 }
+
+/// So it is in Cypher, where the parser takes a condition on a relationship only: `CREATE` made
+/// the relationship whatever it said.
+#[test]
+fn a_cypher_write_refuses_a_where_inside_its_relationship() {
+    for statement in [
+        "CREATE (:P)-[r:R WHERE r.w > 1]->(:P)",
+        "CREATE (:P)<-[:R {w: 1} WHERE false]-(:P)",
+        "MATCH (a:P) CREATE (a)-[r:R WHERE r.w > 1]->(:P)",
+        "MATCH (a:P) FOREACH (i IN [1] | CREATE (a)-[r:R WHERE r.w > 1]->(:P))",
+        "MATCH (a:P) CALL { WITH a CREATE (a)-[r:R WHERE r.w > 1]->(:P) }",
+        "MATCH (a:P) MERGE (a)-[r:R WHERE r.w > 1]->(:P)",
+    ] {
+        let (_db, session) = fresh();
+        run_all(&session, &["INSERT (:P {k: 1})"]);
+
+        let error = session.execute_cypher(statement).expect_err(statement);
+
+        assert!(error.to_string().contains("WHERE"), "{statement}: {error}");
+        assert!(
+            error.to_string().starts_with("GRAFEO-Q002"),
+            "{statement}: {error}"
+        );
+        assert_eq!(nodes(&session), ["1:P"], "{statement}");
+    }
+
+    // In a pattern to match it still chooses.
+    let (_db, session) = fresh();
+    run_all(
+        &session,
+        &["INSERT (:P {k: 1})-[:R {w: 1}]->(:P {k: 2})-[:R {w: 5}]->(:P {k: 3})"],
+    );
+    session
+        .execute_cypher("MATCH (a)-[r:R WHERE r.w > 1]->() CREATE (:Q {k: a.k + 10})")
+        .unwrap();
+    assert_eq!(nodes(&session), ["12:Q", "1:P", "2:P", "3:P"]);
+}
+
+/// An INSERT makes each edge once, so a quantifier on it is an error: it made one edge whatever
+/// the quantifier said.
+#[test]
+fn an_insert_refuses_a_quantified_edge() {
+    for edge in [
+        "-[:R]->{2}",
+        "-[:R]->{1}",
+        "-[:R]->{0,}",
+        "-[:R]->{,3}",
+        "-[:R {w: 1}]->{1,3}",
+        "-[:R]->+",
+        "-[:R]->*",
+        "-[:R]->?",
+        "<-[:R]-{2}",
+        "-[:R*]->",
+        "-[:R*2]->",
+        "-[:R*1..3]->",
+    ] {
+        for statement in [
+            format!("INSERT (:P){edge}(:P)"),
+            format!("CREATE (:P){edge}(:P)"),
+            format!("INSERT (:P)-[:S]->(:P){edge}(:P)"),
+            format!("MATCH (a:P) INSERT (a){edge}(:P)"),
+            format!("MATCH (a:P) CALL (a) {{ INSERT (a){edge}(:P) }} RETURN a.k"),
+        ] {
+            let (_db, session) = fresh();
+            run_all(&session, &["INSERT (:P {k: 1})"]);
+
+            let error = session.execute(&statement).expect_err(&statement);
+
+            assert!(
+                error.to_string().starts_with("GRAFEO-Q002")
+                    && error.to_string().contains("quantifier"),
+                "{statement}: {error}"
+            );
+            assert_eq!(nodes(&session), ["1:P"], "{statement}");
+        }
+    }
+    for part in ["((:P)-[:R]->(:P)){2}", "(:P) ((:P)-[:R]->(:P))+ (:P)"] {
+        let (_db, session) = fresh();
+        let error = session.execute(&format!("INSERT {part}")).expect_err(part);
+        assert!(error.to_string().contains("quantified"), "{part}: {error}");
+        assert_eq!(nodes(&session), Vec::<String>::new(), "{part}");
+    }
+}

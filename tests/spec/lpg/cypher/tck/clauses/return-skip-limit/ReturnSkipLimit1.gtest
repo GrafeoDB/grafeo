@@ -186,7 +186,7 @@ tests:
   - name: s9_floating_point_skip_should_fail
     xfail:
       spec: "openCypher TCK 2024.3 ReturnSkipLimit1: [9] Floating point SKIP should fail"
-      issue: "fix in 0.6.5"
+      issue: "fix in 0.6.6"
     setup:
       - |
         CREATE (s:Person {name: 'Steven'}),

@@ -2,7 +2,6 @@
 
 use super::chunk::{DEFAULT_CHUNK_SIZE, DataChunk};
 use super::memory::chunk_heap_bytes;
-use super::operators::{Operator, OperatorResult};
 
 /// How much the values of a held chunk may take on the heap before no more rows
 /// move into it: they are counted only once it comes out.
@@ -18,10 +17,9 @@ const HEAP_LIMIT: usize = 1 << 20;
 /// for values than its rows are counted for. Rows with large values come out
 /// in smaller chunks, so that they are counted soon.
 ///
-/// A sink [pushes](Self::push) its chunks and takes the last with
-/// [`finish`](Self::finish); an operator that pulls its input calls
-/// [`next`](Self::next). Rows are held in at most one chunk, not counted until
-/// it comes out.
+/// Its user [pushes](Self::push) the chunks and takes the last with
+/// [`finish`](Self::finish). Rows are held in at most one chunk, not counted
+/// until it comes out.
 #[derive(Default)]
 pub struct ChunkPacker {
     held: Option<DataChunk>,
@@ -32,8 +30,6 @@ pub struct ChunkPacker {
     /// Whether a chunk with rows came in: one without is given out only if it
     /// is all there is, for its column types.
     has_rows: bool,
-    /// Whether the input of `next` ended.
-    ended: bool,
 }
 
 impl ChunkPacker {
@@ -84,26 +80,6 @@ impl ChunkPacker {
             without_hidden_rows(held)
         })
     }
-
-    /// The next packed chunk of `input`, `None` at its end, after which `input`
-    /// is not asked again. Checks the deadline for each chunk it reads.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of `input`, or of a deadline that passed.
-    pub fn next(&mut self, input: &mut dyn Operator) -> OperatorResult {
-        while !self.ended {
-            let Some(chunk) = input.next()? else {
-                self.ended = true;
-                return Ok(self.finish());
-            };
-            super::deadline::check()?;
-            if let Some(packed) = self.push(chunk) {
-                return Ok(Some(packed));
-            }
-        }
-        Ok(None)
-    }
 }
 
 /// `chunk`, with its selected rows alone where they are few.
@@ -130,7 +106,6 @@ mod tests {
     use crate::execution::selection::SelectionVector;
     use crate::execution::vector::ValueVector;
     use grafeo_common::types::{LogicalType, Value};
-    use std::collections::VecDeque;
 
     /// The rows from which a chunk stays whole.
     const HALF: i64 = 1024;
@@ -157,49 +132,15 @@ mod tests {
         chunk
     }
 
-    /// Chunks given out as they are; it must not be asked after its end.
-    struct Chunks(Option<VecDeque<DataChunk>>);
-
-    impl Operator for Chunks {
-        fn next(&mut self) -> OperatorResult {
-            let chunks = self.0.as_mut().expect("not asked after the end");
-            let chunk = chunks.pop_front();
-            if chunk.is_none() {
-                self.0 = None;
-            }
-            Ok(chunk)
-        }
-
-        fn reset(&mut self) {}
-
-        fn name(&self) -> &'static str {
-            "Chunks"
-        }
-
-        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
-            self
-        }
-    }
-
-    /// What the packer makes of `chunks`; pushed, they give the same, and no
-    /// chunk has more room for values than it is counted for.
+    /// What the packer makes of `chunks`: no chunk has more room for values
+    /// than it is counted for.
     fn packed(chunks: impl Fn() -> Vec<DataChunk>) -> Vec<DataChunk> {
-        let mut input = Chunks(Some(chunks().into()));
         let mut packer = ChunkPacker::default();
-        let mut out = Vec::new();
-        while let Some(chunk) = packer.next(&mut input).unwrap() {
-            out.push(chunk);
-        }
-        assert!(packer.next(&mut input).unwrap().is_none());
-
-        let mut packer = ChunkPacker::default();
-        let mut pushed: Vec<DataChunk> = chunks()
+        let mut out: Vec<DataChunk> = chunks()
             .into_iter()
             .filter_map(|chunk| packer.push(chunk))
             .collect();
-        pushed.extend(packer.finish());
-        assert_eq!(sizes(&pushed), sizes(&out));
-        assert_eq!(rows(&pushed), rows(&out));
+        out.extend(packer.finish());
         for chunk in &out {
             let room: usize = chunk.columns().iter().map(ValueVector::slot_bytes).sum();
             let counted = chunk_bytes(chunk) - size_of::<DataChunk>();

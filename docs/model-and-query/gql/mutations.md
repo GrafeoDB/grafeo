@@ -52,6 +52,8 @@ MATCH (p:Person)
 SET p.displayName = p.firstName + ' ' + p.lastName
 ```
 
+A `SET` runs one row at a time. A value reads what earlier rows wrote through a variable that the same `SET` writes, so `SET p.n = p.n + x` adds up over the rows. Through any other variable it reads the graph as it was before the `SET` (since 0.6.5): `MATCH (a:P)-[:R]->(b:P) SET a.k = b.k + 1` gives each `a` the old `k` of its `b`, in any order of the rows. If the `SET` writes both variables (`SET a.k = b.k + 1, b.seen = true`), read the value first: `WITH a, b, b.k + 1 AS v SET a.k = v, b.seen = true`.
+
 A property holds a value, never a node, an edge or a path, nor a list or a map with one in it. Writing one (`SET p.friend = q`, `INSERT (:Team {members: collect(q)})`) raises an invalid value type error (`22G12`), and the statement writes nothing. Create an edge to point at a node, or store ids:
 
 ```sql

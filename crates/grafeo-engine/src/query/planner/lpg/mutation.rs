@@ -744,6 +744,12 @@ impl super::Planner {
         &self,
         merge_rel: &MergeRelationshipOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // No translator makes this operator; the browser package goes without it.
+        if cfg!(target_arch = "wasm32") {
+            return Err(Error::Internal(
+                "MERGE of a relationship has no plan".into(),
+            ));
+        }
         let (input_op, mut columns) = self.plan_operator(&merge_rel.input)?;
         let first = self
             .reads_rows_first(|| super::after_write::edge_merge_reads_its_rows_first(merge_rel));

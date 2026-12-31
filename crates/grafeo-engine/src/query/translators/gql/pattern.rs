@@ -871,6 +871,13 @@ impl GqlTranslator {
         from_variable: String,
         to_variable: String,
     ) -> Result<CreateElement> {
+        if edge.min_hops.is_some() || edge.max_hops.is_some() || edge.questioned {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                "INSERT makes one edge for each it names, without a quantifier such as `{2}`, `+`, \
+                 `*` or `?`",
+            )));
+        }
         refuse_inserted_where(edge.where_clause.as_ref())?;
         Ok(CreateElement::Edge {
             variable: edge.variable.clone(),

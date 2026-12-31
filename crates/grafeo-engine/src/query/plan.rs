@@ -3168,6 +3168,18 @@ impl LogicalExpression {
         matches!(self, Self::Variable(name) if name == STAR)
     }
 
+    /// The built-in function this calls, if it is a call of one.
+    #[cfg(any(feature = "gql", feature = "cypher", test))]
+    pub(crate) fn called(&self) -> Option<BuiltinFunction> {
+        match self {
+            Self::FunctionCall {
+                callee: Callee::Builtin(function),
+                ..
+            } => Some(*function),
+            _ => None,
+        }
+    }
+
     /// A call of `function` the planner or a translator makes itself (a
     /// label in a pattern becomes `hasLabel`), named by the function's name.
     #[must_use]

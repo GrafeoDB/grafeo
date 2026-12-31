@@ -691,8 +691,9 @@ jobs:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
 
-  # The statement limits hold on the stack they promise (see MAX_PLAN_DEPTH): the
-  # deepest statements run on a 640 KiB thread, and an overflow aborts the job.
+  # The statement limits hold on a small stack (see MAX_PLAN_DEPTH): most kinds of
+  # statement run at their longest on a 640 KiB thread, the few that need more run
+  # shorter or on a larger one, and an overflow aborts the job.
   #
   # Covers real `release` (link-time optimization, one codegen unit), which ships and
   # whose frames differ from `ci-release`, with the workspace's feature set, as the

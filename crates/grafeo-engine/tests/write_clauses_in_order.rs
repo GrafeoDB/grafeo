@@ -24,7 +24,7 @@ const LANGUAGES: [&str; 2] = ["gql", "cypher"];
 /// The clauses, in Cypher (`INSERT` is GQL's `CREATE`), over rows of `a`, `r`
 /// and `b`: a node, its edge and the next node of a cycle, so that each node
 /// is `a` in one row and `b` in another.
-const CLAUSES: [&str; 16] = [
+const CLAUSES: [&str; 21] = [
     "CREATE (a)-[:R]->(:A)",
     "CREATE (:B {n: COUNT { (b)-->(:A) }})",
     "SET a.v = 1",
@@ -33,6 +33,11 @@ const CLAUSES: [&str; 16] = [
     "SET a += {v: 5}",
     "SET a += r",
     "SET a = b",
+    "SET b += a",
+    "SET r = b",
+    "SET a.v = endNode(r).v",
+    "SET b.v = CASE WHEN a.k > 1 THEN properties(a).v END",
+    "SET a.v = size(labels(b)), a:X",
     "SET a:X",
     "REMOVE b:X",
     "REMOVE b.v",

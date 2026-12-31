@@ -2018,8 +2018,9 @@ impl Optimizer {
     /// `join`, whose sides only keep or drop rows, under a filter by `predicate`: the
     /// conjuncts that read only what its rows bind filter them before the subqueries
     /// start from them. One that may raise stays above, as the subqueries are written
-    /// before it and drop rows it must not meet. In a frame of its own: the caller's is
-    /// on the stack once per level of the plan.
+    /// before it and drop rows it must not meet; an `IN` over values raises only where
+    /// two kinds do not compare. In a frame of its own: the caller's is on the stack once
+    /// per level of the plan.
     #[inline(never)]
     fn push_filter_below_subqueries(
         &self,
@@ -2028,7 +2029,9 @@ impl Optimizer {
     ) -> LogicalOperator {
         let bound = bound_columns(&join.left);
         let (below, above) = self.keeping_written_order(conjuncts(predicate), |conjunct| {
-            !cannot_raise(conjunct, self.equal_across_kinds)
+            let in_a_list =
+                self.equal_across_kinds == EqualAcrossKinds::False && looks_a_value_up(conjunct);
+            !(in_a_list || cannot_raise(conjunct, self.equal_across_kinds))
                 || bound
                     .as_ref()
                     .is_none_or(|bound| !self.extract_variables(conjunct).is_subset(bound))
@@ -2754,7 +2757,7 @@ fn is_end_of_an_edge(expr: &LogicalExpression) -> bool {
 
 /// Whether `expr` gives a value without raising: a literal, a parameter, a property, also of an
 /// end of an edge, `id(variable)`, a list of those, or a vector or text function over them.
-fn reads_a_value(expr: &LogicalExpression) -> bool {
+pub(crate) fn reads_a_value(expr: &LogicalExpression) -> bool {
     match expr {
         LogicalExpression::Literal(_)
         | LogicalExpression::Parameter(_)
@@ -2762,6 +2765,22 @@ fn reads_a_value(expr: &LogicalExpression) -> bool {
         LogicalExpression::List(items) => items.iter().all(reads_a_value),
         LogicalExpression::MapAccess { base, .. } => is_end_of_an_edge(base),
         other => closing_hops::id_of(other).is_some() || is_search_call(other),
+    }
+}
+
+/// Whether `expr` is `value IN values`, also under `NOT`, which gives null for what is no list.
+fn looks_a_value_up(expr: &LogicalExpression) -> bool {
+    match expr {
+        LogicalExpression::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => looks_a_value_up(operand),
+        LogicalExpression::Binary {
+            left,
+            op: BinaryOp::In,
+            right,
+        } => reads_a_value(left) && reads_a_value(right),
+        _ => false,
     }
 }
 
@@ -4486,6 +4505,42 @@ mod tests {
                 }],
             });
             assert_eq!(optimized(written), expected.explain_tree());
+        }
+
+        /// An `IN` over values after an EXISTS filters the rows below its join. Where a
+        /// comparison of two kinds raises, it may raise on a row the EXISTS drops, and
+        /// stays above.
+        #[test]
+        fn an_in_moves_below_an_exists_only_where_it_cannot_raise() {
+            let looked_up = compare(
+                property("f", "size"),
+                BinaryOp::In,
+                LogicalExpression::List(vec![LogicalExpression::Literal(Value::Int64(3))]),
+            );
+            let exists = LogicalExpression::ExistsSubquery(Box::new(filter(
+                equals(property("m", "path"), property("f", "path")),
+                scan("m", Some("Model"), None),
+            )));
+            for (rule, moves) in [
+                (EqualAcrossKinds::False, true),
+                (EqualAcrossKinds::Raises, false),
+            ] {
+                let written = filter(
+                    looked_up.clone(),
+                    filter(exists.clone(), scan("f", Some("File"), None)),
+                );
+                let plan = Optimizer::new()
+                    .with_equal_across_kinds(rule)
+                    .optimize(LogicalPlan::new(written))
+                    .unwrap();
+                let plan = plan.root.explain_tree();
+                let line = |text: &str| {
+                    plan.lines()
+                        .position(|line| line.contains(text))
+                        .unwrap_or_else(|| panic!("no `{text}` in {plan}"))
+                };
+                assert_eq!(line(" In ") > line("Semi"), moves, "{rule:?}: {plan}");
+            }
         }
 
         /// `UNWIND $rows AS item MATCH (s), (d) WHERE id(s) = item.src AND

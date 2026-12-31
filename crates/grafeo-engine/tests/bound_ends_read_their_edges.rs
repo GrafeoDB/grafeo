@@ -274,7 +274,7 @@ fn a_match_after_a_bound_end_reads_its_rows_edges() {
             if case.scans_today {
                 xfail(
                     "a MATCH whose end or edge the input binds reads that row's edges",
-                    "fix in 0.6.5",
+                    "fix in 0.6.6",
                     bounded,
                 );
             } else {

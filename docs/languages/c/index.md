@@ -150,7 +150,7 @@ All `grafeo_open*` functions return `NULL` on error. A handle lives until `grafe
 
 ## Thread Stack Size
 
-A statement at the nesting limits needs up to 640 KiB of stack while it is parsed, planned and run. Call Grafeo from a thread with at least that much: the main thread has more, but some platforms give a thread the application creates less by default. On a smaller stack a deeply nested statement can overflow the stack instead of failing with the limit's error. The same holds for the Go, Dart and C# packages, which call this library.
+A statement at the nesting limits needs up to about 768 KiB of stack while it is parsed, planned and run. Call Grafeo from a thread with at least 1 MiB: some platforms give a thread the application creates less by default. In the `all` library, a Gremlin condition of about 60 steps needs up to about 1280 KiB, more than the main thread of a Windows program has by default: run those on a thread with 2 MiB. On a smaller stack a deeply nested statement can overflow the stack instead of failing with the limit's error. The same holds for the Go, Dart and C# packages, which call this library.
 
 ## Query Execution
 

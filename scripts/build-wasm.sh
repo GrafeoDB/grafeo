@@ -253,8 +253,8 @@ echo "  Gzip:   $(( GZ_SIZE / 1024 )) KB"
 # 2432 KB, with more engine and binding fixes to come, so its limit rises
 # by 32 KB to 2464 KB; its warning stays at 2304 KB.
 # 0.6.5 optimizes with wasm-opt above, so sizes are measured post-opt. Measured
-# for 0.6.5: lite 1,764,403 and full 2,549,397 gzipped, 33,630 and 44,704 over
-# 0.6.4, leaving 18,293 and 30,436 under the limits. The limits are the 3% line
+# for 0.6.5: lite 1,775,121 and full 2,577,491 gzipped, 44,348 and 72,798 over
+# 0.6.4, leaving 7,575 and 2,342 under the limits. The limits are the 3% line
 # over 0.6.4 (lite 1,782,696, full 2,579,833), warning at the 0.6.4 baseline.
 if [[ "$FEATURES" == *"full"* ]]; then
     WARN_THRESHOLD=2504693   # 0.6.4 published gzip

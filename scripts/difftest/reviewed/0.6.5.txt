@@ -93,7 +93,7 @@ GA19|gql 83311826bd What GA16 and GA18 left: the second SET wrote and the first 
 GE5|gql 4facceec28 A stored procedure that writes runs for all 2,100 rows, also under a LIMIT 1; 0.6.4 stopped after the first 1,024.
 GE7|cypher 4facceec28 A stored procedure that writes runs for all 2,100 rows, also under a LIMIT 1; 0.6.4 stopped after the first 1,024.
 GF2|gql 6b5dc9205d The m that CALL yields is a number, so a pattern cannot end at it: 22G12; 0.6.4 matched any node there and returned its id as m.
-GF9|gql ecb8b80ca1 INSERT cannot make a node under the name CALL yields; 0.6.4 made one and lost the yielded value.
+GF9|gql ecb8b80ca1 CREATE cannot make a node under the name CALL yields; 0.6.4 made one and lost the yielded value.
 GF10|gql 57d395cb95 MERGE cannot make a node under the name CALL yields; 0.6.4 merged one and lost the yielded value.
 GF11|cypher 74e4c416a9 WITH * takes the names CALL yields along; 0.6.4 did not know m after it.
 GF12|cypher 2092c788a8 RETURN * holds the names CALL yields and groups by them; 0.6.4 left m out and counted over both of its values.

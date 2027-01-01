@@ -21,7 +21,7 @@ version = "0.6.5"
 source = { editable = "." }
 dependencies = [
     { name = "solvor", version = "0.6.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
-    { name = "solvor", version = "1.1.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
+    { name = "solvor", version = "1.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
 ]
 
 [package.optional-dependencies]
@@ -225,20 +225,20 @@ wheels = [
 
 [[package]]
 name = "solvor"
-version = "1.1.0"
+version = "1.1.1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.13'",
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ea/22/cf90787c3fff42c5dfe513c9d499381a2986f11440ffc954fc58f88659b2/solvor-1.1.0.tar.gz", hash = "sha256:7f2785cc0c286593e6873e214b9dea8f1aab9d50d046dd7592838bc2ca38b748", size = 141904, upload-time = "2026-12-09T22:26:41.367Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cd/18/0fcff915db14e7935e364f097dbdc67edcf3f41191a183f5a6dc1d0c267b/solvor-1.1.1.tar.gz", hash = "sha256:9a84f4c80e2b331803f8cf9a92fde2692ab70db41fddcc2b36f987364aaa7819", size = 141882, upload-time = "2026-12-27T19:10:15.064Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3c/91/e30387286b799437f706ac202c430329af008061b656ed2cec9cc969c674/solvor-1.1.0-cp313-abi3-macosx_10_12_x86_64.whl", hash = "sha256:f579ac0d64e489cc7f53157e00bcf03db8c908521657f1a8e9111c4c80a697f9", size = 459226, upload-time = "2026-12-09T22:26:30.859Z" },
-    { url = "https://files.pythonhosted.org/packages/6d/28/58e4f63e091e788719bc87e69ec9dbfe3188528ba24810ff460d1cd78e47/solvor-1.1.0-cp313-abi3-macosx_11_0_arm64.whl", hash = "sha256:3adb664cff91fb5723e01d8b10da74e1d66b10e608305bfe709ec0bf49358365", size = 450011, upload-time = "2026-12-09T22:26:32.565Z" },
-    { url = "https://files.pythonhosted.org/packages/17/66/9e7dbfda077a6b7fda295f643b14547aadec8540001f52755cf4b79f6b82/solvor-1.1.0-cp313-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:024fce6780ad777796a0ba7e2fe76778ffd108077be1c1e0fbcf18ab8a6f8cb2", size = 477522, upload-time = "2026-12-09T22:26:33.856Z" },
-    { url = "https://files.pythonhosted.org/packages/21/03/235b3e1f3756f02c577510d3c833838cd2193719cc8c738c1aad2284001c/solvor-1.1.0-cp313-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:e681621a68390d1d93e192d63f0557619cf347c8259cef9ec52cfe18cfd524fe", size = 480790, upload-time = "2026-12-09T22:26:35.227Z" },
-    { url = "https://files.pythonhosted.org/packages/be/a5/115fe8a122e647bcddcee6227a7f2d234975b1da9973d5930f1d626c02ec/solvor-1.1.0-cp313-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:4b360e97fad5b3cf0bb400d4a789a9883b5b809cd720dd51291cf0cea2003b35", size = 654847, upload-time = "2026-12-09T22:26:36.555Z" },
-    { url = "https://files.pythonhosted.org/packages/8e/2a/7addf9b5bd603b284539a005cb7097997c37eb37443c90589873dd4a8079/solvor-1.1.0-cp313-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:37df8d38366da15148caaa11efb8b739c78532c21f646b0e10d377f67caf706b", size = 693657, upload-time = "2026-12-09T22:26:38.64Z" },
-    { url = "https://files.pythonhosted.org/packages/57/f5/97f9c73443124965d91218ba4b4893f67e30b76c070f0c34fb0c1ebee81f/solvor-1.1.0-cp313-abi3-win_amd64.whl", hash = "sha256:c84383f98bbcc69de50d0b074739badfeaa7d7ac02cb7ce8599397e5f187b0fc", size = 366216, upload-time = "2026-12-09T22:26:40.037Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/c6/5a97b01958fd47450a06779833fbf9bdad0fca43efc6bcec34b082ec19ac/solvor-1.1.1-cp313-abi3-macosx_10_12_x86_64.whl", hash = "sha256:5d9101e27fcb03af829caea0100ac9588fecae33e5697addae9b154a6042bb6c", size = 459187, upload-time = "2026-12-27T19:10:05.237Z" },
+    { url = "https://files.pythonhosted.org/packages/17/d9/e79115e095c3b3e933db9e7f8c7a8f1d7347180c5e7262620ce0b50a4fd3/solvor-1.1.1-cp313-abi3-macosx_11_0_arm64.whl", hash = "sha256:f185d42222715b18fef198696cc5d21fc010f039ac7d3e52815ced65517a6078", size = 450102, upload-time = "2026-12-27T19:10:06.995Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/c5/bce500aea8d3754b2d9ef7c4697482b5ec8da781c0f4b1a4e30b2e3d4c10/solvor-1.1.1-cp313-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:2ed11f5d97911e20f06e575e404797930a59bb76efd19e58cd072db5b7acec4e", size = 477515, upload-time = "2026-12-27T19:10:08.414Z" },
+    { url = "https://files.pythonhosted.org/packages/3b/af/dbef5dccc580b0cb2fb4d1e466a0d556d8b0ee1d3dce997ed98d1758c8f6/solvor-1.1.1-cp313-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:052f49e3aa6ccb39e30c0f55a53602fa6a5fe716ea50728e622f4acd5e34d4b2", size = 480820, upload-time = "2026-12-27T19:10:09.788Z" },
+    { url = "https://files.pythonhosted.org/packages/01/14/6b8327aee3ed79c58696bf85bc069a37e3e53758e2067be583d57ff5c350/solvor-1.1.1-cp313-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:15a93f8c3c7abb826e4a465f457efa8cdb5df5ca1973752cd980d5f1f6caa6e9", size = 654814, upload-time = "2026-12-27T19:10:11.061Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/90/17f4b97994c08684988acbfb22883e3d56271a2e0a7b6c83a3d8443542a4/solvor-1.1.1-cp313-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:96bab1f796164e6e079119c3d2d1c6d57a6e4256afb25bc2c6dbcff73891c223", size = 693769, upload-time = "2026-12-27T19:10:12.392Z" },
+    { url = "https://files.pythonhosted.org/packages/83/8d/7c0cea6718bdeeb90e7217f1798f7bab8593f2e41f1b0befc3d8589a79fc/solvor-1.1.1-cp313-abi3-win_amd64.whl", hash = "sha256:20a4d6746ac1af9c4d09aae77ee8bd9197862eb1d5689a2567494d72a350ab86", size = 366274, upload-time = "2026-12-27T19:10:13.776Z" },
 ]
 
 [[package]]

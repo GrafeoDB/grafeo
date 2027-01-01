@@ -2,6 +2,18 @@
 
 All notable changes to Grafeo, for future reference (and enjoyment).
 
+## [0.6.6] - Unreleased
+
+Speed release, built around a new query engine. The file format is that of 0.6.5.
+
+### Added
+
+- **RDF quads go in with one call from Rust** ([#855](https://github.com/GrafeoDB/grafeo/pull/855)): `Session::insert_rdf_quads` adds triples to the default graph and named graphs as one statement, in the session's transaction when one is open. `Session::contains_rdf_quad` tells whether a graph holds a triple, as that session sees it; both are experimental.
+
+### Contributors
+
+- Thanks to [temporaryfix](https://github.com/temporaryfix) for adding RDF quads and looking one up from Rust ([#855](https://github.com/GrafeoDB/grafeo/pull/855)).
+
 ## [0.6.5] - 2027-01-01
 
 Correctness release: many queries that returned wrong rows, or changed the wrong data without an error, now give the right result or a clear error. A query that ran in 0.6.4 can therefore fail or return something else: names in subqueries and sort keys are checked, a name inside a repeated GQL pattern is a list, a null in a `MERGE` pattern and a `CAST` of text that gives no date are errors, and GraphQL queries with fragments or several root fields can return other columns and rows. [Upgrading to 0.6](https://docs.grafeo.dev/get-started/upgrading/0.6/) shows how to change such queries.

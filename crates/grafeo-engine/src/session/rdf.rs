@@ -20,7 +20,7 @@ use super::SessionConfig;
 use super::SessionInner;
 use crate::database::rdf_ops::check_triples;
 use crate::query::executor::convert_operator_error;
-use crate::transaction::RdfWriter;
+use crate::transaction::{RdfWriter, holds_triple};
 
 #[cfg(rdf_language)]
 mod query;
@@ -182,16 +182,6 @@ impl SessionInner {
         }))
     }
 
-    /// Records the insert (`insert`) or the delete of each of `triples` in
-    /// `graph` (`None` for the default graph), as one statement: in the open
-    /// transaction, or in one of its own when none is open. Returns how many
-    /// triples it inserted or deleted, as the transaction sees the graph.
-    ///
-    /// Every triple is checked before any is recorded; a failure records
-    /// nothing of the call, and an open transaction keeps its earlier
-    /// statements and goes on.
-    ///
-    /// # Errors
     /// Records the insert (`insert`) or the delete of each `(graph, triple)`
     /// quad (`None` for the default graph), as one statement: in the open
     /// transaction, or in one of its own when none is open. Returns how many
@@ -278,23 +268,6 @@ impl SessionInner {
         self.write_quads(triples.iter().map(|triple| (graph, triple)), insert)
     }
 
-    /// Inserts `(graph, triple)` quads into the session's active transaction
-    /// (or an implicit single-statement transaction in auto-commit mode),
-    /// returning the count of newly inserted quads.
-    pub(super) fn insert_rdf_quads<I, G>(&self, quads: I) -> Result<usize>
-    where
-        I: IntoIterator<Item = (Option<G>, Triple)>,
-        G: AsRef<str>,
-    {
-        let quads: Vec<(Option<G>, Triple)> = quads.into_iter().collect();
-        self.write_quads(
-            quads
-                .iter()
-                .map(|(graph, triple)| (graph.as_ref().map(AsRef::as_ref), triple)),
-            true,
-        )
-    }
-
     /// Reports whether `triple` is visible in `graph` (`None` for the default
     /// graph) at the session's current transaction snapshot (including its
     /// uncommitted writes) or the latest committed epoch outside a transaction.
@@ -302,15 +275,9 @@ impl SessionInner {
         self.in_statement_transaction(false, || {
             // Held while the writer or store reads the snapshot (see `rdf_view`).
             let (view, _read) = self.rdf_view()?;
-            if let Some(writer) = self.rdf_writer(false)? {
-                return Ok(writer.sees(graph, triple));
-            }
-            Ok(match graph {
-                None => self.rdf_store.contains(&view, triple),
-                Some(name) => self
-                    .rdf_store
-                    .graph_at(&view, name)
-                    .is_some_and(|named| named.contains(&view, triple)),
+            Ok(match self.rdf_writer(false)? {
+                Some(writer) => writer.sees(graph, triple),
+                None => holds_triple(&self.rdf_store, &view, graph, triple),
             })
         })
     }
@@ -353,6 +320,9 @@ impl Session {
         graph: Option<&str>,
         triples: impl IntoIterator<Item = Triple>,
     ) -> Result<usize> {
+        // The caller's iterator runs outside the session's locks, and a closed session pulls
+        // nothing (see `create_node_with_props`).
+        drop(self.inner()?);
         let triples: Vec<Triple> = triples.into_iter().collect();
         self.inner()?.write_triples(graph, &triples, true)
     }
@@ -385,7 +355,9 @@ impl Session {
     /// discarded on [`rollback`](Self::rollback). Outside an explicit
     /// transaction, they commit atomically as a single statement transaction.
     ///
-    /// Returns the number of quads that were newly added.
+    /// Returns the number of quads that were newly added. `quads` is collected
+    /// before the statement starts, so the call holds all of them in memory at
+    /// once.
     ///
     /// # Errors
     ///
@@ -403,7 +375,13 @@ impl Session {
         I: IntoIterator<Item = (Option<G>, Triple)>,
         G: AsRef<str>,
     {
-        self.inner()?.insert_rdf_quads(quads)
+        // As in `insert_triples`.
+        drop(self.inner()?);
+        let quads: Vec<(Option<G>, Triple)> = quads.into_iter().collect();
+        let quads = quads
+            .iter()
+            .map(|(graph, triple)| (graph.as_ref().map(AsRef::as_ref), triple));
+        self.inner()?.write_quads(quads, true)
     }
 
     /// Checks whether `triple` is present in `graph` (`None` for the default

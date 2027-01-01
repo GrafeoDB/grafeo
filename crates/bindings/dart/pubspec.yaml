@@ -1,5 +1,5 @@
 name: grafeo
-version: 0.6.5
+version: 0.6.6
 description: >-
   High-performance embeddable graph database with GQL support.
   Dart bindings for grafeo-c via dart:ffi.

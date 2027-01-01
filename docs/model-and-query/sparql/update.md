@@ -307,6 +307,20 @@ session.commit()?;
 assert_eq!((removed, added), (1, 1));
 ```
 
+`Session::insert_rdf_quads` inserts triples into several graphs in one call: each item names its graph, or `None` for
+the default graph. `Session::contains_rdf_quad` tells whether a graph holds a triple, with the open transaction's own
+changes:
+
+```rust
+let lead = role("Lead engineer");
+let piper = Some("https://example.org/PiedPiper");
+let hooli = Some("https://example.org/Hooli");
+let added = session.insert_rdf_quads([(piper, lead.clone()), (hooli, role("Engineer")), (None, role("Engineer"))])?;
+assert_eq!(added, 2); // Pied Piper's graph has the first one already
+assert!(session.contains_rdf_quad(piper, &lead)?);
+assert!(!session.contains_rdf_quad(hooli, &lead)?);
+```
+
 Each call is one statement: a triple whose subject is a literal, or whose predicate is not an IRI, fails it before
 anything is written. An insert also refuses a malformed language tag (a tag is letters, then parts of letters and
 digits after a `-`, as `en-GB`), which no RDF document can hold. A triple that is there already, or that a delete does

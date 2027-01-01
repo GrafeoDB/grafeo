@@ -18,7 +18,7 @@ is experimental only when its documentation says so.
 A stable API still grows within a minor version: a patch release can add a setting, a field to a result type, or a
 key to a dict or object a binding returns (see [Versioning](versioning.md#the-stable-surface)).
 
-If you depend on an experimental API, pin the exact version (`grafeo = "=0.6.5"`, `grafeo==0.6.5`) and read the
+If you depend on an experimental API, pin the exact version (`grafeo = "=0.6.6"`, `grafeo==0.6.6`) and read the
 CHANGELOG before you upgrade.
 
 ## Where the Levels Are Marked

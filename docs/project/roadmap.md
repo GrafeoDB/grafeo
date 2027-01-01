@@ -26,11 +26,11 @@ For what has shipped, see the [CHANGELOG](changelog.md).
 
 ## Planned
 
-Next comes a smaller code base, a faster query engine and a store that keeps its memory limit, then stability testing, queries on several cores, the remaining driver, protocol and language work, and binding parity. 0.7.0 is the last planned release that changes the file format, followed by the features that build on it, and then 1.0. Each release ships when its planned work passes its checks; the dates on the milestones are targets.
+Next comes a faster query engine, a smaller code base and a store that keeps its memory limit, then stability testing, queries on several cores, the remaining driver, protocol and language work, and binding parity. 0.7.0 is the last planned release that changes the file format, followed by the features that build on it, and then 1.0. Each release ships when its planned work passes its checks; the dates on the milestones are targets.
 
 | Release | Focus |
 | --- | --- |
-| [**0.6.6**](https://github.com/GrafeoDB/grafeo/milestone/20) | A smaller code base first, with the same results: rules the query languages share move to one place. Then faster queries: a new query engine, an ordered property index for range conditions and top-k queries, faster joins, counts and bulk loads, more complete Cypher, and a store that gives back memory under its limit, so a database larger than the limit keeps answering |
+| [**0.6.6**](https://github.com/GrafeoDB/grafeo/milestone/20) | Faster queries first: a new query engine, an ordered property index for range conditions and top-k queries, and faster joins, counts and bulk loads. Then a smaller code base with the same results: rules the query languages share move to one place. Also more complete Cypher, and a store that gives back memory under its limit, so a database larger than the limit keeps answering |
 | [**0.6.7**](https://github.com/GrafeoDB/grafeo/milestone/18) | Stability: storage and transactions tested against power loss, corrupt input and concurrency, with randomized isolation checks and fixes for what they find |
 | [**0.6.8**](https://github.com/GrafeoDB/grafeo/milestone/16) | Queries that use several cores where benchmarks show a gain, real `Serializable` isolation, and vector indexes built in the background |
 | [**0.6.9**](https://github.com/GrafeoDB/grafeo/milestone/7) | Drivers, protocols and languages that need no file format change: the ADBC driver, the SPARQL 1.1 Protocol and Graph Store Protocol, export of RDF to Turtle and N-Triples, missing GQL syntax, and more complete GQL, Cypher and SQL/PGQ support; GraphQL and Gremlin keep what works and refuse the rest with a clear error |

@@ -6,7 +6,7 @@ Dart FFI bindings for the [Grafeo](https://grafeo.dev) graph database. Wraps the
 
 ```yaml
 dependencies:
-  grafeo: ^0.6.5
+  grafeo: ^0.6.6
 ```
 
 You also need the `grafeo-c` native library for your platform. See [Building from Source](#building-from-source) below.

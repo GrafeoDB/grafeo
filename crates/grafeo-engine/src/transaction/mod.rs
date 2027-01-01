@@ -232,8 +232,6 @@ pub(crate) use manager::{HeldPastLimit, ReadHold, ReadPin, SnapshotRead};
 #[doc(hidden)]
 pub use mvcc::{VersionChain, VersionInfo};
 pub use prepared::{CommitInfo, PreparedCommit};
-#[cfg(feature = "triple-store")]
-pub(crate) use rdf::RdfWriter;
 #[cfg(all(feature = "triple-store", feature = "cdc"))]
 pub(crate) use rdf::ntriples_terms;
 #[cfg(feature = "triple-store")]
@@ -243,3 +241,5 @@ pub(crate) use rdf::prune_rdf_overlay;
 pub(crate) use rdf::update_privately;
 #[cfg(feature = "triple-store")]
 pub(crate) use rdf::writes_of_entry;
+#[cfg(feature = "triple-store")]
+pub(crate) use rdf::{RdfWriter, holds_triple};

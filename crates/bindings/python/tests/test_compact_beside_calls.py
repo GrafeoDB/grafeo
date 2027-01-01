@@ -70,7 +70,7 @@ def compact():
 
 def get_node():
     in_python.wait()
-    time.sleep(0.5)  # after compact()
+    time.sleep(0.5)  # while compact() waits
     assert db.get_node(paris).properties()["name"] == "Paris"
 
 

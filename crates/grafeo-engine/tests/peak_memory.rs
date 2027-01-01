@@ -1396,7 +1396,7 @@ fn a_csv_edge_load_into_a_file_holds_a_chunk_of_rows() {
     let peaks = csv_edge_load_peaks(true);
     xfail(
         "a CSV load into a database with a write-ahead log holds a chunk of rows (#450)",
-        "fix in 0.6.5",
+        "fix in 0.6.6",
         || peaks.assert_bounded(),
     );
 }

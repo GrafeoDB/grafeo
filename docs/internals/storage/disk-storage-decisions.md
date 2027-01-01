@@ -76,7 +76,7 @@ The two-phase search keeps the quantized codes plus the rotation matrix and norm
 
 **Sources.**
 
-- [Lance Zone Map Index](https://lance.org/format/table/index/scalar/zonemap/)
+- [Lance Zone Map Index](https://lance.org/format/index/scalar/zonemap/)
 - [DuckDB filter pushdown into zone maps (PR #14313)](https://github.com/duckdb/duckdb/pull/14313)
 - [LSM Design Space Read Optimizations (Sarkar, ICDE 2023 tutorial)](https://cs-people.bu.edu/mathan/publications/icde23-tutorial.pdf)
 

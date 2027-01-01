@@ -5,6 +5,7 @@
 //!
 //! - every value kind, each aggregate the fold takes, on the filtered property and another one;
 //! - hot, reopened (cold chunks) and thawed;
+//! - a reopened file against the database that stayed in memory, before and after writes;
 //! - a label absent from a group, and one spanning two full groups and a partial one;
 //! - an old snapshot over a changed value, a deleted row, a label added and one removed;
 //! - empty answers, 22003 on an integer sum past 64 bits, an average past 2^53;
@@ -277,6 +278,167 @@ fn every_kind_and_aggregate_folds_to_the_same_answer() {
         });
     }
     report(&wrong);
+}
+
+/// A reopened file folds as a database that was never closed, over three chunks of each column:
+/// integers, floats, texts, dates and mixed kinds, rows without a value among them; one bound and
+/// two, inclusive and exclusive, that leave no row, half of them and all; bounds of the other
+/// number kind, a NaN and a null. Then again after each write to the reopened file, under a
+/// snapshot from before it and after it: to the property folded beside the range's (whose column
+/// stays chunks), to rows (a deletion leaves both columns chunks), and to the range's property.
+#[test]
+fn a_reopened_file_folds_as_the_database_in_memory() {
+    /// Two full chunks of 4,096 rows and a partial one.
+    const ROWS: i64 = 10_000;
+    let kinds = columns();
+    let of = |kind: &str, row: i64| {
+        let (_, values) = kinds.iter().find(|(name, _)| *name == kind).unwrap();
+        values[usize::try_from(row * 7).unwrap() % values.len()].clone()
+    };
+    // Rows without a value: some here and there, and the last of the first chunk with the first
+    // of the second.
+    let holds = |row: i64| row % 11 != 3 && !(4_090..4_100).contains(&row);
+    const KINDS: &[&str] = &["integers", "floats", "strings", "dates", "mixed kinds"];
+    let key = |kind: &str| kind.replace(' ', "_");
+    let fill = |db: &GrafeoDB| {
+        let mut session = db.session();
+        session.begin_transaction().unwrap();
+        for row in 0..ROWS {
+            let mut held = vec![("row".to_string(), Value::Int64(row))];
+            if holds(row) {
+                held.extend(KINDS.iter().map(|kind| (key(kind), of(kind, row))));
+            }
+            if row % 5 != 0 {
+                held.push(("q".to_string(), Value::Int64(row % 97)));
+            }
+            session.create_node_with_props(&["L"], held).unwrap();
+        }
+        session.commit().unwrap();
+    };
+    let memory = GrafeoDB::new_in_memory();
+    fill(&memory);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fold.grafeo");
+    let file = GrafeoDB::open(&path).unwrap();
+    fill(&file);
+    file.close().unwrap();
+    let file = GrafeoDB::open(&path).unwrap();
+
+    // Each kind's lowest value, one in its middle and its highest, then other bounds.
+    let points = |kind: &str| match kind {
+        "integers" => vec![
+            Value::Int64(i64::MIN),
+            Value::Int64(42),
+            Value::Int64(i64::MAX),
+            Value::Float64(41.5),
+            Value::Float64(f64::NAN),
+            Value::Null,
+        ],
+        "floats" => vec![
+            Value::Float64(f64::NEG_INFINITY),
+            Value::Float64(0.1),
+            Value::Float64(f64::INFINITY),
+            Value::Int64(1),
+            Value::Float64(f64::NAN),
+            Value::Null,
+        ],
+        "strings" => ["", "Gus", "Zürich"].map(Value::from).to_vec(),
+        "dates" => vec![of(kind, 1), of(kind, 0), of(kind, 2)],
+        _ => vec![
+            Value::Int64(-1),
+            Value::Float64(1.5),
+            Value::Int64(EXACT),
+            Value::from("Gus"),
+            of("dates", 0),
+        ],
+    };
+    let mut ranges = Vec::new();
+    for kind in KINDS {
+        let k = key(kind);
+        let points = points(kind);
+        for point in &points {
+            for comparison in COMPARISONS {
+                ranges.push((k.clone(), format!("n.{k} {comparison} $v"), bound(point)));
+            }
+        }
+        let others = (3..points.len()).flat_map(|other| [(0, other), (other, 2)]);
+        for (low, high) in [(0, 1), (1, 2), (0, 2), (2, 0)].into_iter().chain(others) {
+            for (above, below) in [(">", "<"), (">=", "<=")] {
+                let mut params = bound(&points[low]);
+                params.insert("high".to_string(), points[high].clone());
+                let range = format!("n.{k} {above} $v AND n.{k} {below} $high");
+                ranges.push((k.clone(), range, params));
+            }
+        }
+    }
+    let answers = |session: &Session| -> Vec<String> {
+        let answer = |(k, range, params): &(String, String, HashMap<String, Value>)| {
+            let query = format!(
+                "MATCH (n:L) WHERE {range} \
+                 RETURN count(*), count(n.q), sum(n.q), sum(n.row), min(n.{k}), max(n.{k})"
+            );
+            let rows = session.execute_with_params(&query, params.clone()).unwrap();
+            let row: Vec<String> = rows.rows()[0].iter().map(exact).collect();
+            format!("{range} with {params:?}: {}", row.join(", "))
+        };
+        ranges.iter().map(answer).collect()
+    };
+    for range in ["n.integers > -1", "n.integers > -1 AND n.integers < 42"] {
+        let query = format!("MATCH (n:L) WHERE {range} RETURN count(n.q)");
+        let shown = plan(&file, &query, false);
+        assert!(shown.contains("RangeFold"), "{shown}");
+    }
+    let cold = || file.store().unwrap().cold_columns();
+    let mut before = answers(&memory.session());
+    assert_eq!(answers(&file.session()), before, "reopened");
+    // The bounds leave what they are there for.
+    let held = i64::try_from((0..ROWS).filter(|&row| holds(row)).count()).unwrap();
+    for (bound, rows) in [(i64::MIN, held), (42, held / 2), (i64::MAX, held / 10)] {
+        let query = format!("MATCH (n:L) WHERE n.integers >= {bound} RETURN count(*)");
+        let counted = file.execute(&query).unwrap().rows()[0][0]
+            .as_int64()
+            .unwrap();
+        assert!(
+            (counted - rows).abs() < 10,
+            "{query}: {counted}, not about {rows}"
+        );
+    }
+    let all_cold = cold();
+    assert!(all_cold > KINDS.len(), "the reopened columns are chunks");
+
+    for (write, stays_cold) in [
+        ("MATCH (n:L) WHERE n.row % 13 = 0 DELETE n", true),
+        (
+            "MATCH (n:L) WHERE n.row % 17 = 0 SET n.q = n.row % 89",
+            false,
+        ),
+        (
+            "MATCH (n:L) WHERE n.row % 19 = 0 SET n.integers = n.row % 50, n.floats = null",
+            false,
+        ),
+        (
+            "MATCH (n:L) WHERE n.row % 23 = 0 SET n.integers = 'Mia', n.strings = n.row % 50",
+            false,
+        ),
+    ] {
+        let mut old = file.session();
+        old.begin_transaction().unwrap();
+        for db in [&memory, &file] {
+            db.execute(write).unwrap();
+        }
+        assert_eq!(cold() == all_cold, stays_cold, "{write}: chunks that stay");
+        assert_eq!(
+            answers(&old),
+            before,
+            "{write}: the snapshot from before it"
+        );
+        old.rollback().unwrap();
+        let after = answers(&memory.session());
+        assert_ne!(after, before, "{write} shows");
+        assert_eq!(answers(&file.session()), after, "{write}: after it");
+        before = after;
+    }
+    file.close().unwrap();
 }
 
 /// The bounds a column of one number kind meets: each number kind at the edges of the integers

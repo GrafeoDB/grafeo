@@ -56,6 +56,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Every job that calls cargo names both components of rust-toolchain.toml:
+      # without them the first call adds them to the installed toolchain, which
+      # now and then fails on a conflict over bin/cargo-fmt. The MSRV and Miri
+      # jobs need neither: they name their toolchain instead of that file's.
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
@@ -110,6 +114,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -132,6 +138,8 @@ jobs:
           python-version: '3.14'
       - uses: astral-sh/setup-uv@v10.4.2
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -166,6 +174,8 @@ jobs:
         with:
           node-version: '22'
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -195,6 +205,8 @@ jobs:
           go-version: '1.22'
           cache: false
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -221,6 +233,8 @@ jobs:
         with:
           dotnet-version: '10.0'
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -249,6 +263,8 @@ jobs:
         with:
           sdk: stable
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |
@@ -281,6 +297,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
       - uses: cargo-bins/cargo-binstall@main
       - run: cargo binstall wasm-bindgen-cli@0.2.131 --no-confirm
       - uses: actions/cache@v6
@@ -321,6 +338,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
       - uses: cargo-bins/cargo-binstall@main
       - run: cargo binstall wasm-bindgen-cli@0.2.131 --no-confirm
       - uses: actions/cache@v6
@@ -380,6 +398,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -411,9 +431,9 @@ jobs:
       # This catches integration issues across feature combinations.
       # Spec tests are excluded here as they run in the dedicated rust-spec job.
       # Line tables keep file and line in backtraces at a fraction of the size
-      # of full debug info.
+      # of full debug info. Every test runs, so one failure hides no other.
       - name: Run tests
-        run: cargo nextest run --all-features --workspace --exclude grafeo-spec-tests
+        run: cargo nextest run --all-features --workspace --exclude grafeo-spec-tests --no-fail-fast
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
@@ -443,6 +463,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -488,7 +510,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -575,7 +597,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -633,6 +655,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -667,8 +691,9 @@ jobs:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
 
-  # The statement limits hold on the stack they promise (see MAX_PLAN_DEPTH): the
-  # deepest statements run on a 640 KiB thread, and an overflow aborts the job.
+  # The statement limits hold on a small stack (see MAX_PLAN_DEPTH): most kinds of
+  # statement run at their longest on a 640 KiB thread, the few that need more run
+  # shorter or on a larger one, and an overflow aborts the job.
   #
   # Covers real `release` (link-time optimization, one codegen unit), which ships and
   # whose frames differ from `ci-release`, with the workspace's feature set, as the
@@ -694,6 +719,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       # Windows on sccache 0.16.0, as in rust-test (os error 206).
       - name: Configure sccache
@@ -714,7 +741,7 @@ jobs:
 
       - name: Run statement depth tests (release)
         run: |
-          cargo test --all-features --workspace --exclude grafeo-spec-tests --release --test main statement_depth::
+          cargo test --all-features --workspace --exclude grafeo-spec-tests --release --test main -- statement_depth:: stored_procedure_depth::
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
@@ -791,6 +818,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -892,7 +921,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -950,6 +979,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -987,7 +1018,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Configure sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -1077,7 +1108,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          components: llvm-tools-preview
+          components: rustfmt, clippy, llvm-tools-preview
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
@@ -1131,6 +1162,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1156,11 +1189,13 @@ jobs:
           uv pip install --system dist/*.whl
           uv pip install --system pytest pytest-asyncio networkx numpy scipy solvor pandas pyarrow polars tzdata
 
+      # A test that hangs prints the stack of every thread after 5 minutes.
       - name: Run Python tests
+        timeout-minutes: 15
         env:
           # The wheel above has the release features: check every language is in.
           GRAFEO_RELEASE_BUILD: "1"
-        run: pytest crates/bindings/python/tests/ -v --ignore=crates/bindings/python/tests/benchmark_phases.py
+        run: pytest crates/bindings/python/tests/ -v -o faulthandler_timeout=300 --ignore=crates/bindings/python/tests/benchmark_phases.py
 
       # The docs' Python and query examples run against the wheel built above.
       - name: Test the docs example checker
@@ -1203,6 +1238,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1234,8 +1271,10 @@ jobs:
         if: matrix.profile == 'rdf'
         run: python -c "import grafeo; assert 'shacl' in grafeo.features(), grafeo.features()"
 
+      # A test that hangs prints the stack of every thread after 5 minutes.
       - name: Run Python tests
-        run: pytest crates/bindings/python/tests/ -v --ignore=crates/bindings/python/tests/benchmark_phases.py
+        timeout-minutes: 15
+        run: pytest crates/bindings/python/tests/ -v -o faulthandler_timeout=300 --ignore=crates/bindings/python/tests/benchmark_phases.py
 
   # The demo dataset (datasets/) and its packages (@grafeo-db/datasets, grafeo-datasets):
   # the derived files match the source, the tools and the staged npm package pass their
@@ -1287,6 +1326,8 @@ jobs:
       - name: Install Rust toolchain
         if: steps.gate.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         if: steps.gate.outputs.run == 'true'
@@ -1391,6 +1432,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1440,6 +1483,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1499,6 +1544,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1564,6 +1611,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1623,7 +1672,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Install wasm-bindgen-cli
         uses: cargo-bins/cargo-binstall@main
@@ -1711,6 +1760,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1779,6 +1830,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo registry
         uses: actions/cache@v6
@@ -1870,6 +1923,8 @@ jobs:
           python-version: '3.14'
       - uses: astral-sh/setup-uv@v10.4.2
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v6
         with:
           path: |

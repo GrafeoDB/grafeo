@@ -62,7 +62,7 @@ impl<T: GraphStore + GraphBackend + ?Sized> Store for T {}
 pub struct KnownGap {
     /// The case's name.
     pub case: &'static str,
-    /// Why the store fails it (an issue or an inbox note).
+    /// Why the store fails it, with its issue if it has one.
     pub reason: &'static str,
 }
 

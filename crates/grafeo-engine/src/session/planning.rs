@@ -462,6 +462,30 @@ impl SessionPlanning {
         &self.access.catalog
     }
 
+    /// Fails when the body `root` of a stored procedure itself reaches outside
+    /// the database and the session's identity has no external access; a
+    /// procedure it calls is checked when its own body is bound. The statement's
+    /// check read every body before it was planned, but a body is looked up
+    /// while the statement runs, and may have been replaced since.
+    pub(crate) fn check_body_access(
+        &self,
+        root: &crate::query::plan::LogicalOperator,
+    ) -> Result<()> {
+        if self.identity.can_access_external() {
+            return Ok(());
+        }
+        let reach = root.reaches_outside(&mut |call| {
+            let stored = !crate::loader::is_load(&call.name)
+                && self.catalog().get_procedure(&call.stored_name()).is_some();
+            (!stored)
+                .then(|| self.procedures.outside_reach(call))
+                .flatten()
+        });
+        reach.map_or(Ok(()), |reach| {
+            Err(crate::auth::external_access_denied(&reach))
+        })
+    }
+
     /// What the procedures this body reaches write; `None` for a statement the
     /// session runs.
     pub(crate) fn known_writes(

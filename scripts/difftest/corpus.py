@@ -479,7 +479,9 @@ WRITE_FIXTURES = {
         "GW",
         "GX",
         "GY",
+        "HY",
         "HZ",
+        "IA",
     },
     "rdf_writes": {"DD"},
     "merges": {"CC"},
@@ -5316,5 +5318,34 @@ case("HJ170", "CALL grafeo.labels() MATCH (p:Person) WHERE EXISTS { MATCH (p)-[:
 case("HJ176", "MATCH (f:Person) MATCH p = (f)-[:KNOWS*1..2]->(t) WHERE all(e IN edges(p) WHERE e.since > f.age) AND all(f IN edges(p) WHERE f.w > 0) RETURN f.name AS n, count(*) AS c ORDER BY n")
 case("HJ177", "MATCH (f:Person) MATCH p = (f)-[:KNOWS*1..2]->(t) WHERE all(f IN edges(p) WHERE f.w > 0) AND all(e IN edges(p) WHERE f.age IS NULL) RETURN f.name AS n, count(*) AS c ORDER BY n")
 case("HJ178", "MATCH (f:Person) MATCH p = (f)-[:KNOWS*1..2]->(t) WHERE all(e IN edges(p) WHERE e.since > f.age) AND all(g IN edges(p) WHERE g.w > 0) RETURN f.name AS n, count(*) AS c ORDER BY n")
+
+# HY: a condition or a quantifier on an edge that a statement creates is refused (0.6.5; it was ignored, and
+#     each of HY1 to HY4 made one edge, which HY5 counts). HY6 is right: an IN after an EXISTS, which the
+#     optimizer moves below it
+case("HY1", "CREATE (:HyNode)-[r:HY WHERE r.k = 1]->(:HyNode)", CYPHER, "writes")
+case("HY2", "INSERT (:HyNode)-[:HY]->{2}(:HyNode)", GQL, "writes")
+case("HY3", "INSERT (:HyNode)-[:HY]->?(:HyNode)", GQL, "writes")
+case("HY4", "INSERT (:HyNode)-[:HY*2]->(:HyNode)", GQL, "writes")
+case("HY5", "MATCH (:HyNode)-[r:HY]->() RETURN count(r) AS n", BOTH, "writes")
+case("HY6", "MATCH (a:Person) FILTER EXISTS { MATCH (a)-[:KNOWS]->()-[:KNOWS]->() } FILTER a.name IN ['Alix', 1, null, 'Mia'] RETURN a.name AS a", GQL)
+
+# IA: a value of a SET that reads another node or edge than those the clause writes, and a text_score, read the
+#     graph before the clause, for every row (0.6.5; the values followed the order of the rows). In order on the
+#     `writes` fixture, on nodes of their own for each language. IA5 and IA6 are right: a value adds up over the
+#     rows through the variable the clause writes
+for number, languages in (("1", GQL), ("2", CYPHER)):
+    make = "INSERT" if languages == GQL else "CREATE"
+    chain_a = f"MATCH (a:Link{number})-[r:LINKS]->(b:Link{number})"
+    case(f"IA1{number}", f"{make} (e:Link{number} {{i: 3, k: 30}}), (d:Link{number} {{i: 2, k: 20}}), (c:Link{number} {{i: 1, k: 10}}), (c)-[:LINKS {{w: 1}}]->(d), (d)-[:LINKS {{w: 2}}]->(e)", languages, "writes")
+    case(f"IA2{number}", f"{chain_a} SET a.k = b.k + 1", languages, "writes")
+    case(f"IA3{number}", f"MATCH (a:Link{number}) RETURN a.i AS i, a.k AS k", languages, "writes")
+    case(f"IA4{number}", f"{chain_a} SET a += {{c: b.k, k: CASE WHEN b.k > 0 THEN endNode(r).k ELSE 0 END}} RETURN a.i AS i", languages, "writes")
+    each = "FOR x IN [1, 2]" if languages == GQL else "UNWIND [1, 2] AS x"
+    case(f"IA5{number}", f"MATCH (a:Link{number}) {each} SET a.sum = coalesce(a.sum, 0) + x", languages, "writes")
+    case(f"IA6{number}", f"MATCH (a:Link{number}) RETURN a.i AS i, a.k AS k, a.c AS c, a.sum AS s", languages, "writes")
+    case(f"IA7{number}", f"{make} (:Note{number} {{body: 'lisbon'}}), (:Note{number} {{body: 'lisbon'}}), (:Note{number} {{body: 'lisbon'}})", languages, "writes")
+    case(f"IA8{number}", f"CREATE INDEX note{number} FOR (n:Note{number}) ON (n.body) USING TEXT", GQL, "writes")
+    case(f"IA9{number}", f"MATCH (n:Note{number}) SET n.score = text_score(n.body, 'lisbon'), n.body = 'porto'", languages, "writes")
+    case(f"IA10{number}", f"MATCH (n:Note{number}) RETURN count(DISTINCT n.score) AS scores", languages, "writes")
 
 # fmt: on

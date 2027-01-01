@@ -508,3 +508,186 @@ fn cypher_refuses_an_expression_on_a_write() {
     session.execute_cypher("MERGE (n:A:B {k: 1})").unwrap();
     assert_eq!(nodes(&session), vec!["1:A,B"]);
 }
+
+// ---------------------------------------------------------------------------
+// A WHERE inside the pattern of a write
+// ---------------------------------------------------------------------------
+
+/// A write makes what its pattern names, so a condition inside it is an error. It was ignored:
+/// `MERGE (n:P WHERE n.age > 30)` found Mia, who is 20.
+#[test]
+fn a_write_refuses_a_where_inside_its_pattern() {
+    for statement in [
+        "MERGE (n:P WHERE n.age > 30) RETURN n.k",
+        "INSERT (n:P WHERE n.age > 30)",
+        "INSERT (:P WHERE true)",
+        "INSERT (:P)-[:R]->(n:P WHERE n.age > 30)",
+        "INSERT (:P)-[r:R WHERE r.w > 1]->(:P)",
+        "MATCH (m:P) INSERT (m WHERE m.age > 30)-[:R]->(:P)",
+        "MATCH (m:P) INSERT (n:P WHERE n.age > 30)",
+    ] {
+        let (_db, session) = fresh();
+        run_all(&session, &["INSERT (:P {k: 1, age: 20})"]);
+
+        let error = session.execute(statement).expect_err(statement).to_string();
+
+        assert!(error.contains("not a WHERE"), "{statement}: {error}");
+        assert_eq!(nodes(&session), ["1:P"], "{statement}");
+    }
+}
+
+/// Asserts that GQL refuses an `INSERT` of `pattern` with `message`, and a `CREATE` of it with the
+/// same message about the `CREATE`, wherever the clause stands.
+fn assert_the_error_names_the_statement(pattern: &str, message: &str) {
+    for word in ["INSERT", "CREATE"] {
+        let message = message.replace("INSERT", word);
+        for statement in [
+            format!("{word} {pattern}"),
+            format!("{word} {pattern} RETURN 1 AS x"),
+            format!("MATCH (o:O) {word} {pattern}"),
+            format!("MATCH (o:O) CALL (o) {{ {word} {pattern} }} RETURN o.k"),
+        ] {
+            let (_db, session) = fresh();
+            run_all(&session, &["INSERT (:O {k: 1})"]);
+
+            let error = session.execute(&statement).expect_err(&statement);
+
+            assert!(error.to_string().contains(&message), "{statement}: {error}");
+            assert_eq!(nodes(&session), ["1:O"], "{statement}");
+        }
+    }
+}
+
+#[test]
+fn the_error_for_a_where_names_the_statement() {
+    for pattern in [
+        "(:P WHERE true)",
+        "(:P)-[:R]->(n:P WHERE n.k > 1)",
+        "(:P)-[r:R WHERE r.w > 1]->(:P)",
+    ] {
+        assert_the_error_names_the_statement(
+            pattern,
+            "INSERT takes labels and properties on its nodes and edges, not a WHERE: put the \
+             condition in a WHERE before the INSERT",
+        );
+    }
+}
+
+#[test]
+fn the_error_for_a_quantifier_names_the_statement() {
+    assert_the_error_names_the_statement(
+        "(:P)-[:R]->{2}(:P)",
+        "INSERT makes one edge for each it names, without a quantifier such as `{2}`, `+`, `*` or \
+         `?`",
+    );
+}
+
+#[test]
+fn the_error_for_a_label_expression_names_the_statement() {
+    for pattern in ["(:A|B)", "(:A)-[:R]->(:!B)"] {
+        assert_the_error_names_the_statement(
+            pattern,
+            "INSERT gives a node the labels it names, as `:A&B` or `IS A&B`: `|`, `!`, `%` and \
+             parentheses name no labels to give",
+        );
+    }
+}
+
+#[test]
+fn the_error_for_labels_on_a_bound_variable_names_the_statement() {
+    assert_the_error_names_the_statement(
+        "(n:A), (n:B)-[:R]->(:C)",
+        "INSERT cannot add labels or properties to the bound variable 'n': use SET",
+    );
+}
+
+#[test]
+fn the_error_for_a_quantified_part_names_the_statement() {
+    assert_the_error_names_the_statement(
+        "((:P)-[:R]->(:P)){2}",
+        "INSERT does not support quantified or union patterns",
+    );
+}
+
+/// So it is in Cypher, where the parser takes a condition on a relationship only: `CREATE` made
+/// the relationship whatever it said.
+#[test]
+fn a_cypher_write_refuses_a_where_inside_its_relationship() {
+    for statement in [
+        "CREATE (:P)-[r:R WHERE r.w > 1]->(:P)",
+        "CREATE (:P)<-[:R {w: 1} WHERE false]-(:P)",
+        "MATCH (a:P) CREATE (a)-[r:R WHERE r.w > 1]->(:P)",
+        "MATCH (a:P) FOREACH (i IN [1] | CREATE (a)-[r:R WHERE r.w > 1]->(:P))",
+        "MATCH (a:P) CALL { WITH a CREATE (a)-[r:R WHERE r.w > 1]->(:P) }",
+        "MATCH (a:P) MERGE (a)-[r:R WHERE r.w > 1]->(:P)",
+    ] {
+        let (_db, session) = fresh();
+        run_all(&session, &["INSERT (:P {k: 1})"]);
+
+        let error = session.execute_cypher(statement).expect_err(statement);
+
+        assert!(error.to_string().contains("WHERE"), "{statement}: {error}");
+        assert!(
+            error.to_string().starts_with("GRAFEO-Q002"),
+            "{statement}: {error}"
+        );
+        assert_eq!(nodes(&session), ["1:P"], "{statement}");
+    }
+
+    // In a pattern to match it still chooses.
+    let (_db, session) = fresh();
+    run_all(
+        &session,
+        &["INSERT (:P {k: 1})-[:R {w: 1}]->(:P {k: 2})-[:R {w: 5}]->(:P {k: 3})"],
+    );
+    session
+        .execute_cypher("MATCH (a)-[r:R WHERE r.w > 1]->() CREATE (:Q {k: a.k + 10})")
+        .unwrap();
+    assert_eq!(nodes(&session), ["12:Q", "1:P", "2:P", "3:P"]);
+}
+
+/// An INSERT makes each edge once, so a quantifier on it is an error: it made one edge whatever
+/// the quantifier said.
+#[test]
+fn an_insert_refuses_a_quantified_edge() {
+    for edge in [
+        "-[:R]->{2}",
+        "-[:R]->{1}",
+        "-[:R]->{0,}",
+        "-[:R]->{,3}",
+        "-[:R {w: 1}]->{1,3}",
+        "-[:R]->+",
+        "-[:R]->*",
+        "-[:R]->?",
+        "<-[:R]-{2}",
+        "-[:R*]->",
+        "-[:R*2]->",
+        "-[:R*1..3]->",
+    ] {
+        for statement in [
+            format!("INSERT (:P){edge}(:P)"),
+            format!("CREATE (:P){edge}(:P)"),
+            format!("INSERT (:P)-[:S]->(:P){edge}(:P)"),
+            format!("MATCH (a:P) INSERT (a){edge}(:P)"),
+            format!("MATCH (a:P) CALL (a) {{ INSERT (a){edge}(:P) }} RETURN a.k"),
+        ] {
+            let (_db, session) = fresh();
+            run_all(&session, &["INSERT (:P {k: 1})"]);
+
+            let error = session.execute(&statement).expect_err(&statement);
+
+            assert!(
+                error.to_string().starts_with("GRAFEO-Q002")
+                    && error.to_string().contains("quantifier"),
+                "{statement}: {error}"
+            );
+            assert_eq!(nodes(&session), ["1:P"], "{statement}");
+        }
+    }
+    for part in ["((:P)-[:R]->(:P)){2}", "(:P) ((:P)-[:R]->(:P))+ (:P)"] {
+        let (_db, session) = fresh();
+        let error = session.execute(&format!("INSERT {part}")).expect_err(part);
+        assert!(error.to_string().contains("quantified"), "{part}: {error}");
+        assert_eq!(nodes(&session), Vec::<String>::new(), "{part}");
+    }
+}

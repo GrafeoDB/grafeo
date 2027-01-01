@@ -60,17 +60,17 @@ Other features come with `cargo install`:
 ```bash
 cargo install grafeo-cli --features triple-store    # RDF databases (grafeo init --mode rdf)
 cargo install grafeo-cli --features cypher,sparql   # more query languages
-cargo install grafeo-cli --features full            # every language, RDF and the defaults
+cargo install grafeo-cli --features full            # all query languages of the CLI, RDF and the defaults
 ```
 
 | Feature | Adds |
 | --- | --- |
-| `cypher`, `gremlin`, `graphql`, `sql-pgq` | that query language (`--lang`) |
+| `cypher`, `sql-pgq` | that query language (`--lang`) |
 | `sparql` | SPARQL, with `triple-store` |
-| `languages` | every query language |
+| `languages` | Cypher, SPARQL and SQL/PGQ |
 | `triple-store` | RDF triples: databases created with `--mode rdf`, or by a `grafeo` build with the `rdf` profile |
 | `arrow-export` | `grafeo data dump --export-format arrow` |
-| `full` | every language, `triple-store` and the default features |
+| `full` | those languages, `triple-store` and the default features |
 
 A database that holds data the build cannot read (RDF triples without `triple-store`, for
 example) is refused before anything on disk changes, and the error names the `cargo install`

@@ -160,7 +160,7 @@ struct SortScope {
     items: Option<Vec<ast::ProjectionItem>>,
     /// For a WITH that projects its items itself (not `WITH *`), neither
     /// aggregating nor DISTINCT: the input variables a sort key reads are
-    /// kept for the sort (see [`CypherTranslator::sort_keeping_input`]).
+    /// kept for the sort (see `common::sort_keeping_input`).
     keeps_input: bool,
 }
 
@@ -3133,11 +3133,9 @@ impl CypherTranslator {
         let aggregating = scope.is_some_and(|scope| scope.aggregating);
         let keys = crate::query::sort_by_column::read_new_columns(&input, keys, aggregating);
 
-        if let Some(scope) = scope
-            && scope.keeps_input
-            && let Some(items) = &scope.items
-        {
-            return Ok(Self::sort_keeping_input(input, keys, items));
+        if scope.is_some_and(|scope| scope.keeps_input) {
+            let with_columns = self.with_columns.borrow().clone();
+            return Ok(super::common::sort_keeping_input(input, keys, with_columns));
         }
         Ok(wrap_sort(input, keys))
     }
@@ -3292,32 +3290,6 @@ impl CypherTranslator {
         }
     }
 
-    /// The columns a projection's `items` give: an alias, or a variable
-    /// projected as itself.
-    fn projected_names(items: &[ast::ProjectionItem]) -> Vec<String> {
-        items
-            .iter()
-            .filter_map(|item| match (&item.alias, &item.expression) {
-                (Some(alias), _) => Some(alias.clone()),
-                (None, ast::Expression::Variable(name)) => Some(name.clone()),
-                (None, _) => None,
-            })
-            .collect()
-    }
-
-    /// Sorts the rows of a WITH by `keys` that read variables of its input
-    /// it does not project (`WITH a.name AS name ORDER BY a.age`): the
-    /// projection keeps those variables for the sort, and a projection of
-    /// its own `items` after the sort drops them again. A WITH of another
-    /// shape sorts as it is, and planning reports the variables it lacks.
-    fn sort_keeping_input(
-        plan: LogicalOperator,
-        keys: Vec<SortKey>,
-        items: &[ast::ProjectionItem],
-    ) -> LogicalOperator {
-        super::common::sort_keeping_input(plan, keys, Self::projected_names(items))
-    }
-
     fn translate_skip(
         &self,
         expr: &ast::Expression,
@@ -3459,6 +3431,13 @@ impl CypherTranslator {
                             QueryErrorKind::Semantic,
                             "CREATE needs the direction of each relationship: write \
                              (a)-[:TYPE]->(b) or (a)<-[:TYPE]-(b)",
+                        )));
+                    }
+                    if rel.where_clause.is_some() {
+                        return Err(Error::from(QueryError::new(
+                            QueryErrorKind::Semantic,
+                            "CREATE takes a type and properties on a relationship, not a WHERE: \
+                             put the condition in a WHERE before the CREATE",
                         )));
                     }
                     let target_variable = self.push_created_node(&rel.target, elements)?;

@@ -78,7 +78,8 @@ pub enum GraphAccess {
 /// without external access refuses one that reaches outside. It reads the
 /// graph through its [`ProcedureContext`], as the calling query sees it; it
 /// polls a [`Ticker`] in its work loops to stop at the query timeout, and the
-/// rows it returns count against the query's memory limit.
+/// rows it returns count against the query's memory limit. It may use the session that calls it,
+/// but must not wait for another thread that uses that session: neither would ever go on.
 ///
 /// # Stability: Experimental
 ///
@@ -1095,6 +1096,30 @@ impl RegisteredProcedures {
         self.list()
             .iter()
             .find(|procedure| procedure.name() == name)
+    }
+
+    /// What the load, built-in or registered procedure `call` calls reaches outside the database,
+    /// by the access it states. An unknown name reaches nothing: planning refuses it.
+    #[cfg(query_language)]
+    pub(crate) fn outside_reach(
+        &self,
+        call: &crate::query::plan::CallProcedureOp,
+    ) -> Option<crate::query::plan::OutsideReach> {
+        let (procedure, what) = match registry().get(&call.name) {
+            Some(procedure) => {
+                let what = format!("grafeo.{}", procedure.name());
+                (procedure, what)
+            }
+            None => {
+                let procedure = self.get(&call.name)?;
+                let what = procedure.name().to_string();
+                (procedure, what)
+            }
+        };
+        match procedure.external_access() {
+            ExternalAccess::None => None,
+            how => Some(crate::query::plan::OutsideReach { what, how }),
+        }
     }
 
     /// Checks the registrations: each name is a namespace and a name (`myapp.score`), each

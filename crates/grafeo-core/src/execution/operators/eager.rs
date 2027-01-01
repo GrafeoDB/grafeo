@@ -4,8 +4,9 @@ use std::collections::VecDeque;
 
 use grafeo_common::types::Value;
 
-use super::{DataChunk, Operator, OperatorResult};
+use super::{DataChunk, Operator, OperatorError, OperatorResult};
 use crate::execution::chunk::DataChunkBuilder;
+use crate::execution::memory::OperatorMemory;
 use crate::execution::packer::ChunkPacker;
 
 /// Reads its whole input before it returns the first chunk, then returns the
@@ -27,7 +28,7 @@ pub struct EagerOperator {
     /// outside a budgeted statement. It cannot spill: past the query memory limit or the
     /// memory limit it fails with `GRAFEO-S001`, except a delete's (see
     /// [`forced`](Self::forced)), which passes the memory limit.
-    memory: crate::execution::memory::OperatorMemory,
+    memory: OperatorMemory,
 }
 
 impl EagerOperator {
@@ -51,18 +52,45 @@ impl EagerOperator {
     }
 }
 
+/// The rows of an input while it is read.
+#[derive(Default)]
+struct Kept {
+    packer: ChunkPacker,
+    chunks: VecDeque<DataChunk>,
+}
+
+/// Keeps what was `read` from the input, packed, each chunk against the
+/// statement's memory; whether the input goes on.
+// Never inlined, and `kept` boxed: a chain of these steps adds up the frames
+// of `next` under `input.next()`.
+#[inline(never)]
+fn keep(
+    kept: &mut Kept,
+    memory: &mut OperatorMemory,
+    read: OperatorResult,
+) -> Result<bool, OperatorError> {
+    let chunk = read?;
+    let goes_on = chunk.is_some();
+    let packed = match chunk {
+        Some(chunk) => {
+            crate::execution::deadline::check()?;
+            kept.packer.push(chunk)
+        }
+        None => kept.packer.finish(),
+    };
+    if let Some(chunk) = packed {
+        memory.add_with(|| crate::execution::memory::chunk_bytes(&chunk))?;
+        kept.chunks.push_back(chunk);
+    }
+    Ok(goes_on)
+}
+
 impl Operator for EagerOperator {
     fn next(&mut self) -> OperatorResult {
         if self.chunks.is_none() {
-            let mut chunks = VecDeque::new();
-            let mut packer = ChunkPacker::default();
-            while let Some(chunk) = packer.next(self.input.as_mut())? {
-                // Each chunk it keeps, against the statement's memory.
-                self.memory
-                    .add_with(|| crate::execution::memory::chunk_bytes(&chunk))?;
-                chunks.push_back(chunk);
-            }
-            self.chunks = Some(chunks);
+            let mut kept = Box::<Kept>::default();
+            while keep(&mut kept, &mut self.memory, self.input.next())? {}
+            self.chunks = Some(kept.chunks);
         }
         Ok(self.chunks.as_mut().and_then(VecDeque::pop_front))
     }
@@ -167,10 +195,11 @@ mod tests {
 
     impl Operator for Writing {
         fn next(&mut self) -> OperatorResult {
-            if self.position == 3 {
+            self.position += 1;
+            assert!(self.position <= 4, "asked after its end");
+            if self.position == 4 {
                 return Ok(None);
             }
-            self.position += 1;
             self.written.fetch_add(1, Ordering::SeqCst);
             let mut builder = DataChunkBuilder::new(&[LogicalType::Int64]);
             builder

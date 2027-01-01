@@ -19,7 +19,7 @@ cargo build --release -p grafeo-c --features lpg
 
 Other available profiles include `embedded` (GQL + AI + algorithms), `rdf`
 (SPARQL + GraphQL + triple store), and `full` (all languages + AI + triple
-store). See the [feature flags documentation](https://grafeo.dev/reference/features/)
+store). See the [feature flags documentation](../../internals/feature-profiles.md)
 for details.
 
 The output location depends on your host OS:

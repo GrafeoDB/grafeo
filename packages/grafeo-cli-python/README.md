@@ -38,7 +38,7 @@ from source:
 
 ```bash
 cargo install grafeo-cli --features triple-store
-cargo install grafeo-cli --features full    # every language, RDF and the defaults
+cargo install grafeo-cli --features full    # all query languages of the CLI, RDF and the defaults
 ```
 
 A database that holds data the build cannot read is refused before anything on disk changes, and

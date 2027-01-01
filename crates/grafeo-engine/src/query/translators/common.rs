@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(any(feature = "gql", feature = "cypher"))]
-use crate::query::limits::operator_expressions_mut;
+use crate::query::limits::{expression_children_mut, operator_expressions_mut};
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
 use crate::query::plan::AggregateFunction;
 #[cfg(any(feature = "gql", feature = "cypher", test))]
@@ -41,6 +41,8 @@ pub(crate) use crate::query::planner::lpg::subquery::subquery_reads;
 use crate::query::planner::lpg::subquery::{names_in_subqueries, unbound_reads, visit_subqueries};
 #[cfg(any(feature = "gql", feature = "cypher"))]
 use crate::query::planner::lpg::{scan::label_checked, subquery::subplan_variables};
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+use crate::query::sort_by_column::is_null;
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 use grafeo_common::types::STAR;
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sql-pgq", test))]
@@ -653,6 +655,40 @@ impl<'a> SubqueryKeys<'a> {
         LogicalExpression::Variable(column)
     }
 
+    /// Computes each part of `value` that `moves` picks into a column, the largest first. Where
+    /// rows may skip a part (`skipped`), it moves only when it can not raise an error in them.
+    fn take_parts(
+        &mut self,
+        value: &mut LogicalExpression,
+        skipped: bool,
+        moves: &dyn Fn(&LogicalExpression) -> bool,
+    ) {
+        use crate::query::optimizer::reads_a_value;
+        use LogicalExpression::{Binary, Case, FunctionCall, Labels, Variable};
+        // A function that `moves` picks gives null for what it can not read.
+        let reads = |part: &LogicalExpression| {
+            matches!(part, Labels(_) | Variable(_)) || reads_a_value(part)
+        };
+        let is_safe =
+            reads(value) || matches!(value, FunctionCall { args, .. } if args.iter().all(reads));
+        if (is_safe || !skipped) && moves(value) {
+            *value = self.column(value.clone(), String::new());
+        } else if !moves_whole(value) {
+            let skipped = skipped
+                || value.called() == Some(BuiltinFunction::Coalesce)
+                || matches!(
+                    value,
+                    Case { .. }
+                        | Binary {
+                            op: BinaryOp::And | BinaryOp::Or,
+                            ..
+                        }
+                );
+            let mut take = |part: &mut _| self.take_parts(part, skipped, moves);
+            expression_children_mut(value, &mut take, &mut |_| {});
+        }
+    }
+
     /// The name of the result's column for the item `key AS alias`: `None`
     /// where the key's own column gives it, which a column made up for a key
     /// does not.
@@ -1099,6 +1135,27 @@ fn pass_on_the_input(plan: &mut LogicalOperator) {
     }
 }
 
+/// The columns the projection of a WITH (`plan`, maybe under the filter of its WHERE) gives: its
+/// items and, in a CALL body, the imports it passes on (see [`with_imports`]).
+#[cfg(any(feature = "gql", feature = "cypher"))]
+fn projected_columns(plan: &LogicalOperator) -> Vec<String> {
+    match plan {
+        LogicalOperator::Project(project) => project
+            .projections
+            .iter()
+            .filter_map(
+                |projection| match (&projection.alias, &projection.expression) {
+                    (Some(alias), _) => Some(alias.clone()),
+                    (None, LogicalExpression::Variable(name)) => Some(name.clone()),
+                    (None, _) => None,
+                },
+            )
+            .collect(),
+        LogicalOperator::Filter(filter) => projected_columns(&filter.input),
+        _ => Vec::new(),
+    }
+}
+
 /// Filters the rows of a WITH that neither aggregates nor is `WITH *` (`plan`, its projection) by
 /// `predicate`, which may read variables of its input the WITH does not project (openCypher's
 /// WHERE of a WITH): the projection keeps them for the filter. With DISTINCT they go right after
@@ -1113,20 +1170,7 @@ pub(crate) fn filter_keeping_input(
     call_scope: Option<&HashSet<String>>,
     names: &GeneratedNames,
 ) -> (LogicalOperator, Option<Vec<String>>) {
-    let projected: Vec<String> = match &plan {
-        LogicalOperator::Project(project) => project
-            .projections
-            .iter()
-            .filter_map(
-                |projection| match (&projection.alias, &projection.expression) {
-                    (Some(alias), _) => Some(alias.clone()),
-                    (None, LogicalExpression::Variable(name)) => Some(name.clone()),
-                    (None, _) => None,
-                },
-            )
-            .collect(),
-        _ => Vec::new(),
-    };
+    let projected = projected_columns(&plan);
     let mut read = HashSet::new();
     collect_expression_variables(&predicate, &mut read);
     // A subquery reads the input's variables it names, which the walk
@@ -1204,7 +1248,9 @@ pub(crate) fn project_columns(input: LogicalOperator, columns: Vec<String>) -> L
 /// does not project (`WITH a.name AS name ORDER BY a.age`, as openCypher's
 /// ORDER BY reads after a WITH that neither aggregates nor is DISTINCT): the
 /// projection keeps those variables for the sort, and a projection of the
-/// WITH's own columns, `projected`, after the sort drops them again. A name in
+/// WITH's own columns after the sort drops them again. Those are the columns
+/// of `plan`, the imports of a CALL body among them, or `with_columns` where a
+/// WHERE keeps others too (see [`filter_keeping_input`]). A name in
 /// a subquery of a key is one of the input's or the subquery's own; where that
 /// is not known here, the whole input is kept. A WITH of another shape sorts
 /// as it is, and planning reports the variables it lacks.
@@ -1212,8 +1258,9 @@ pub(crate) fn project_columns(input: LogicalOperator, columns: Vec<String>) -> L
 pub(crate) fn sort_keeping_input(
     plan: LogicalOperator,
     keys: Vec<SortKey>,
-    projected: Vec<String>,
+    with_columns: Option<Vec<String>>,
 ) -> LogicalOperator {
+    let projected = with_columns.unwrap_or_else(|| projected_columns(&plan));
     let mut read = HashSet::new();
     let mut named = HashSet::new();
     let mut known = true;
@@ -1247,18 +1294,7 @@ pub(crate) fn sort_keeping_input(
     if whole_input {
         pass_on_the_input(&mut plan);
     }
-    LogicalOperator::Project(ProjectOp {
-        projections: projected
-            .into_iter()
-            .map(|name| Projection {
-                expression: LogicalExpression::Variable(name),
-                alias: None,
-            })
-            .collect(),
-        input: Box::new(wrap_sort(plan, keys)),
-        pass_through_input: false,
-        group_variables: Vec::new(),
-    })
+    project_columns(wrap_sort(plan, keys), projected)
 }
 
 /// The variables of the rows a WITH or RETURN (`clause`, the end of `plan`)
@@ -1529,10 +1565,7 @@ pub(crate) fn element_list(variable: &str) -> LogicalExpression {
     LogicalExpression::Case {
         operand: None,
         when_clauses: vec![(
-            LogicalExpression::Unary {
-                op: crate::query::plan::UnaryOp::IsNull,
-                operand: Box::new(element.clone()),
-            },
+            is_null(element.clone()),
             LogicalExpression::List(Vec::new()),
         )],
         else_clause: Some(Box::new(LogicalExpression::List(vec![element]))),
@@ -2041,10 +2074,7 @@ impl EdgeOccurrence {
             .fold(differ, |condition, edge| LogicalExpression::Binary {
                 left: Box::new(condition),
                 op: BinaryOp::Or,
-                right: Box::new(LogicalExpression::Unary {
-                    op: crate::query::plan::UnaryOp::IsNull,
-                    operand: Box::new(id(edge)),
-                }),
+                right: Box::new(is_null(id(edge))),
             })
     }
 }
@@ -3101,6 +3131,13 @@ pub(crate) fn build_left_join_with_predicates(
 // Plan node builder helpers
 // ---------------------------------------------------------------------------
 
+/// Whether `value` is a literal or a parameter.
+#[cfg(any(feature = "gql", feature = "cypher", test))]
+fn is_constant(value: &LogicalExpression) -> bool {
+    use LogicalExpression::{Literal, Parameter};
+    matches!(value, Literal(_) | Parameter(_))
+}
+
 /// Adds `SET variable.property = value` on top of `plan`.
 ///
 /// A constant value (a literal or a parameter) joins the [`SetPropertyOp`]
@@ -3116,21 +3153,15 @@ pub(crate) fn push_set_property(
     property: String,
     value: LogicalExpression,
 ) -> LogicalOperator {
-    let constant = |value: &LogicalExpression| {
-        matches!(
-            value,
-            LogicalExpression::Literal(_) | LogicalExpression::Parameter(_)
-        )
-    };
     match plan {
         LogicalOperator::SetProperty(mut set)
-            if constant(&value)
+            if is_constant(&value)
                 && set.variable == variable
                 && !set.replace
                 && set
                     .properties
                     .iter()
-                    .all(|(name, value)| name != STAR && constant(value)) =>
+                    .all(|(name, value)| name != STAR && is_constant(value)) =>
         {
             set.properties.push((property, value));
             LogicalOperator::SetProperty(set)
@@ -3154,8 +3185,8 @@ pub(crate) fn push_set_property(
 /// the translator can place it: between two operators of one clause it would
 /// change what `SET a.x = 1, a.y = a.x` gives.
 ///
-/// Its subqueries run before it (see [`values_before_the_clause`]). `row` holds the variables of
-/// the row a `CALL` body runs for.
+/// Its subqueries and text scores run before it (see [`values_before_the_clause`]). `row` holds
+/// the variables of the row a `CALL` body runs for.
 #[cfg(any(feature = "gql", feature = "cypher"))]
 pub(crate) fn add_write_clause(
     input: LogicalOperator,
@@ -3220,6 +3251,25 @@ pub(crate) fn add_write_clause(
     Ok(plan)
 }
 
+/// Whether no part of `expression` can be a column of its own: it gives a name to its parts,
+/// takes the properties of an element, or weighs the text of the property it names.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+fn moves_whole(expression: &LogicalExpression) -> bool {
+    use LogicalExpression::{
+        ListComprehension, ListPredicate, MapProjection, PatternComprehension, Reduce,
+    };
+    expression.called().is_some_and(|function| {
+        function.group() == grafeo_core::execution::operators::FunctionGroup::Text
+    }) || matches!(
+        expression,
+        ListComprehension { .. }
+            | ListPredicate { .. }
+            | MapProjection { .. }
+            | PatternComprehension { .. }
+            | Reduce { .. }
+    )
+}
+
 /// The clause `plan` with the subqueries of its values in columns below it, where it writes what
 /// they may read: a `CREATE` or `INSERT` of an edge, a `SET` that adds a label too. Each value is
 /// then what the graph gives before the clause, for every row (ISO/IEC 39075:2024 13.2, 13.3). A
@@ -3227,46 +3277,108 @@ pub(crate) fn add_write_clause(
 /// clause creates; then the subqueries that do not are moved. In a `SET` an item may read what the
 /// one before it wrote, so there a subquery moves only when labels are all it checks. Where a value
 /// of it keeps one, in a comprehension, the labels it names are added last, once every row has its
-/// values; the others stay, since a property may need them (a closed graph type).
+/// values; the others stay, since a property may need them (a closed graph type). A count along
+/// one edge from a node of the row, of a type the clause does not make, needs no column.
+///
+/// A `SET` runs row by row, so a value reads what the rows before wrote through a variable the
+/// clause writes (`SET a.k = a.k + b.k` adds up). What it reads through other variables goes in
+/// columns below the clause too (see [`Touched::reads_before`]).
+///
+/// A `text_score` weighs its text against all of an index. Where the clause changes one of those,
+/// each score goes in a column right below the item that writes its value: every row is scored
+/// before the item writes, after the items before it. The planner reads the rows whole for such a
+/// column. Only the score moves, with a comprehension around it: the rest of the value still reads
+/// what the rows before wrote.
 #[cfg(any(feature = "gql", feature = "cypher"))]
 fn values_before_the_clause(
     mut plan: LogicalOperator,
     names: &GeneratedNames,
     row: Option<&HashSet<String>>,
 ) -> LogicalOperator {
+    use crate::query::planner::lpg::after_write::{Touched, scores_a_text};
+
     fn checks_only_labels(plan: &LogicalOperator) -> bool {
         plan.expressions()
             .into_iter()
             .all(|check| label_checked(check).is_some())
             && plan.children().into_iter().all(checks_only_labels)
     }
-    fn adds_a_label(op: &LogicalOperator) -> bool {
-        matches!(op, LogicalOperator::AddLabel(_))
-            || matches!(op, LogicalOperator::SetProperty(set) if adds_a_label(&set.input))
+    // The clause's own operators, top first, taken off its input.
+    let mut items = Vec::new();
+    while let LogicalOperator::Create(CreateOp { input: Some(_), .. })
+    | LogicalOperator::SetProperty(_)
+    | LogicalOperator::AddLabel(_) = plan
+        && let Some(input) = write_input_mut(&mut plan)
+    {
+        let input = std::mem::replace(input, LogicalOperator::Empty);
+        items.push(std::mem::replace(&mut plan, input));
     }
-    let edge = |element: &CreateElement| matches!(element, CreateElement::Edge { .. });
-    let made: HashSet<String> = match &plan {
-        LogicalOperator::Create(create)
-            if create.elements.iter().any(edge) && create.property_values().any(has_subquery) =>
-        {
-            let bound = (create.input.as_ref()).and_then(|input| input.bound_variables(row));
-            let own = (create.variables()).filter(|name| !bound.iter().any(|b| b.contains(*name)));
-            own.map(ToString::to_string).collect()
-        }
-        op if adds_a_label(op) => HashSet::new(),
-        _ => return plan,
+    let mut values = items.iter().flat_map(LogicalOperator::expressions);
+    let clause = if !values.all(is_constant) {
+        items.clone()
+    } else {
+        vec![]
     };
+    let creates = matches!(clause.first(), Some(LogicalOperator::Create(_)));
+    let bound = std::cell::LazyCell::new(|| plan.bound_variables(row).unwrap_or_default());
+    let mut made: HashSet<String> = HashSet::new();
+    let mut types = Vec::new();
+    for op in &clause {
+        let LogicalOperator::Create(create) = op else {
+            continue;
+        };
+        let own = create.variables().filter(|name| !bound.contains(*name));
+        made.extend(own.map(ToString::to_string));
+        types.extend(create.elements.iter().filter_map(|element| match element {
+            CreateElement::Edge { edge_type, .. } => Some(edge_type.to_lowercase()),
+            CreateElement::Node { .. } => None,
+        }));
+    }
     let mut columns = SubqueryKeys::new(names);
-    let creates = matches!(plan, LogicalOperator::Create(_));
+    let touched = Touched::of_clause(&clause);
+    if !creates {
+        let before = |part: &LogicalExpression| touched.reads_before(part, &plan, row);
+        for op in &mut items {
+            if let LogicalOperator::SetProperty(set) = op {
+                for (_, value) in set.properties.iter_mut().filter(|(name, _)| name == STAR) {
+                    // A column of the element alone would be read when the item writes.
+                    let of = |function| LogicalExpression::builtin(function, vec![value.clone()]);
+                    let copy = of(BuiltinFunction::Properties);
+                    if !matches!(value, LogicalExpression::Map(_)) && before(&copy) {
+                        // What is no element is refused when the item writes; a deleted one has
+                        // no properties.
+                        let no_element = is_null(of(BuiltinFunction::Id));
+                        let copy = LogicalExpression::Case {
+                            operand: None,
+                            when_clauses: vec![(no_element, value.clone())],
+                            else_clause: Some(Box::new(copy)),
+                        };
+                        *value = columns.column(copy, String::new());
+                    }
+                }
+            }
+            operator_expressions_mut(op, &mut |value| columns.take_parts(value, false, &before));
+        }
+    }
     let apart = |names: HashSet<String>| names.is_disjoint(&made);
     let reads = |plan: &LogicalOperator| {
         (creates || checks_only_labels(plan)).then(|| subplan_variables(plan))?
+    };
+    let unchanged = |plan: &LogicalOperator| {
+        matches!(plan, LogicalOperator::Expand(edge)
+            if matches!(&*edge.input, LogicalOperator::NodeScan(from)
+                if from.label.is_none() && from.input.is_none())
+                && !edge.is_variable_length()
+                && plan.bound_variables(None)?.intersection(&bound).eq([&edge.from_variable])
+                && (types.is_empty() || !edge.edge_types.is_empty())
+                && !edge.edge_types.iter().any(|name| types.contains(&name.to_lowercase())))
+        .then(HashSet::new)
     };
     // The plans of the values that keep a subquery, as text. Each label such a subquery checks is a
     // literal of its own, so it stands there in quotes; a chance match moves a label for nothing.
     let mut kept = Vec::new();
     let mut take = |value: &mut LogicalExpression| {
-        if !has_subquery(value) {
+        if !has_subquery(value) || names_in_subqueries(value, &unchanged).is_some() {
             return;
         }
         let mut read = HashSet::new();
@@ -3286,37 +3398,37 @@ fn values_before_the_clause(
             }
         }
     };
-    let mut op = &mut plan;
-    while let LogicalOperator::Create(CreateOp { input: Some(_), .. })
-    | LogicalOperator::SetProperty(_)
-    | LogicalOperator::AddLabel(_) = op
-    {
-        operator_expressions_mut(op, &mut take);
-        let Some(input) = write_input_mut(op) else {
-            return plan;
-        };
-        op = input;
+    let adds_a_label = |op: &LogicalOperator| matches!(op, LogicalOperator::AddLabel(_));
+    if !types.is_empty() || clause.iter().any(adds_a_label) {
+        for op in &mut items {
+            operator_expressions_mut(op, &mut take);
+        }
     }
-    *op = columns.below(std::mem::replace(op, LogicalOperator::Empty));
+    let plan = columns.below(plan);
     let named = |label: &String| {
         let quoted = format!("{label:?}");
         kept.iter().any(|value| value.contains(&quoted))
     };
-    let mut labels = Vec::new();
-    let mut op = &mut plan;
-    while let LogicalOperator::SetProperty(_) | LogicalOperator::AddLabel(_) = op {
-        if let LogicalOperator::AddLabel(add) = &mut *op
-            && add.labels.iter().any(named)
-        {
-            let input = std::mem::replace(&mut *add.input, LogicalOperator::Empty);
-            labels.push(std::mem::replace(op, input));
-            continue;
+    let (labels, items): (Vec<_>, Vec<_>) = items.into_iter().partition(
+        |op| matches!(op, LogicalOperator::AddLabel(add) if add.labels.iter().any(named)),
+    );
+    let moves = |part: &LogicalExpression| {
+        let mut read = HashSet::new();
+        collect_expression_variables(part, &mut read);
+        moves_whole(part)
+            && scores_a_text(part, &|name| touched.changes_texts_of(name))
+            && (made.is_empty() || read.is_disjoint(&made) && !has_subquery(part))
+    };
+    let plan = items.into_iter().rfold(plan, |input, mut op| {
+        let mut columns = SubqueryKeys::new(names);
+        operator_expressions_mut(&mut op, &mut |value| {
+            columns.take_parts(value, false, &moves);
+        });
+        if let Some(place) = write_input_mut(&mut op) {
+            *place = columns.below(input);
         }
-        let Some(input) = write_input_mut(op) else {
-            break;
-        };
-        op = input;
-    }
+        op
+    });
     if labels.is_empty() {
         return plan;
     }
@@ -3758,10 +3870,7 @@ mod tests {
             text(Some(LogicalExpression::Binary {
                 left: Box::new(differ("a", "b")),
                 op: BinaryOp::Or,
-                right: Box::new(LogicalExpression::Unary {
-                    op: crate::query::plan::UnaryOp::IsNull,
-                    operand: Box::new(id("b")),
-                }),
+                right: Box::new(is_null(id("b"))),
             }))
         );
         // Up to eight single edges, 28 comparisons; a ninth makes it a list.

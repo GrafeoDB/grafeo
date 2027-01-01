@@ -111,6 +111,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: ${{ matrix.target }}
+          components: rustfmt, clippy
 
       - name: Install cross-compilation tools
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -257,11 +258,14 @@ jobs:
         with:
           files: ./checksums.txt
 
+  # Every job here that publishes waits for all native builds: a published version cannot be
+  # replaced, so a build that fails must stop the release before the first one is out.
+
   # Publish crates to crates.io (in dependency order)
   publish-crates:
     name: Publish to crates.io
     runs-on: ubuntu-latest
-    needs: build-binaries
+    needs: [build-binaries, build-node-native]
     env:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
@@ -269,6 +273,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
 
       - name: Verify version consistency
         run: |
@@ -319,7 +325,7 @@ jobs:
   tag-go-module:
     name: Tag Go Module
     runs-on: ubuntu-latest
-    needs: create-release
+    needs: [build-binaries, build-node-native]
     steps:
       - uses: actions/checkout@v7
 
@@ -425,7 +431,7 @@ jobs:
   publish-npm:
     name: Publish to npm
     runs-on: ubuntu-latest
-    needs: [create-release, build-node-native]
+    needs: [build-binaries, build-node-native]
     environment: npm
     permissions:
       contents: read
@@ -494,7 +500,7 @@ jobs:
   publish-wasm:
     name: Publish WASM to npm
     runs-on: ubuntu-latest
-    needs: create-release
+    needs: [build-binaries, build-node-native]
     environment: npm
     permissions:
       contents: read
@@ -512,9 +518,10 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
 
       - name: Install wasm-bindgen-cli
-        run: cargo install wasm-bindgen-cli --version 0.2.131
+        run: cargo install wasm-bindgen-cli --version 0.2.131 --locked
 
       - name: Build WASM package (all languages + AI)
         run: bash scripts/build-wasm.sh --target bundler --features full
@@ -537,7 +544,7 @@ jobs:
   publish-wasm-lite:
     name: Publish WASM Lite to npm
     runs-on: ubuntu-latest
-    needs: create-release
+    needs: [build-binaries, build-node-native]
     environment: npm
     permissions:
       contents: read
@@ -555,9 +562,10 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
 
       - name: Install wasm-bindgen-cli
-        run: cargo install wasm-bindgen-cli --version 0.2.131
+        run: cargo install wasm-bindgen-cli --version 0.2.131 --locked
 
       - name: Build WASM lite package (GQL only)
         run: bash scripts/build-wasm.sh --target bundler --out-dir crates/bindings/wasm/pkg-lite
@@ -578,7 +586,7 @@ jobs:
   publish-cli-npm:
     name: Publish CLI to npm
     runs-on: ubuntu-latest
-    needs: build-binaries
+    needs: [build-binaries, build-node-native]
     environment: npm
     permissions:
       contents: read
@@ -686,7 +694,7 @@ jobs:
   publish-nuget:
     name: Publish to NuGet
     runs-on: ubuntu-latest
-    needs: build-binaries
+    needs: [build-binaries, build-node-native]
     environment: nuget
     permissions:
       contents: read
@@ -735,6 +743,7 @@ jobs:
   # the tag pattern and the environment.
   publish-pub-dev:
     name: Publish to pub.dev
+    needs: [build-binaries, build-node-native]
     permissions:
       id-token: write
     uses: dart-lang/setup-dart/.github/workflows/publish.yml@v1
@@ -801,7 +810,7 @@ jobs:
   publish-cli:
     name: Publish CLI to PyPI
     runs-on: ubuntu-latest
-    needs: build-cli-wheels
+    needs: [build-cli-wheels, build-node-native]
     environment: pypi
     permissions:
       id-token: write
@@ -840,7 +849,7 @@ jobs:
   publish-datasets-npm:
     name: Publish @grafeo-db/datasets
     runs-on: ubuntu-latest
-    needs: create-release
+    needs: [build-binaries, build-node-native]
     if: vars.PUBLISH_DATASETS == 'true'
     environment: npm
     permissions:
@@ -873,7 +882,7 @@ jobs:
   publish-datasets-python:
     name: Publish grafeo-datasets to PyPI
     runs-on: ubuntu-latest
-    needs: create-release
+    needs: [build-binaries, build-node-native]
     if: vars.PUBLISH_DATASETS == 'true'
     environment: pypi
     permissions:
@@ -915,7 +924,6 @@ jobs:
     name: Discord Release Notification
     runs-on: ubuntu-latest
     needs: [publish-crates, publish-npm, publish-wasm, publish-nuget, publish-pub-dev, publish-cli]
-    if: always() && needs.publish-crates.result != 'cancelled'
     steps:
       - uses: actions/checkout@v7
 

@@ -24,6 +24,7 @@ use grafeo_common::utils::error::QueryErrorKind;
 pub(super) mod cypher;
 
 const NANOS_PER_MICROSECOND: i64 = 1_000;
+const MICROS_PER_SECOND: i64 = 1_000_000;
 const NANOS_PER_MILLISECOND: i64 = 1_000_000;
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 const NANOS_PER_MINUTE: i64 = 60 * NANOS_PER_SECOND;
@@ -333,12 +334,9 @@ fn of_map(kind: Kind, map: &BTreeMap<PropertyKey, Value>) -> Option<Result<Value
     if matches!(kind, Kind::Datetime | Kind::LocalDatetime)
         && let Some(instant) = instant_of_map(map).ok()?
     {
-        return Some(instant.map(|instant| match kind {
-            Kind::Datetime => Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(
-                instant,
-                zone.unwrap_or(0),
-            )),
-            _ => Value::Timestamp(instant),
+        return Some(instant.and_then(|instant| match kind {
+            Kind::Datetime => zoned_instant(instant, zone.unwrap_or(0)),
+            _ => Ok(Value::Timestamp(instant)),
         }));
     }
 
@@ -415,6 +413,18 @@ fn of_map(kind: Kind, map: &BTreeMap<PropertyKey, Value>) -> Option<Result<Value
     }
     let offset = zone.or(base_offset).unwrap_or(0);
     Some(value_of(kind, date, nanos, offset).ok_or_else(|| datetime_not_held(date)))
+}
+
+/// The datetime of `instant` at `offset` seconds from UTC, or an error where
+/// its local time is before the first or after the last one held.
+fn zoned_instant(instant: Timestamp, offset: i32) -> Result<Value, OperatorError> {
+    let moved = i64::from(offset) * MICROS_PER_SECOND;
+    if instant.as_micros().checked_add(moved).is_none() {
+        return Err(datetime_not_held(instant.to_date()));
+    }
+    Ok(Value::ZonedDatetime(ZonedDatetime::from_timestamp_offset(
+        instant, offset,
+    )))
 }
 
 /// The error for a datetime on `date` that is before the first or after the

@@ -543,6 +543,65 @@ fn other_clauses_keep_their_plan() {
         ("MATCH (n:A) SET n.c = COUNT { (n)-[:R]->(:M) }", false),
         ("MATCH (a:A) CREATE (:B {c: COUNT { (a)-[:R]->() }})", false),
         ("MATCH (a:A) CREATE (a)-[:R {n: a.k}]->(:B)", false),
+        // A count along one edge of a type the clause does not make.
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->() }}]->(:B)",
+            false,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: 1 + COUNT { (a)<-[:S|T]-() }}]->(:B)",
+            false,
+        ),
+        (
+            "MATCH (a:A) SET a.c = COUNT { (a)-[:S]->() } + 1, a:M",
+            false,
+        ),
+        ("MATCH (a:A) SET a:M, a.c = EXISTS { (a)-->() }", false),
+        // The clause makes such an edge, in any letter case, or it may.
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:r]->() }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-->() }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->() }}]->(:B)-[:S]->(a)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->() }}]->(:B), (a)-[:S]->(:B)",
+            true,
+        ),
+        // One of the two needs it.
+        (
+            "MATCH (a:A) \
+             CREATE (a)-[:R {n: COUNT { (a)-[:S]->() } + COUNT { (a)-[:R]->() }}]->(:B)",
+            true,
+        ),
+        // The clause cannot answer these without a column.
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->({k: 1}) }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->()-[:S]->() }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S*1..1]->() }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:S]->(a) }}]->(:B)",
+            true,
+        ),
+        (
+            "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (b:B) }}]->(:B)",
+            true,
+        ),
+        ("MATCH (a:A) SET a.c = COUNT { (a)-[:S]->(:M) }, a:M", true),
         (
             "MATCH (a:A) CREATE (a)-[:R {n: COUNT { (a)-[:R]->() }}]->(:B)",
             true,
@@ -551,5 +610,936 @@ fn other_clauses_keep_their_plan() {
         let plan = run(&db, Cypher, &format!("EXPLAIN {statement}"));
         let text = format!("{:?}", plan.rows());
         assert_eq!(text.contains("_key_"), lifted, "{statement}: {text}");
+    }
+}
+
+/// Three nodes `A` with relationships `S` and `T`, one of them a loop.
+const WEB: &str = "INSERT (x:A {k: 1}), (y:A {k: 2}), (z:A {k: 3}), (:B {k: 4}), \
+     (x)-[:S]->(y), (x)-[:S]->(z), (y)-[:S]->(y), (z)-[:T]->(x)";
+
+/// What `statement` leaves in the graph, or the code of its error.
+fn stored(language: Language, statement: &str) -> Result<Vec<Vec<Value>>, String> {
+    let db = GrafeoDB::new_in_memory();
+    run(&db, Gql, WEB);
+    match language {
+        Gql => db.execute(statement),
+        Cypher => db.execute_cypher(statement),
+    }
+    .map_err(|error| error.to_string().chars().take(11).collect::<String>())?;
+    let nodes =
+        "MATCH (n) RETURN labels(n), n.k, n.c, COUNT { (n)-->() } AS d ORDER BY n.k, n.c, d";
+    let edges = "MATCH (n)-[r]->(m) RETURN type(r) AS t, r.n AS v, n.k AS k, m.k AS l \
+                 ORDER BY t, v, k, l";
+    Ok([nodes, edges]
+        .iter()
+        .flat_map(|query| run(&db, Cypher, query).rows().to_vec())
+        .collect())
+}
+
+/// A count that the clause cannot change runs in the clause itself. It gives what the same count
+/// gives in a `WITH` or `LET` before the clause, after the clause that wrote before it, and the
+/// same error where the start is no node.
+#[test]
+fn a_count_in_the_clause_is_the_one_before_it() {
+    let rows = [
+        (Gql, "MATCH (b:A) LET a = b"),
+        (Gql, "MATCH (a:A), (b:A)"),
+        (Gql, "MATCH (b:A) OPTIONAL MATCH (a:Missing)"),
+        (Gql, "MATCH (b:A) FOR i IN [1, 2] MATCH (a:A {k: i})"),
+        (Gql, "MATCH (b:A) FOR a IN [b, null]"),
+        (Gql, "MATCH (b:A) FOR a IN [b, 7, null]"),
+        (Cypher, "MATCH (a:A)-->(b:A)"),
+        (Cypher, "MATCH (a:A)-[r]->(b:A)"),
+        (Cypher, "MATCH (b:A) WITH b, b AS a ORDER BY b.k LIMIT 2"),
+        (Cypher, "MATCH (b:A) OPTIONAL MATCH (b)-[:T]->(a)"),
+        (Cypher, "MATCH (b:A) UNWIND [b, null] AS a"),
+        (Cypher, "MATCH (b:A) UNWIND [b, 7, null] AS a"),
+        (Cypher, "MATCH (b:A) UNWIND [b.k, 7] AS a"),
+        // A clause before this one that writes what is counted.
+        (Cypher, "MATCH (a:A), (b:A) CREATE (a)-[:S]->(b)"),
+        (Cypher, "MATCH (a:A) SET a:M WITH a, a AS b"),
+        (Cypher, "MATCH (a:A)-[r:S]->(b) DELETE r"),
+    ];
+    let patterns = [
+        "(a)-[:S]->()",
+        "(a)<-[:S]-()",
+        "(a)-[:S]-()",
+        "()-[:S]->(a)",
+        "(a)-[:s]->()",
+        "(a)-[:S|T]->()",
+        "(a)-[:S|r]->()",
+        "(a)-[e:S]->(z)",
+        "(a)-[r:S]->()",
+        "(a)-[:S]->(b)",
+        "(a)-[:S]->(a)",
+        "(a)-[:Missing]->()",
+        "(a)-->()",
+        "(a)-[:R]->()",
+        "(a)-[:S]->(:A)",
+        "(a)-[:S]->(:M)",
+        "(a:A)-[:S]->()",
+        "(a)-[:S]->({k: 2})",
+        "(a)-[:S]->()-[:S]->()",
+        "(a)-[:S]->{1,1}()",
+        "(a)-[:S]->?()",
+        "(a)",
+        "(:B)",
+        "MATCH (a)-[:S]->(z) WHERE COUNT { (z)-[:S]->() } > 0",
+    ];
+    // A `SET` refuses a condition on more than a label, and a longer pattern in a list.
+    let refused = [
+        "(a)-[:S]->(a)",
+        "(a)-[:S]->({k: 2})",
+        "(a)-[:S]->()-[:S]->()",
+        "(a)-[:S]->{1,1}()",
+        "(a)-[:S]->?()",
+        "MATCH (a)-[:S]->(z) WHERE COUNT { (z)-[:S]->() } > 0",
+    ];
+    let mut same = 0;
+    for (language, rows) in rows {
+        let (create, before) = match language {
+            Gql => ("INSERT", "LET v = V"),
+            Cypher => ("CREATE", "WITH *, V AS v"),
+        };
+        for clause in [
+            format!("{create} (b)-[:R {{n: V}}]->(:B)"),
+            format!("{create} (b)-[:R {{n: V}}]->(:B)-[:S]->(b)"),
+            format!("{create} (:B {{c: V}})-[:R]->(b)"),
+            format!("{create} (b)-[:R {{n: V}}]->(:B), (b)-[:S {{n: V}}]->(b)"),
+            "SET b.c = V, b:M".to_string(),
+            "SET b:M, b.c = V".to_string(),
+        ] {
+            for pattern in patterns {
+                for value in [
+                    format!("COUNT {{ {pattern} }}"),
+                    format!("CASE WHEN EXISTS {{ {pattern} }} THEN 1 ELSE 2 END"),
+                    format!("[x IN [1, 2] | x + COUNT {{ {pattern} }}][1]"),
+                ] {
+                    let statement = format!("{rows} {}", clause.replace('V', &value));
+                    let given = stored(language, &statement);
+                    if clause.starts_with("SET")
+                        && refused.contains(&pattern)
+                        && given == Err("GRAFEO-Q004".to_string())
+                    {
+                        continue;
+                    }
+                    let first = before.replace('V', &value);
+                    let oracle = format!("{rows} {first} {}", clause.replace('V', "v"));
+                    let wanted = stored(language, &oracle);
+                    assert_eq!(given, wanted, "{language:?}: {statement}");
+                    same += usize::from(given.is_ok());
+                }
+            }
+        }
+    }
+    // The rest are errors: a number is no node.
+    assert!(same > 4000, "{same} statements left a graph to compare");
+}
+
+/// The same in the body of a `CALL`, before a clause that writes what is counted, and past a chunk
+/// of rows.
+#[test]
+fn a_count_in_the_clause_reads_nothing_of_a_later_clause() {
+    let both = |clause: &str| {
+        format!("MATCH (a:A) WITH a ORDER BY a.k {clause}").replace('V', "COUNT { (a)-[:S]->() }")
+    };
+    let counts: &[i64] = &[0, 1, 2];
+    for (statement, check) in [
+        (
+            both("CREATE (a)-[:R {n: V}]->(:B) CREATE (a)-[:S]->(:B)"),
+            EDGES,
+        ),
+        (
+            both("SET a.c = V, a:M CREATE (a)-[:S]->(:B)"),
+            "MATCH (a:A) RETURN a.c ORDER BY a.c",
+        ),
+        (both("CALL (a) { CREATE (a)-[:R {n: V}]->(:B) }"), EDGES),
+        (
+            both("CALL (*) { CREATE (a)-[:R {n: V}]->(:B) CREATE (a)-[:S]->(:B) }"),
+            EDGES,
+        ),
+    ] {
+        assert_written((Cypher, WEB, &statement), check, counts);
+    }
+    let check = "MATCH ()-[r:R]->() RETURN count(*) * 100 + min(r.n) * 10 + max(r.n)";
+    for later in [
+        "CREATE (a)-[:S]->(:B)",
+        "WITH a MATCH (a)-[s:S]->() DELETE s",
+    ] {
+        let statement = format!(
+            "MATCH (a:A {{k: 1}}) UNWIND range(1, 5000) AS i \
+             CREATE (a)-[:R {{n: COUNT {{ (a)-[:S]->() }}}}]->(:B) {later}"
+        );
+        assert_written((Cypher, WEB, &statement), check, &[500_022_i64]);
+    }
+}
+
+/// A `text_score` weighs every text of the index, so in a value it reads the texts as they are
+/// before the item that writes it, for every row, where the clause writes such a text (ISO/IEC
+/// 39075:2024 13.2 and 13.3): each row was scored against the texts of the rows before it.
+///
+/// The oracle is a `WITH` or `LET` that scores before the clause, or the items as `SET` clauses.
+#[cfg(feature = "text-index")]
+mod text_scores {
+    use super::*;
+
+    /// The score of the text of `n`.
+    const S: &str = "text_score(n.body, 'lisbon')";
+    /// A row for each document: `n` and its other page `p`, which is not in the index.
+    const ROWS: &str = "MATCH (n:Doc) MATCH (p:Page {k: n.k})";
+
+    /// `count` documents with three texts, scored in an index, and a page beside each.
+    fn documents(count: usize) -> GrafeoDB {
+        let db = GrafeoDB::new_in_memory();
+        let text =
+            "CASE i % 3 WHEN 0 THEN 'lisbon' WHEN 1 THEN 'lisbon and porto' ELSE 'porto' END";
+        let make = format!(
+            "UNWIND range(1, {count}) AS i \
+             CREATE (:Doc {{k: i, body: {text}, sum: 0.0}}), (:Page {{k: i, body: 'lisbon'}})"
+        );
+        run(&db, Cypher, &make);
+        db.create_property_index("k").unwrap();
+        db.create_text_index("Doc", "body").unwrap();
+        db
+    }
+
+    /// What `statement` leaves of `count` documents and what it made.
+    fn left(language: Language, count: usize, statement: &str) -> Vec<Vec<Value>> {
+        let db = documents(count);
+        run(&db, language, statement);
+        let all = "MATCH (n) RETURN labels(n) AS l, n.k AS k, n.body AS b, n.score AS s, n.sum AS t \
+                   ORDER BY l, k, b, s";
+        run(&db, Cypher, all).rows().to_vec()
+    }
+
+    #[track_caller]
+    fn assert_same(language: Language, counts: &[usize], statement: &str, oracle: &str) {
+        for &count in counts {
+            let wanted = left(language, count, oracle);
+            assert_eq!(
+                left(language, count, statement),
+                wanted,
+                "{language:?}, {count} documents: {statement}"
+            );
+        }
+    }
+
+    /// More documents than the engine reads at a time, too.
+    const COUNTS: &[usize] = &[3, 3_000];
+
+    /// `clause` with the score `S` in place of `V`, against a score before the clause.
+    #[track_caller]
+    fn assert_scored_before(rows: &str, clause: &str) {
+        for language in [Gql, Cypher] {
+            let (create, before) = match language {
+                Gql => ("INSERT", "LET v = V"),
+                Cypher => ("CREATE", "WITH *, V AS v"),
+            };
+            let rows = match language {
+                Gql => rows.replace("UNWIND [1, 2, 3] AS i", "FOR i IN [1, 2, 3]"),
+                Cypher => rows.to_string(),
+            };
+            let clause = clause.replace("CREATE", create);
+            let statement = format!("{rows} {}", clause.replace('V', S));
+            let first = before.replace('V', S);
+            let oracle = format!("{rows} {first} {}", clause.replace('V', "v"));
+            assert_same(language, COUNTS, &statement, &oracle);
+        }
+    }
+
+    #[test]
+    fn a_set_scores_every_row_before_it_writes_a_text() {
+        for clause in [
+            "SET n.score = V, n.body = 'porto'",
+            "SET n.score = V, n.sum = 1.5, n.k = n.k, n.body = 'porto'",
+            "SET n.body = CASE WHEN V > 0.1 THEN 'porto' ELSE 'lisbon' END",
+            "SET n += {score: V, body: 'porto'}",
+            "SET n = {k: n.k, score: V, body: 'porto'}",
+            "SET n = {k: n.k, score: V}",
+            "SET n.score = V, n += p",
+            // The text of another node, and a node that joins the index.
+            "SET p.score = V, n.body = p.body",
+            "SET n.score = V, p:Doc",
+            "SET n.score = 2 * V + V, n.body = 'porto'",
+            "SET n.score = [x IN [1, 2] | x + V][1], n.body = 'porto'",
+            "SET n.score = V, n.body = 'porto' SET n.sum = 2.5",
+        ] {
+            assert_scored_before(ROWS, clause);
+        }
+    }
+
+    #[test]
+    fn an_insert_scores_every_row_before_it_adds_a_text() {
+        for clause in [
+            "CREATE (:Doc {body: 'porto', score: V})",
+            "CREATE (:Doc {body: CASE WHEN V > 0.1 THEN 'porto' ELSE 'lisbon' END})",
+            "CREATE (:Log {score: V}), (:Doc {body: 'lisbon'})",
+            "CREATE (p)-[:OF {score: V}]->(:Doc {body: 'lisbon', score: V})",
+        ] {
+            assert_scored_before(ROWS, clause);
+        }
+    }
+
+    /// An item reads what the items before it wrote, for every row.
+    #[test]
+    fn a_score_after_the_text_reads_the_new_texts() {
+        let new = "n.body = CASE n.k % 2 WHEN 0 THEN 'lisbon' ELSE 'lisbon in the rain' END";
+        for language in [Gql, Cypher] {
+            for items in [
+                vec![new.to_string(), format!("n.score = {S}")],
+                vec![
+                    format!("n.score = {S}"),
+                    new.to_string(),
+                    format!("n.sum = {S}"),
+                    "p:Doc".to_string(),
+                ],
+            ] {
+                let one = format!("{ROWS} SET {}", items.join(", "));
+                let each = format!("{ROWS} SET {}", items.join(" SET "));
+                assert_same(language, COUNTS, &one, &each);
+            }
+        }
+    }
+
+    /// Only the score waits: the rest of its value still reads what the row before it wrote.
+    #[test]
+    fn a_sum_with_a_score_still_adds_up() {
+        let rows = format!("{ROWS} UNWIND [1, 2, 3] AS i");
+        assert_scored_before(&rows, "SET n.sum = n.sum + V, n.body = 'porto'");
+        let db = documents(3);
+        let once = column(&db, &format!("MATCH (n:Doc {{k: 1}}) RETURN 3 * {S}"));
+        run(
+            &db,
+            Cypher,
+            &format!("{rows} SET n.sum = n.sum + {S}, n.body = 'porto'"),
+        );
+        let (Value::Float64(once), Value::Float64(sum)) = (
+            &once[0],
+            &column(&db, "MATCH (n:Doc {k: 1}) RETURN n.sum")[0],
+        ) else {
+            panic!("no numbers");
+        };
+        assert!((once - sum).abs() < 1e-9 && *sum != 0.0, "{once}, {sum}");
+    }
+
+    /// The rows of one call of a `CALL` body are scored together.
+    #[test]
+    fn a_call_scores_the_rows_of_its_body_first() {
+        let body = |set: &str| format!("MATCH (d:Page {{k: 1}}) CALL (d) {{ {ROWS} {set} }}");
+        let one = body(&format!("SET n.score = {S}, n.body = 'porto'"));
+        let two = body(&format!("SET n.score = {S} SET n.body = 'porto'"));
+        assert_same(Cypher, COUNTS, &one, &two);
+    }
+
+    /// A comprehension around a score is computed before the clause as a whole.
+    #[test]
+    fn a_comprehension_scores_before_the_clause() {
+        for language in [Gql, Cypher] {
+            for value in [
+                "[q IN ['lisbon', 'porto'] | text_score(n.body, q)][0]",
+                "[m IN [n] | text_score(m.body, 'lisbon')][0]",
+                "[p IN [n] | text_score(p.body, 'lisbon')][0]",
+                "reduce(t = 0.0, q IN ['lisbon', 'porto'] | t + text_score(n.body, q))",
+            ] {
+                if matches!(language, Gql) && value.starts_with("reduce") {
+                    continue;
+                }
+                let one = format!("{ROWS} SET n.score = {value}, n.body = 'porto'");
+                let two = format!("{ROWS} SET n.score = {value} SET n.body = 'porto'");
+                assert_same(language, COUNTS, &one, &two);
+            }
+        }
+    }
+
+    /// A score of a node the clause makes has no row to be read from before it.
+    #[test]
+    fn a_score_of_a_node_the_clause_makes_stays() {
+        let made = "CREATE (m:Doc {body: 'lisbon'}), (:Log {score: text_score(m.body, 'lisbon')})";
+        for (language, made) in [
+            (Cypher, made.to_string()),
+            (Gql, made.replace("CREATE", "INSERT")),
+        ] {
+            let db = documents(3);
+            run(&db, language, &format!("{ROWS} {made}"));
+            assert_eq!(
+                column(&db, "MATCH (l:Log) RETURN count(l)"),
+                [Value::Int64(3)]
+            );
+        }
+    }
+
+    /// The row of document 2 skips the score, whose words divide by zero there.
+    #[test]
+    fn a_score_that_a_row_skips_raises_no_error() {
+        let words = "text_score(n.body, toString(10 / (n.k - 2)))";
+        for value in [
+            format!("CASE WHEN n.k <> 2 THEN {words} END"),
+            format!("CASE WHEN n.k = 2 OR {words} >= 0 THEN 1.0 END"),
+            format!("coalesce(CASE WHEN n.k = 2 THEN 0.0 END, {words})"),
+        ] {
+            for language in [Gql, Cypher] {
+                let db = documents(3);
+                let set = format!("MATCH (n:Doc) SET n.score = {value}, n.body = 'porto'");
+                run(&db, language, &set);
+                assert_eq!(
+                    column(&db, "MATCH (n:Doc {body: 'porto'}) RETURN count(n)"),
+                    [Value::Int64(3)]
+                );
+            }
+        }
+    }
+
+    /// The names of the rows are not known after a call without a `YIELD`.
+    #[test]
+    fn a_score_after_a_call_without_a_yield_comes_first() {
+        let left = |set: &str| {
+            let db = documents(3_000);
+            run(
+                &db,
+                Gql,
+                "CREATE PROCEDURE one() RETURNS (one INT64) AS { RETURN 1 AS one }",
+            );
+            run(&db, Cypher, &format!("CALL one() {ROWS} {set}"));
+            column(&db, "MATCH (n:Doc) RETURN n.score ORDER BY n.k")
+        };
+        let one = left(&format!("SET n.score = {S}, n.body = 'porto'"));
+        let two = left(&format!("SET n.score = {S} SET n.body = 'porto'"));
+        assert_eq!(one, two);
+    }
+
+    #[test]
+    fn a_clause_that_changes_no_scored_text_keeps_its_plan() {
+        let db = documents(3);
+        for (clause, moved) in [
+            ("SET n.score = V", false),
+            ("SET n.score = V, n.k = 7", false),
+            ("SET n += {score: V, k: 7}", false),
+            ("SET n.score = 1, n.body = 'porto'", false),
+            ("CREATE (:Log {score: V})", false),
+            ("CREATE (n)-[:OF {score: V}]->(:Log {k: 7})", false),
+            ("SET n.score = V, n.body = 'porto'", true),
+            ("SET n.score = V SET n.body = 'porto'", false),
+            ("CREATE (:Log {score: V, body: 'porto'})", true),
+        ] {
+            let statement = format!("EXPLAIN {ROWS} {}", clause.replace('V', S));
+            let text = format!("{:?}", run(&db, Cypher, &statement).rows());
+            assert_eq!(text.contains("_key_"), moved, "{clause}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_star_after_the_clause_has_no_made_up_column() {
+        let db = documents(3);
+        let statement = format!("{ROWS} SET n.score = {S}, n.body = 'porto' RETURN *");
+        assert_eq!(run(&db, Cypher, &statement).columns, ["n", "p"]);
+    }
+}
+
+/// A value of a `SET` that reads another element than those the clause writes reads it as it was
+/// before the clause, whatever the order of the rows. The oracle is a `WITH` or `LET` that reads
+/// the value first.
+mod values_of_other_elements {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// `count` nodes `P` in a chain of edges `R`, made first to last or last to first.
+    fn chain(count: usize, reversed: bool) -> GrafeoDB {
+        let db = GrafeoDB::new_in_memory();
+        let order = if reversed {
+            format!("range({count}, 1, -1)")
+        } else {
+            format!("range(1, {count})")
+        };
+        run(
+            &db,
+            Cypher,
+            &format!("UNWIND {order} AS i CREATE (:P {{i: i, k: i * 10, v: i}})"),
+        );
+        db.create_property_index("i").unwrap();
+        let edges = "MATCH (a:P) MATCH (b:P {i: a.i + 1}) CREATE (a)-[:R {w: a.i}]->(b)";
+        run(&db, Cypher, edges);
+        db
+    }
+
+    /// The nodes and edges of `db`.
+    fn graph(db: &GrafeoDB) -> Vec<Vec<Value>> {
+        let nodes = "MATCH (p:P) RETURN p.i AS i, p.k AS k, p.v AS v, p.z AS z, labels(p) AS l ORDER BY i, v, k";
+        let edges = "MATCH (a:P)-[r:R]->(b:P) RETURN a.v AS a, b.v AS b, r.w AS w, r.k AS k ORDER BY a, b, w";
+        [nodes, edges]
+            .iter()
+            .flat_map(|query| run(db, Cypher, query).rows().to_vec())
+            .collect()
+    }
+
+    /// Both orders of the rows, in a batch and over many.
+    #[track_caller]
+    fn assert_same(language: Language, statement: &str, oracle: &str) {
+        for (count, reversed) in [(5, false), (5, true), (3_000, false), (3_000, true)] {
+            let left = |statement: &str| {
+                let db = chain(count, reversed);
+                run(&db, language, statement);
+                graph(&db)
+            };
+            assert!(
+                left(statement) == left(oracle),
+                "{language:?}, {count} nodes, reversed {reversed}: {statement}"
+            );
+        }
+    }
+
+    /// `clause` with `value` in place of `?`, against the value read before the clause.
+    #[track_caller]
+    fn assert_read_before(rows: &str, clause: &str, value: &str) {
+        for (language, before) in [(Gql, "LET x ="), (Cypher, "WITH *,")] {
+            let statement = format!("{rows} {}", clause.replace('?', value));
+            let named = if matches!(language, Cypher) {
+                " AS x"
+            } else {
+                ""
+            };
+            let oracle = format!(
+                "{rows} {before} {value}{named} {}",
+                clause.replace('?', "x")
+            );
+            assert_same(language, &statement, &oracle);
+        }
+    }
+
+    const ROWS: &str = "MATCH (a:P)-[r:R]->(b:P)";
+
+    #[test]
+    fn a_chain_reads_the_values_from_before_the_clause() {
+        for value in [
+            "b.k + 1",
+            "b['k'] + 1",
+            "endNode(r).k + 1",
+            "size([x IN [1, b.k] WHERE x < b.k])",
+            "CASE WHEN b.k > 20 THEN coalesce(b.k, 0) + 1 ELSE endNode(r).k END",
+            "properties(b).k",
+            "[b.k, b.v]",
+        ] {
+            assert_read_before(ROWS, "SET a.k = ?", value);
+        }
+        assert_read_before(ROWS, "SET b.k = ?", "a.k + 1");
+        assert_read_before(ROWS, "SET a.k = ?, a:M", "b.k + 1");
+        assert_read_before(ROWS, "SET a:M, a.z = ?", "size(labels(b))");
+        assert_read_before(ROWS, "SET a.k = a.k + ?", "b.k");
+        assert_read_before(ROWS, "SET a.k = ? REMOVE b.v", "b.k");
+        // The next clause runs after every row of this one.
+        let db = chain(4, false);
+        run(&db, Cypher, &format!("{ROWS} SET a.k = b.k REMOVE b.k"));
+        assert_eq!(
+            column(&db, "MATCH (p:P) RETURN p.k ORDER BY p.i"),
+            [Value::Int64(20), Value::Null, Value::Null, Value::Null]
+        );
+        // No running total over ordered rows.
+        run(
+            &db,
+            Cypher,
+            "MATCH (a:P)-[:R]->(b:P) WITH a, b ORDER BY a.i SET b.v = a.v + b.i",
+        );
+        assert_eq!(
+            column(&db, "MATCH (p:P) RETURN p.v ORDER BY p.i"),
+            [1, 3, 5, 7].map(Value::Int64)
+        );
+        assert_read_before(
+            "MATCH p = (a:P)-[:R]->(b:P)",
+            "SET a.k = ?",
+            "nodes(p)[1].k + 1",
+        );
+        assert_read_before(
+            "MATCH p = (a:P)-[:R]->(b:P)",
+            "SET a.k = ?",
+            "[x IN nodes(p) | x.k]",
+        );
+        assert_read_before(
+            "MATCH (a:P)-[r:R]->()-[s:R]->(b:P)",
+            "SET r.w = ?",
+            "s.w + 1",
+        );
+        assert_read_before(
+            "MATCH (a:P) OPTIONAL MATCH (a)-[:R]->(b:P)",
+            "SET a.k = ?",
+            "b.k + 1",
+        );
+    }
+
+    #[test]
+    fn a_copy_takes_the_properties_from_before_the_clause() {
+        for clause in ["SET a = ?", "SET a += ?"] {
+            for value in [
+                "b",
+                "properties(b)",
+                "endNode(r)",
+                "nodes(p)[1]",
+                "{k: b.k, v: b.v + 1}",
+            ] {
+                let rows = "MATCH p = (a:P)-[r:R]->(b:P)";
+                let statement = format!("{rows} {}", clause.replace('?', value));
+                let first = if value.starts_with('{') {
+                    value.to_string()
+                } else {
+                    format!("properties({value})")
+                };
+                for (language, before) in [
+                    (Gql, format!("LET x = {first}")),
+                    (Cypher, format!("WITH *, {first} AS x")),
+                ] {
+                    let oracle = format!("{rows} {before} {}", clause.replace('?', "x"));
+                    assert_same(language, &statement, &oracle);
+                }
+            }
+        }
+        // Null leaves the element as it is, and a value that is no map is refused.
+        let db = chain(3, false);
+        run(
+            &db,
+            Cypher,
+            "MATCH (a:P {i: 3}) OPTIONAL MATCH (a)-[:R]->(b:P) SET a += b",
+        );
+        assert_eq!(
+            column(&db, "MATCH (p:P {i: 3}) RETURN p.k"),
+            [Value::Int64(30)]
+        );
+        // An element the clause before deleted has no properties.
+        for (deleted, value) in [("DELETE r", "r"), ("DETACH DELETE b", "b")] {
+            for clause in ["SET a = ?", "SET a += ?"] {
+                let db = chain(2, false);
+                let clause = clause.replace('?', value);
+                run(&db, Cypher, &format!("{ROWS} {deleted} {clause}"));
+                let left = column(&db, "MATCH (p:P {i: 1}) RETURN p.k");
+                assert_eq!(left, [Value::Int64(10)], "{deleted} {clause}");
+            }
+        }
+        for statement in [
+            "WITH 5 AS m MATCH (a:P) SET a += m",
+            "MATCH (a:P) WITH a, a.k AS m SET a += m",
+        ] {
+            let error = db.execute_cypher(statement).unwrap_err();
+            let status = grafeo_common::utils::gqlstatus::GqlStatus::from(&error);
+            assert_eq!(status.as_str(), "22G12", "{statement}");
+        }
+    }
+
+    /// Each row adds to what the row before it left, of values from before the clause.
+    #[test]
+    fn a_sum_over_the_rows_of_one_node_adds_up() {
+        let db = GrafeoDB::new_in_memory();
+        run(
+            &db,
+            Gql,
+            "INSERT (a:A {sum: 1}), (a)-[:R]->(:A {sum: 2}), (a)-[:R]->(:A {sum: 3})",
+        );
+        run(
+            &db,
+            Gql,
+            "MATCH (a:A)-[:R]->(b:A) SET a.sum = coalesce(a.sum, 0) + b.sum",
+        );
+        assert_eq!(
+            column(&db, "MATCH (a:A) RETURN a.sum ORDER BY a.sum"),
+            [2, 3, 6].map(Value::Int64)
+        );
+    }
+
+    /// Rows that skip a part of a value raise no error for it. The row that starts at node 1 skips
+    /// it, and node 2 holds a value the part can not take.
+    #[test]
+    fn a_part_that_a_row_skips_raises_no_error() {
+        let path = "MATCH p = (a:P)-[:R]->(b:P)";
+        let named = "MATCH (a:P)-[:R]->(b:P) WITH a, b.d AS d";
+        let bound = "MATCH (a:P)-[:R]->(b:P) LET d = b.d";
+        let mixed = "MATCH (a:P)-[:R]->(b:P) WITH a, b, CASE WHEN b.ok THEN b ELSE [1] END AS d";
+        let safe = "all(x IN nodes(p) WHERE x.k <> 0)";
+        let sum = "reduce(s = 0, x IN nodes(p) | s + 10 / x.k)";
+        for (rows, value, languages) in [
+            (
+                path,
+                "CASE WHEN b.k = 0 THEN null ELSE 10 / b.k END",
+                &[Gql, Cypher][..],
+            ),
+            (
+                path,
+                "CASE WHEN b.k <> 0 AND 10 / b.k > 0 THEN 1 END",
+                &[Gql, Cypher],
+            ),
+            (
+                path,
+                "CASE WHEN b.k = 0 OR 10 / b.k > 9 THEN null ELSE 1 END",
+                &[Gql, Cypher],
+            ),
+            (named, "CASE WHEN d <> '' THEN date(d) END", &[Cypher]),
+            (
+                path,
+                "CASE WHEN b.ok THEN date(toString(b.d)) END",
+                &[Gql, Cypher],
+            ),
+            (bound, "CASE WHEN d <> '' THEN date(d) END", &[Gql]),
+            (mixed, "CASE WHEN b.ok THEN d['k'] END", &[Cypher]),
+            (
+                path,
+                "CASE WHEN b.d <> '' THEN date(b.d).year END",
+                &[Gql, Cypher],
+            ),
+            (
+                path,
+                "CASE WHEN b.k <> 0 THEN nodes(p)[10 / b.k - 1].i END",
+                &[Cypher],
+            ),
+            (
+                path,
+                "CASE WHEN b.k <> 0 THEN labels(nodes(p)[10 / b.k - 1]) END",
+                &[Cypher],
+            ),
+            (
+                path,
+                "CASE WHEN b.ok THEN b {.i, y: date(b.d)}.i END",
+                &[Cypher],
+            ),
+            (path, &format!("CASE WHEN {safe} THEN {sum} END"), &[Cypher]),
+            (
+                path,
+                &format!("CASE WHEN {safe} AND {sum} > 0 THEN 1 END"),
+                &[Cypher],
+            ),
+            (
+                path,
+                "coalesce(CASE WHEN b.k = 0 THEN 0 END, 10 / b.k)",
+                &[Gql, Cypher],
+            ),
+        ] {
+            for &language in languages {
+                let db = chain(3, false);
+                let data = "MATCH (p:P) SET p.ok = p.i <> 2, p.d = CASE p.i WHEN 2 THEN '' ELSE '2024-03-15' END";
+                run(&db, Cypher, data);
+                run(
+                    &db,
+                    Cypher,
+                    "MATCH (p:P) SET p.k = CASE p.i WHEN 2 THEN 0 ELSE 10 END",
+                );
+                run(
+                    &db,
+                    language,
+                    &format!("{rows} SET a.k = {value}, a.d = 'read'"),
+                );
+                let first = column(&db, "MATCH (p:P {i: 1}) RETURN coalesce(p.k, 0)");
+                assert_eq!(first, [Value::Int64(0)], "{language:?}: {value}");
+            }
+        }
+    }
+
+    /// Each part here moves where no row skips it, so what it holds may raise an error in one.
+    #[test]
+    fn a_part_that_holds_what_a_row_skips_raises_no_error() {
+        for part in [
+            "nodes(p)[10 / b.k].i",
+            "nodes(p)[date(b.d).year].i",
+            "nodes(p)[b.n].i",
+            "nodes(p)[size([x IN [b.k] | 10 / x])].i",
+            "labels(nodes(p)[10 / b.k])[0]",
+            "properties(nodes(p)[10 / b.k]).i",
+            "properties({x: b.k, y: 10 / b.k}).x",
+            "keys({x: 10 / b.k})[0]",
+            "endNode(relationships(p)[10 / b.k]).i",
+        ] {
+            for value in [
+                "CASE WHEN b.ok THEN ? END",
+                "CASE WHEN b.ok AND ? IS NULL THEN 1 END",
+                "CASE WHEN NOT b.ok OR ? IS NULL THEN null ELSE 1 END",
+                "coalesce(CASE WHEN NOT b.ok THEN 0 END, ?)",
+            ] {
+                let db = chain(3, false);
+                let data = "MATCH (p:P) SET p.ok = p.i <> 2, p.k = CASE p.i WHEN 2 THEN 0 ELSE 10 END, \
+                            p.d = CASE p.i WHEN 2 THEN '' ELSE '2024-03-15' END, p.n = CASE p.i WHEN 2 THEN 'x' ELSE 1 END";
+                run(&db, Cypher, data);
+                let value = value.replace('?', part);
+                let clause =
+                    format!("SET a.v = {value}, a.k = a.k, a.d = a.d, a.n = a.n, a.i = a.i, a:M");
+                run(
+                    &db,
+                    Cypher,
+                    &format!("MATCH p = (a:P)-[:R]->(b:P) {clause}"),
+                );
+                let first = column(&db, "MATCH (p:P {i: 1}) RETURN coalesce(p.v, 0)");
+                assert_eq!(first, [Value::Int64(0)], "{value}");
+            }
+        }
+    }
+
+    /// A property holds no element, so a part of it is read where the value is.
+    #[test]
+    fn a_part_of_a_property_reads_the_property_from_before_the_clause() {
+        for (language, rows) in [(Gql, ROWS), (Cypher, ROWS)] {
+            for value in [
+                "b.list[0]",
+                "b.list[0] + size(b.list)",
+                "b.meta.route",
+                "size(keys(b))",
+            ] {
+                let left = |statement: &str| {
+                    let db = chain(5, true);
+                    run(
+                        &db,
+                        Cypher,
+                        "MATCH (p:P) SET p.list = [p.i, 7], p.meta = {route: p.i}",
+                    );
+                    run(&db, language, statement);
+                    graph(&db)
+                };
+                let first = match language {
+                    Gql => format!("LET x = {value}"),
+                    Cypher => format!("WITH a, {value} AS x"),
+                };
+                assert_eq!(
+                    left(&format!(
+                        "{rows} SET a.k = {value}, a.list = [1], a.meta = null"
+                    )),
+                    left(&format!(
+                        "{rows} {first} SET a.k = x, a.list = [1], a.meta = null"
+                    )),
+                    "{language:?}: {value}"
+                );
+            }
+        }
+    }
+
+    /// A clause reads what the clause before it wrote, and an element the statement made.
+    #[test]
+    fn a_clause_reads_the_writes_of_the_clause_before() {
+        for language in [Gql, Cypher] {
+            let db = chain(5, true);
+            run(&db, language, &format!("{ROWS} SET b.k = 5 SET a.k = b.k"));
+            assert_eq!(
+                column(&db, "MATCH (p:P) RETURN DISTINCT p.k"),
+                [Value::Int64(5)]
+            );
+        }
+        let db = chain(3, false);
+        run(
+            &db,
+            Cypher,
+            "MATCH (a:P) CREATE (b:Q {k: a.k + 1}) SET a.k = b.k",
+        );
+        assert_eq!(
+            column(&db, "MATCH (p:P) RETURN p.k ORDER BY p.k"),
+            [11, 21, 31].map(Value::Int64)
+        );
+    }
+
+    #[test]
+    fn a_call_body_with_the_whole_pattern_reads_before_its_clause() {
+        let body = |set: &str| format!("CALL () {{ {ROWS} {set} }}");
+        assert_same(
+            Cypher,
+            &body("SET a.k = b.k + 1"),
+            &body("WITH a, b.k + 1 AS x SET a.k = x"),
+        );
+        let db = |set: &str| {
+            let db = chain(3_000, true);
+            run(
+                &db,
+                Gql,
+                "CREATE PROCEDURE one() RETURNS (one INT64) AS { RETURN 1 AS one }",
+            );
+            run(&db, Cypher, &format!("CALL one() {ROWS} {set}"));
+            graph(&db)
+        };
+        assert_eq!(
+            db("SET a.k = b.k + 1"),
+            db("WITH a, b.k + 1 AS x SET a.k = x")
+        );
+    }
+
+    /// A read of a variable that the clause writes too sees what the rows before wrote.
+    #[test]
+    fn a_read_of_a_variable_the_clause_writes_stays() {
+        for (language, each, make) in [
+            (Gql, "FOR x IN [1, 2, 3]", "INSERT"),
+            (Cypher, "UNWIND [1, 2, 3] AS x", "CREATE"),
+        ] {
+            let db = chain(4, false);
+            run(
+                &db,
+                language,
+                &format!("{each} MATCH (p:P) SET p.k = p.k + x"),
+            );
+            let sums = column(&db, "MATCH (p:P) RETURN p.k ORDER BY p.i");
+            assert_eq!(sums, [16, 26, 36, 46].map(Value::Int64));
+            run(&db, language, &format!("{make} (:C {{v: 0}})"));
+            let number = "MATCH (c:C) MATCH (p:P) SET c.v = c.v + 1, p.z = c.v";
+            run(&db, language, number);
+            let numbers = column(&db, "MATCH (p:P) RETURN p.z ORDER BY p.z");
+            assert_eq!(numbers, [1, 2, 3, 4].map(Value::Int64));
+        }
+    }
+
+    /// Values of a list of rows are no elements: a bulk update keeps its plan.
+    #[test]
+    fn values_of_a_list_of_rows_keep_the_plan() {
+        let db = chain(3, false);
+        let row = [("i", 1), ("k", 5)].map(|(key, value)| (key.into(), Value::Int64(value)));
+        let rows =
+            Value::List(vec![Value::Map(std::sync::Arc::new(row.into_iter().collect()))].into());
+        let parameters = HashMap::from([("rows".to_string(), rows)]);
+        for (rows, moved) in [
+            (
+                "UNWIND $rows AS row MATCH (a:P {i: row.i}) SET a.k = row.k",
+                false,
+            ),
+            (
+                "UNWIND $rows AS row MATCH (a:P {i: row.i}) SET a += row",
+                false,
+            ),
+            (
+                "UNWIND $rows AS row MATCH (a:P {i: row.i}) SET a.k = coalesce(row.k, a.k)",
+                false,
+            ),
+            (
+                "UNWIND $rows AS row MATCH (a:P {i: row.i}) SET a.k = toString(row.k)",
+                false,
+            ),
+            (
+                "UNWIND $rows AS row MERGE (a:P {i: row.i}) SET a.k = row.k",
+                false,
+            ),
+            (
+                "UNWIND $rows AS row MATCH (a:P {i: row.i}) MATCH (b:P {i: row.k}) SET a.k = row.k",
+                false,
+            ),
+            (
+                "UNWIND $rows AS row UNWIND [row] AS one MATCH (a:P {i: one.i}) SET a.k = one.k",
+                false,
+            ),
+            (
+                "FOR row IN $rows MATCH (a:P {i: row.i}) SET a.k = row.k",
+                false,
+            ),
+            (
+                "FOR row IN $rows MATCH (a:P {i: row.i}) SET a.k = a.k + row.k, a.v = row.k",
+                false,
+            ),
+            (
+                "LOAD CSV WITH HEADERS FROM 'rows.csv' AS row MATCH (a:P {i: toInteger(row.i)}) SET a.k = row.k, a += row",
+                false,
+            ),
+            ("MATCH (a:P) SET a.k = a.v + 1", false),
+            ("MATCH (a:P)-[:R]->(b:P) SET a.k = b.v", false),
+            ("MATCH (a:P)-[:R]->(b:P) SET a.k = b.k + 1, b.z = 1", false),
+            ("MATCH (a:P)-[:R]->(b:P) SET a.k = b.k", true),
+            ("MATCH (a:P)-[:R]->(b:P) SET a += b", true),
+        ] {
+            let language = if rows.starts_with("FOR") {
+                "gql"
+            } else {
+                "cypher"
+            };
+            let explain = format!("EXPLAIN {rows}");
+            let plan = db
+                .execute_language(&explain, language, Some(parameters.clone()))
+                .unwrap();
+            let text = format!("{:?}", plan.rows());
+            assert_eq!(text.contains("_key_"), moved, "{rows}: {text}");
+        }
+        let statement = format!("{ROWS} SET a.k = b.k RETURN *");
+        assert_eq!(run(&db, Cypher, &statement).columns, ["a", "r", "b"]);
     }
 }

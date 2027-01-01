@@ -1329,9 +1329,12 @@ mod tests {
     /// the shared cache, and no byte is counted.
     #[test]
     fn a_bound_below_the_smallest_table_keeps_nothing() {
-        let bound = table_bytes(1) - 1;
-        let shared = Arc::new(QueryCache::with_limit(bound * SESSION_SHARE));
-        let session = SessionPlans::new(Arc::clone(&shared));
+        let shared = Arc::new(QueryCache::with_limit(1 << 20));
+        let mut session = SessionPlans::new(Arc::clone(&shared));
+        // Set here, not through the shared limit: sixteen times so few bytes
+        // may be less than one plan takes, and the table's bytes differ
+        // between processors.
+        session.bound = table_bytes(1) - 1;
         let key = CacheKey::new("QUERY gus", test_language());
         let _plan = session.put(key.clone(), Stage::Optimized, plan(), shared.generation());
         assert!(

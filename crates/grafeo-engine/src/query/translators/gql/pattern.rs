@@ -30,6 +30,12 @@ impl GqlTranslator {
                 ),
             )));
         }
+        if lone.is_some_and(|node| node.where_clause.is_some()) {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                "MERGE takes labels and properties on its node, not a WHERE",
+            )));
+        }
         let (variable, labels, match_properties) = match &merge_clause.pattern {
             ast::Pattern::Node(node) => {
                 let var = node
@@ -66,10 +72,7 @@ impl GqlTranslator {
             ast::Pattern::Quantified { .. }
             | ast::Pattern::Union(_)
             | ast::Pattern::MultisetUnion(_) => {
-                return Err(Error::from(QueryError::new(
-                    QueryErrorKind::Semantic,
-                    "MERGE does not support quantified or union patterns",
-                )));
+                return Err(quantified_or_union("MERGE"));
             }
         };
 
@@ -348,6 +351,7 @@ impl GqlTranslator {
         patterns.push(ast::Pattern::Path(inserted));
         let insert = branch(
             ast::QueryClause::Create(ast::InsertStatement {
+                keyword: "MERGE",
                 patterns,
                 span: None,
             }),
@@ -381,13 +385,14 @@ impl GqlTranslator {
         Ok(LogicalOperator::Apply(apply))
     }
 
-    /// Translates the patterns of an INSERT (or CREATE) that follows other
-    /// clauses, so `plan` produces the input rows.
+    /// Translates an INSERT (or CREATE) that follows other clauses, so `plan`
+    /// produces the input rows.
     pub(super) fn translate_create_patterns(
         &self,
-        patterns: &[ast::Pattern],
+        insert: &ast::InsertStatement,
         plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
+        let keyword = insert.keyword;
         // When the input's variables are known exactly, a bare variable of a
         // path that none of them binds is a new node, as in an INSERT that
         // starts the statement (`INSERT (a) INSERT (a)-[:R]->(b)` creates
@@ -397,27 +402,28 @@ impl GqlTranslator {
             Some(known) => (known, true),
             None => (insert_input_variables(&plan), false),
         };
+        let mut endpoint = |node, bare_is_new| {
+            insert_endpoint(keyword, node, &mut bound, bare_is_new, &self.names)
+        };
         let mut elements = Vec::new();
-        for pattern in patterns {
+        for pattern in &insert.patterns {
             match pattern {
                 ast::Pattern::Node(node) => {
-                    let (variable, is_new) = insert_endpoint(node, &mut bound, true, &self.names)?;
+                    let (variable, is_new) = endpoint(node, true)?;
                     if is_new {
-                        elements.push(self.created_node(&variable, node)?);
+                        elements.push(self.created_node(keyword, &variable, node)?);
                     }
                 }
                 ast::Pattern::Path(path) => {
-                    let (mut source_var, is_new) =
-                        insert_endpoint(&path.source, &mut bound, bare_is_new, &self.names)?;
+                    let (mut source_var, is_new) = endpoint(&path.source, bare_is_new)?;
                     if is_new {
-                        elements.push(self.created_node(&source_var, &path.source)?);
+                        elements.push(self.created_node(keyword, &source_var, &path.source)?);
                     }
 
                     for edge in &path.edges {
-                        let (target_var, is_new) =
-                            insert_endpoint(&edge.target, &mut bound, bare_is_new, &self.names)?;
+                        let (target_var, is_new) = endpoint(&edge.target, bare_is_new)?;
                         if is_new {
-                            elements.push(self.created_node(&target_var, &edge.target)?);
+                            elements.push(self.created_node(keyword, &target_var, &edge.target)?);
                         }
 
                         let (from_variable, to_variable) = match edge.direction {
@@ -426,7 +432,12 @@ impl GqlTranslator {
                                 (source_var, target_var.clone())
                             }
                         };
-                        elements.push(self.created_edge(edge, from_variable, to_variable)?);
+                        elements.push(self.created_edge(
+                            keyword,
+                            edge,
+                            from_variable,
+                            to_variable,
+                        )?);
                         // The next edge of the path starts at this target.
                         source_var = target_var;
                     }
@@ -434,10 +445,7 @@ impl GqlTranslator {
                 ast::Pattern::Quantified { .. }
                 | ast::Pattern::Union(_)
                 | ast::Pattern::MultisetUnion(_) => {
-                    return Err(Error::from(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        "CREATE does not support quantified or union patterns",
-                    )));
+                    return Err(quantified_or_union(keyword));
                 }
             }
         }
@@ -844,27 +852,40 @@ impl GqlTranslator {
             .collect()
     }
 
-    /// The node an INSERT creates for `node`, bound to `variable`.
+    /// The node `statement`, an INSERT or a CREATE, makes for `node`, bound to
+    /// `variable`.
     pub(super) fn created_node(
         &self,
+        statement: &str,
         variable: &str,
         node: &ast::NodePattern,
     ) -> Result<CreateElement> {
         Ok(CreateElement::Node {
             variable: variable.to_string(),
-            labels: written_labels(node, "INSERT")?,
+            labels: written_labels(node, statement)?,
             properties: self.insert_properties(&node.properties)?,
         })
     }
 
-    /// The edge an INSERT creates for `edge`, from `from_variable` to
+    /// The edge `statement` makes for `edge`, from `from_variable` to
     /// `to_variable`.
     pub(super) fn created_edge(
         &self,
+        statement: &str,
         edge: &ast::EdgePattern,
         from_variable: String,
         to_variable: String,
     ) -> Result<CreateElement> {
+        if edge.min_hops.is_some() || edge.max_hops.is_some() || edge.questioned {
+            return Err(Error::from(QueryError::new(
+                QueryErrorKind::Semantic,
+                format!(
+                    "{statement} makes one edge for each it names, without a quantifier such as \
+                     `{{2}}`, `+`, `*` or `?`"
+                ),
+            )));
+        }
+        refuse_inserted_where(statement, edge.where_clause.as_ref())?;
         Ok(CreateElement::Edge {
             variable: edge.variable.clone(),
             from_variable,
@@ -875,7 +896,15 @@ impl GqlTranslator {
     }
 }
 
-/// The labels `statement`, an `INSERT` or a `MERGE`, gives the node of `node`: the list of `:A:B`,
+/// The error for a pattern of `statement` with a quantified part or a union.
+pub(super) fn quantified_or_union(statement: &str) -> Error {
+    Error::from(QueryError::new(
+        QueryErrorKind::Semantic,
+        format!("{statement} does not support quantified or union patterns"),
+    ))
+}
+
+/// The labels `statement`, such as an `INSERT` or a `MERGE`, gives `node`: the list of `:A:B`,
 /// or the labels of `IS A` and `A & B`, each once, the label set ISO/IEC 39075:2024 18 has a new
 /// node take. `|`, `!`, `%` and parentheses name no set of labels.
 ///
@@ -910,13 +939,34 @@ fn written_labels(node: &ast::NodePattern, statement: &str) -> Result<Vec<String
     Err(Error::from(QueryError::new(
         QueryErrorKind::Semantic,
         format!(
-            "{statement} gives a node the labels it names, as `:A&B` or `IS A&B`: `|`, `!`, `%` and              parentheses name no labels to give"
+            "{statement} gives a node the labels it names, as `:A&B` or `IS A&B`: `|`, `!`, `%` and \
+             parentheses name no labels to give"
         ),
     )))
 }
 
-/// How an INSERT treats a node pattern: returns its variable and whether it is
-/// a new node.
+/// Checks that a node or edge of `statement`, an INSERT or a CREATE, has no
+/// `condition`: it makes what the pattern names, so there is nothing to choose
+/// from.
+///
+/// # Errors
+///
+/// A semantic error for a WHERE inside the pattern.
+fn refuse_inserted_where(statement: &str, condition: Option<&ast::Expression>) -> Result<()> {
+    if condition.is_none() {
+        return Ok(());
+    }
+    Err(Error::from(QueryError::new(
+        QueryErrorKind::Semantic,
+        format!(
+            "{statement} takes labels and properties on its nodes and edges, not a WHERE: put the \
+             condition in a WHERE before the {statement}"
+        ),
+    )))
+}
+
+/// How `statement`, an INSERT or a CREATE, treats a node pattern: returns its
+/// variable and whether it is a new node.
 ///
 /// A variable in `bound` (bound by the input rows or created earlier in this
 /// INSERT) refers to its node, and INSERT cannot add labels or properties to
@@ -926,11 +976,13 @@ fn written_labels(node: &ast::NodePattern, statement: &str) -> Result<Vec<String
 /// is a bare variable when `bare_is_new`. An anonymous node gets a name from
 /// `names`.
 pub(super) fn insert_endpoint(
+    statement: &str,
     node: &ast::NodePattern,
     bound: &mut HashSet<String>,
     bare_is_new: bool,
     names: &GeneratedNames,
 ) -> Result<(String, bool)> {
+    refuse_inserted_where(statement, node.where_clause.as_ref())?;
     let Some(variable) = &node.variable else {
         return Ok((names.next_unnamed("_anon_"), true));
     };
@@ -941,8 +993,8 @@ pub(super) fn insert_endpoint(
             return Err(Error::from(QueryError::new(
                 QueryErrorKind::Semantic,
                 format!(
-                    "INSERT cannot add labels or properties to the bound variable '{variable}': \
-                     use SET"
+                    "{statement} cannot add labels or properties to the bound variable \
+                     '{variable}': use SET"
                 ),
             )));
         }

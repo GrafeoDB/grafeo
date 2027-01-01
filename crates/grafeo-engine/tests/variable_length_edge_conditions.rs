@@ -434,11 +434,16 @@ fn an_open_stream_sees_a_write_of_its_transaction_on_every_edge() {
     let body = format!(
         "MATCH (s:Start) CALL (s) {{ MATCH (s) {part} RETURN count(*) AS n }} RETURN s.i AS i, n"
     );
-    for (query, in_transaction) in [
-        (&plain, true),
-        (&body, true),
-        (&plain, false),
-        (&body, false),
+    // Each end once: the first edges of a start lead to both hubs
+    let ends = format!("MATCH (s:Start) {part} WITH DISTINCT s, z RETURN s.i AS i, 1 AS n");
+    // The rows of a start: its own two edges, then the hub's edges behind them
+    for (query, in_transaction, expected) in [
+        (&plain, true, 2),
+        (&body, true, 2),
+        (&ends, true, 2),
+        (&plain, false, 4),
+        (&body, false, 4),
+        (&ends, false, 3),
     ] {
         let db = GrafeoDB::new_in_memory();
         for setup in [
@@ -472,14 +477,294 @@ fn an_open_stream_sees_a_write_of_its_transaction_on_every_edge() {
             };
             of_start[usize::try_from(start).unwrap()] += n;
         }
-        // Its own two edges, then the hub's edges behind them
-        let expected = if in_transaction { 2 } else { 4 };
         assert!(
             of_start[2501..].iter().all(|&n| n == expected),
             "{query}, in a transaction: {in_transaction}, the last: {}",
             of_start[5000]
         );
     }
+}
+
+/// A search in a statement that writes keeps the answer of a condition on an edge only where no
+/// write comes between two of its rows. The same condition with a part that reads the start node
+/// is asked for every walk, so its rows are the right ones; `None` stands for an answer that only
+/// this comparison gives.
+#[test]
+fn a_search_in_a_statement_that_writes_gives_the_rows_of_one_that_asks_every_time() {
+    // Of the edge alone, and with labels on its ends
+    for part in [
+        "(()-[e:KNOWS WHERE COND]->()){1,3}",
+        "((:P)-[e:KNOWS WHERE COND]->(:P)){1,3}",
+    ] {
+        let heavy = "e.w > 15";
+        let turn = "MATCH ()-[k:KNOWS]->() SET k.w = 40 - k.w";
+        let cases = [
+            // One write above the search: a SET, a REMOVE of a label, two deletes
+            (
+                format!(
+                    "MATCH (s:P) {part} (t) MATCH ()-[k:KNOWS]->() SET k.w = 0 \
+                     RETURN count(*) AS n"
+                ),
+                Some(ints(&[9])),
+            ),
+            (
+                format!(
+                    "MATCH (s:P) {part} (t) WITH DISTINCT t SET t.seen = 1 RETURN count(*) AS n"
+                ),
+                Some(ints(&[2])),
+            ),
+            (
+                format!("MATCH (s:P) {part} (t) WITH s, t REMOVE t:P RETURN count(*) AS n"),
+                Some(ints(&[3])),
+            ),
+            (
+                format!("MATCH (s:P) {part} (t) DETACH DELETE t"),
+                Some(vec![]),
+            ),
+            (
+                format!("MATCH (s:P) {part} (t) WITH DISTINCT t DETACH DELETE t"),
+                Some(vec![]),
+            ),
+            (
+                format!(
+                    "MATCH (s:P) WHERE COUNT {{ MATCH (s) {part} (t) }} > 0 \
+                     MATCH (s)-[k:KNOWS]->() SET k.w = 0 RETURN count(*) AS n"
+                ),
+                Some(ints(&[2])),
+            ),
+            // A write in an earlier part: 20, 30, 5 become 20, 10, 35
+            (
+                format!(
+                    "{turn} WITH DISTINCT 1 AS one MATCH (s:P) {part} (t) RETURN count(*) AS n"
+                ),
+                Some(ints(&[2])),
+            ),
+            (
+                format!(
+                    "{turn} WITH DISTINCT 1 AS one MATCH (s:P) {part} (t) \
+                     RETURN DISTINCT t.i AS n ORDER BY n"
+                ),
+                Some(ints(&[1, 3])),
+            ),
+            (
+                format!(
+                    "MATCH (s:P)-[k:KNOWS]->() SET k.w = 40 - k.w WITH s WHERE COUNT {{ \
+                     MATCH (s) {part} (t) }} > 0 SET s.seen = 1 RETURN s.i AS n ORDER BY n"
+                ),
+                Some(ints(&[0, 2])),
+            ),
+            // Its rows come while the part before it still writes
+            (
+                format!(
+                    "MATCH (s:P {{i: 0}}) UNWIND [20, 10, 30] AS w MATCH ()-[k:KNOWS]->() \
+                     SET k.w = w WITH s, w MATCH (s) {part} (t) \
+                     RETURN w * 10 + t.i AS n ORDER BY n"
+                ),
+                None,
+            ),
+            // The same with a write above it
+            (
+                format!(
+                    "MATCH (s:P {{i: 0}}) UNWIND [20, 10, 30] AS w MATCH ()-[k:KNOWS]->() \
+                     SET k.w = w WITH s, w MATCH (s) {part} (t) SET t.seen = w \
+                     RETURN w * 10 + t.i AS n ORDER BY n"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "MATCH (s:P {{i: 0}}) UNWIND [20, 10, 30] AS w MATCH ()-[k:KNOWS]->() \
+                     SET k.w = w WITH s, w, COUNT {{ MATCH (s) {part} (t) }} AS n SET s.seen = n \
+                     RETURN n ORDER BY n"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "MATCH (s:P {{i: 0}}) UNWIND [20, 10, 30] AS w MATCH ()-[k:KNOWS]->() \
+                     SET k.w = w WITH s, w CALL (s) {{ MATCH (s) {part} (t) \
+                     RETURN count(*) AS n }} SET s.seen = n RETURN n ORDER BY n"
+                ),
+                None,
+            ),
+            // The written value counts the edges that the write changes
+            (
+                format!(
+                    "MATCH (s:P)-[k:KNOWS]->() WITH s, k, COUNT {{ MATCH (s) {part} (t) }} AS c \
+                     SET k.w = c RETURN c AS n ORDER BY n"
+                ),
+                Some(ints(&[0, 1, 2])),
+            ),
+            // An INSERT above it, a chain of two SETs, a second search above the write
+            (
+                format!("MATCH (s:P) {part} (t) INSERT (t)-[:KNOWS {{w: 99}}]->(:P {{i: 9}})"),
+                Some(vec![]),
+            ),
+            (
+                format!(
+                    "MATCH (s:P) {part} (t) MATCH ()-[k:KNOWS]->() SET k.w = 0 SET k.v = k.w \
+                     RETURN count(*) AS n"
+                ),
+                Some(ints(&[9])),
+            ),
+            (
+                format!(
+                    "MATCH (s:P) {part} (t) MATCH ()-[k:KNOWS]->() SET k.w = 40 - k.w \
+                     WITH DISTINCT 1 AS one MATCH (s:P) {part} (t) SET t.seen = 1 \
+                     RETURN count(*) AS n"
+                ),
+                None,
+            ),
+            // A write before it: of a label, through NEXT, and with EXISTS above the write
+            (
+                format!(
+                    "MATCH (n:P {{i: 2}}) REMOVE n:P WITH DISTINCT 1 AS one MATCH (s) {part} (t) \
+                     SET t.seen = 1 RETURN count(*) AS n"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "{turn} RETURN count(*) AS m NEXT MATCH (s:P) {part} (t) RETURN count(*) AS n"
+                ),
+                Some(ints(&[2])),
+            ),
+            (
+                format!(
+                    "MATCH (s:P)-[k:KNOWS]->() SET k.w = 40 - k.w WITH s WHERE EXISTS {{ \
+                     MATCH (s) {part} (t) }} SET s.seen = 1 RETURN s.i AS n ORDER BY n"
+                ),
+                Some(ints(&[0, 2])),
+            ),
+            (
+                format!(
+                    "MATCH (s:P) WHERE EXISTS {{ MATCH (s) {part} (t) }} MATCH (s)-[k:KNOWS]->() \
+                     SET k.w = 0 RETURN count(*) AS n"
+                ),
+                Some(ints(&[2])),
+            ),
+            // Writes that take their rows in another way: a MERGE, a DELETE of a node and an edge
+            (
+                format!(
+                    "MATCH (s:P) {part} (t) MERGE (m:Seen {{i: t.i}}) SET m.n = 1 \
+                     RETURN count(*) AS n"
+                ),
+                Some(ints(&[3])),
+            ),
+            (
+                format!("MATCH (s:P) {part} (t {{i: 1}}) MATCH (t)-[k:KNOWS]->() DELETE k"),
+                Some(vec![]),
+            ),
+            (
+                format!(
+                    "MATCH (s:P {{i: 1}}) {part} (t) MATCH (z)-[k:KNOWS]->(l:P {{i: 3}}) \
+                     DELETE k, l"
+                ),
+                Some(vec![]),
+            ),
+            (
+                format!(
+                    "UNWIND [1, 2] AS run CALL (run) {{ MATCH (s:P) {part} (t) \
+                     RETURN count(*) AS m UNION ALL MATCH ()-[k:KNOWS]->() SET k.w = 0 \
+                     RETURN 100 + count(*) AS m }} RETURN m AS n ORDER BY n"
+                ),
+                None,
+            ),
+            (
+                format!("MATCH (s:P) {part} (t) CALL dim() YIELD n RETURN count(*) AS n"),
+                Some(ints(&[3])),
+            ),
+            // A write in a body, and in a stored procedure before the search and after it
+            (
+                format!(
+                    "UNWIND [1, 2] AS run CALL (run) {{ MATCH (s:P) {part} (t) \
+                     WITH count(*) AS found MATCH ()-[k:KNOWS]->() SET k.w = 0 \
+                     RETURN max(found) AS n }} RETURN n ORDER BY n"
+                ),
+                Some(ints(&[0, 3])),
+            ),
+            (
+                format!("CALL dim() YIELD n MATCH (s:P) {part} (t) RETURN count(*) AS n"),
+                Some(ints(&[0])),
+            ),
+            (
+                "UNWIND [1, 2] AS run CALL found_and_dim() YIELD n RETURN n ORDER BY n".to_string(),
+                Some(ints(&[0, 3])),
+            ),
+        ]
+        .map(|(query, expected)| ("gql", query, expected))
+        .into_iter()
+        .chain([(
+            "cypher",
+            "MATCH (s:P)-[e:KNOWS*1..3 WHERE COND]->(t) FOREACH (x IN [1, 2] | SET t.seen = x) \
+             RETURN count(*) AS n"
+                .to_string(),
+            Some(ints(&[3])),
+        )]);
+        for (language, query, expected) in cases {
+            let run = |condition: &str| {
+                let db = chain();
+                for body in [
+                    "dim() RETURNS (n INT64) AS { MATCH ()-[k:KNOWS]->() SET k.w = 0 \
+                     RETURN count(*) AS n }"
+                        .to_string(),
+                    format!(
+                        "found_and_dim() RETURNS (n INT64) AS {{ MATCH (s:P) {part} (t) \
+                         WITH count(*) AS found MATCH ()-[k:KNOWS]->() SET k.w = 0 \
+                         RETURN max(found) AS n }}"
+                    ),
+                ] {
+                    let body = body.replace("COND", condition);
+                    db.execute(&format!("CREATE PROCEDURE {body}")).unwrap();
+                }
+                let found = rows(&db, language, &query.replace("COND", condition));
+                let nodes = "MATCH (n) RETURN n.i AS i, n.seen AS seen, labels(n) AS l ORDER BY i";
+                let edges = "MATCH ()-[k:KNOWS]->() RETURN k.w AS w ORDER BY w";
+                (found, rows(&db, "gql", nodes), rows(&db, "gql", edges))
+            };
+            let kept = run(heavy);
+            assert_eq!(kept, run(&format!("{heavy} AND s.i >= 0")), "{query}");
+            if let Some(expected) = expected {
+                assert_eq!(kept.0, expected, "{query}");
+            }
+        }
+    }
+}
+
+/// An edge that two starts reach at two depths is searched for both, and a condition that reads
+/// the start is asked for each start.
+#[test]
+fn distinct_ends_over_a_shared_edge_are_those_of_each_start() {
+    let db = chain();
+    for (condition, found) in [
+        ("e.w > 10", [1, 2].as_slice()),
+        ("e.w > 10 * s.i + 10", &[1, 2]),
+        ("e.w <= 10 * s.i + 10", &[3]),
+    ] {
+        let query = format!(
+            "MATCH (s:P) (()-[e:KNOWS WHERE {condition}]->()){{1,3}} (t) \
+             RETURN DISTINCT t.i AS i ORDER BY i"
+        );
+        assert_eq!(rows(&db, "gql", &query), ints(found), "{query}");
+    }
+}
+
+/// A search for the distinct ends of many starts gives the ends of the paths, and a write of them
+/// reaches those nodes only.
+#[test]
+fn the_distinct_ends_of_many_starts_are_those_of_the_paths() {
+    let db = chain();
+    db.execute(
+        "MATCH (n:P {i: 2}) INSERT (n)-[:KNOWS {w: 50}]->(:Q {i: 4})-[:KNOWS {w: 50}]->(:P {i: 5})",
+    )
+    .unwrap();
+    let steps = "MATCH (s) ((:P)-[:KNOWS]->(:P)){1,3} (t)";
+    let read = format!("{steps} RETURN DISTINCT t.i AS i ORDER BY i");
+    assert_eq!(rows(&db, "gql", &read), ints(&[1, 2, 3]));
+    let write = format!("{steps} WITH DISTINCT t SET t.seen = 1 RETURN count(*) AS n");
+    assert_eq!(rows(&db, "gql", &write), ints(&[3]));
+    let seen = "MATCH (n WHERE n.seen = 1) RETURN n.i AS i ORDER BY i";
+    assert_eq!(rows(&db, "gql", seen), ints(&[1, 2, 3]));
 }
 
 /// A plan that runs again from the plan cache has its path when its text reads it, and other
@@ -584,4 +869,95 @@ fn a_call_in_front_changes_nothing_for_conditions_on_the_edges() {
             );
         }
     }
+}
+
+/// Behind a `CALL` without `YIELD` a condition on the edges still ends the search: only the heavy
+/// chain is walked, as in [`the_condition_prunes_the_search`].
+#[test]
+fn a_call_in_front_leaves_the_condition_in_the_search() {
+    let db = dense();
+    db.execute("CREATE PROCEDURE one() RETURNS (n INT64) AS { RETURN 7 AS n }")
+        .unwrap();
+    let all = [1, 2, 3, 4, 5, 6, 7, 8];
+    for (language, query) in [
+        (
+            "gql",
+            "MATCH (a:D {i: 0}) (()-[e:R WHERE e.w > 5]->()){1,8} (b) RETURN b.i AS i ORDER BY i",
+        ),
+        (
+            "gql",
+            "MATCH (a:D {i: 0}) (()-[e:R WHERE e.w > 5]->()){1,8} (b) \
+             RETURN DISTINCT b.i AS i ORDER BY i",
+        ),
+        (
+            "cypher",
+            "MATCH (a:D {i: 0})-[e:R*1..8 WHERE e.w > 5]->(b) RETURN b.i AS i ORDER BY i",
+        ),
+    ] {
+        let query = format!("CALL one() {query}");
+        assert_eq!(rows(&db, language, &query), ints(&all), "{query}");
+    }
+}
+
+/// A `CALL` without `YIELD` whose columns have the names of an edge, a node or the path of a
+/// repeated pattern: its conditions read the pattern's own, and a subquery's pattern that names a
+/// column stays an error.
+#[test]
+fn a_column_of_a_call_is_never_read_as_the_edge_of_a_search() {
+    let db = chain();
+    db.execute(
+        "CREATE PROCEDURE odd() RETURNS (e INT64, x INT64, q INT64) \
+         AS { RETURN 7 AS e, 8 AS x, 9 AS q }",
+    )
+    .unwrap();
+    for query in [
+        "MATCH (a:P {i: 0}) (()-[e:KNOWS WHERE e.w > 10]->()){1,3} (b) RETURN b.i AS i ORDER \
+         BY i",
+        "MATCH (a:P {i: 0}) ((x:P)-[e:KNOWS WHERE e.w > 10]->(y:P)){1,3} (b) \
+         RETURN b.i AS i ORDER BY i",
+        "MATCH q = (a:P {i: 0}) (()-[e:KNOWS WHERE e.w > 10]->()){1,3} (b) \
+         RETURN b.i AS i ORDER BY i",
+        "MATCH q = (a:P {i: 0}) (()-[e:KNOWS WHERE e.w > 10]->()){1,3} (b) \
+         RETURN length(q) AS i ORDER BY i",
+    ] {
+        assert_eq!(rows(&db, "gql", query), ints(&[1, 2]), "{query}");
+        let called = format!("CALL odd() {query}");
+        assert_eq!(rows(&db, "gql", &called), ints(&[1, 2]), "{called}");
+    }
+    // A condition that reads a column of the call, and one that raises on the last edge
+    let column = "CALL odd() MATCH (a:P {i: 0}) (()-[k:KNOWS WHERE k.w > x]->()){1,3} (b) \
+                  RETURN b.i AS i ORDER BY i";
+    assert_eq!(rows(&db, "gql", column), ints(&[1, 2]));
+    let raising = "MATCH (a:P {i: 0}) (()-[k:KNOWS WHERE 10 / (k.w - 5) < 9]->()){1,3} (b) \
+                   RETURN b.i AS i";
+    let plain = db.execute(raising).unwrap_err().to_string();
+    let called = db.execute(&format!("CALL odd() {raising}"));
+    assert_eq!(called.unwrap_err().to_string(), plain);
+    // Conditions that read a variable of the row, or hold a subquery, and one that raises only on
+    // an edge that another condition drops: as without the call, rows or error
+    for query in [
+        "MATCH (a:P {i: 0}) (()-[k:KNOWS WHERE k.w > a.i + 10]->()){1,3} (b) RETURN b.i AS i \
+         ORDER BY i",
+        "MATCH (a:P {i: 0}) ((u)-[k:KNOWS]->(v) WHERE EXISTS { MATCH (v)-[:KNOWS]->() }){1,3} \
+         (b) RETURN b.i AS i ORDER BY i",
+        "MATCH (a:P {i: 0}) (()-[k:KNOWS WHERE k.w > 10 AND 10 / (k.w - 5) < 9]->()){1,3} (b) \
+         RETURN b.i AS i ORDER BY i",
+        "MATCH (a:P {i: 0}) (()-[k:KNOWS WHERE 10 / (k.w - 5) < 9]->()){1,3} (b {i: 1}) \
+         RETURN b.i AS i ORDER BY i",
+    ] {
+        let outcome = |query: &str| {
+            (db.execute(query).map(|result| result.rows().to_vec()))
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            outcome(&format!("CALL odd() {query}")),
+            outcome(query),
+            "{query}"
+        );
+    }
+    let named = "CALL odd() MATCH (a:P) WHERE EXISTS \
+                 { MATCH (a) (()-[k:KNOWS WHERE k.w > 10]->()){1,3} (x) } DETACH DELETE a";
+    let error = db.execute(named).unwrap_err().to_string();
+    assert!(error.contains("YIELD"), "{error}");
+    assert_eq!(db.node_count().unwrap(), 4);
 }

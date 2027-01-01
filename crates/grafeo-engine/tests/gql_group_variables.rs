@@ -2364,6 +2364,12 @@ fn a_list_that_nothing_reads_is_not_built() {
             "MATCH (n:N) RETURN COUNT { MATCH (n) PART{1,3} (t) } AS c",
             "MATCH (n:N) CALL (n) { MATCH (n) PART{1,3} (t) RETURN t.k AS k } RETURN k",
             "MATCH (n:N) OPTIONAL MATCH (n) PART{1,3} (t) RETURN n.k AS k, t.k AS t",
+            // Beside a condition on the edges of the path, which the search may check
+            "MATCH p = (s) PART{1,3} (t) WHERE all(h IN edges(p) WHERE h.k > 11) RETURN t.k AS k",
+            "MATCH (n:N) WHERE EXISTS { MATCH p = (n) PART{1,3} (t) \
+             WHERE all(h IN edges(p) WHERE h.k > 11) } RETURN n.k AS k",
+            "MATCH (n:N) RETURN COUNT { MATCH p = (n) PART{1,3} (t) \
+             WHERE all(h IN edges(p) WHERE h.k > 11) } AS c",
         ] {
             let named = shape.replace("PART", part.0);
             let unnamed = shape.replace("PART", part.1);

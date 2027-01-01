@@ -224,7 +224,7 @@ Results from [graph-bench](graph-bench.md) (SF0.1), which includes workloads ins
 | Neo4j | 6,788 ms | 253 ms | 369 ms |
 | ArangoDB | 40,043 ms | 22,739 ms | 2,110 ms |
 
-Full results: [embedded](https://github.com/GrafeoDB/graph-bench/blob/main/RESULTS_EMBEDDED.md) | [server](https://github.com/GrafeoDB/graph-bench/blob/main/RESULTS_SERVER.md)
+Full results: [embedded](https://github.com/GrafeoDB/graph-bench/blob/main/legacy/RESULTS_EMBEDDED.md) | [server](https://github.com/GrafeoDB/graph-bench/blob/main/legacy/RESULTS_SERVER.md)
 
 ---
 

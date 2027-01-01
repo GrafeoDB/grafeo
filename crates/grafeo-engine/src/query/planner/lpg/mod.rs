@@ -388,6 +388,9 @@ pub struct Planner {
     /// [`after_write::subquery_runs_after_a_write`]): it reads the store as
     /// that write left it, not as it is while planning.
     pub(super) after_a_write: std::cell::Cell<bool>,
+    /// Whether all the rows of what is being planned are read before its statement writes anything
+    /// (see `plan_write_input`).
+    before_the_writes: std::cell::Cell<bool>,
     /// Whether the optimizer found that no write of the plan needs its rows
     /// first (see [`LogicalPlan::no_rows_first`]).
     no_rows_first: std::cell::Cell<bool>,
@@ -499,6 +502,7 @@ impl Planner {
             group_list_variables: std::cell::RefCell::new(GrafeoSet::default()),
             statement_writes: std::cell::Cell::new(None),
             after_a_write: std::cell::Cell::new(false),
+            before_the_writes: std::cell::Cell::new(false),
             no_rows_first: std::cell::Cell::new(false),
             chain_rows_first: std::cell::Cell::new(None),
             profiling: std::cell::Cell::new(false),
@@ -589,6 +593,7 @@ impl Planner {
             group_list_variables: std::cell::RefCell::new(GrafeoSet::default()),
             statement_writes: std::cell::Cell::new(None),
             after_a_write: std::cell::Cell::new(false),
+            before_the_writes: std::cell::Cell::new(false),
             no_rows_first: std::cell::Cell::new(false),
             chain_rows_first: std::cell::Cell::new(None),
             profiling: std::cell::Cell::new(false),

@@ -15,7 +15,9 @@
 //!   `HAS_CREATOR` and `REPLY_OF`, with graph-bench's properties and kinds;
 //! - `graphalytics`: `V` (10,000, integer ids, every node of the graph) and `E` (each of 70,000
 //!   pairs both ways, with hubs, no self-loop: two full row groups and a partial one);
-//! - `multigraph`: graph-bench's fixture, `V` and `E` with self-loops and parallel edges.
+//! - `multigraph`: graph-bench's fixture, `V` and `E` with self-loops and parallel edges;
+//! - `steps`: 100 `V` with five `E` out of each, for the repeated patterns with a label on each
+//!   step. One of its statements writes, so it is a graph of its own and the others stay as loaded.
 //!
 //! Every query runs in two states: right after the load (flat vectors), and after a seeded batch
 //! of committed updates and deletes while an older transaction stays open, so the reads go
@@ -519,6 +521,20 @@ mod counted {
         )
     }
 
+    /// 100 `V`, each with an `E` to five others, so the walks of a repeated pattern meet each edge
+    /// many times. `seen` is loaded, so the statement that sets it replaces a value in both states.
+    fn steps() -> Graph {
+        let mut graph = vertices_and_edges(
+            "steps",
+            (0..100).map(|i: u32| format!("{i},0")).collect(),
+            (0..500)
+                .map(|i: u32| format!("{},{}", i / 5, (i / 5 + 1 + i % 5) % 100))
+                .collect(),
+        );
+        graph.nodes[0].columns = &[("id", ColumnKind::Int64), ("seen", ColumnKind::Int64)];
+        graph
+    }
+
     /// A graph whose texts are read from a reopened file: each name once, 100 cities, and 50
     /// `KNOWS` from the first person.
     fn people() -> Graph {
@@ -994,6 +1010,27 @@ mod counted {
             "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b AS a ORDER BY a.id LIMIT 10",
             &[],
         ),
+        query(
+            "rep_labels_distinct",
+            "steps",
+            Gql,
+            "MATCH (s) ((:V)-[:E]->(:V)){1,3} (t) RETURN DISTINCT t.id AS id",
+            &[],
+        ),
+        query(
+            "rep_labels_after_call",
+            "steps",
+            Gql,
+            "CALL db.labels() MATCH (s) ((:V)-[:E]->(:V)){1,3} (t) RETURN count(*) AS paths",
+            &[],
+        ),
+        query(
+            "rep_labels_distinct_set",
+            "steps",
+            Gql,
+            "MATCH (s) ((:V)-[:E]->(:V)){1,3} (t) WITH DISTINCT t SET t.seen = 1 RETURN count(*) AS written",
+            &[],
+        ),
     ];
 
     /// The statements of the third state, which return texts from a reopened file.
@@ -1195,7 +1232,12 @@ mod counted {
         let dir =
             std::env::temp_dir().join(format!("grafeo-work-per-query-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
-        for graph in [snb(&mut random), graphalytics(&mut random), multigraph()] {
+        for graph in [
+            snb(&mut random),
+            graphalytics(&mut random),
+            multigraph(),
+            steps(),
+        ] {
             load(&db, &dir, &graph);
         }
 

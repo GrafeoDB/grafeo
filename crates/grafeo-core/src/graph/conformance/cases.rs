@@ -1889,8 +1889,7 @@ pub(crate) fn a_reader_at_an_earlier_epoch_keeps_deleted_entities<S: Store>(
 
 /// A delete takes effect at its commit epoch: a reader at an epoch after
 /// the deleting transaction began but before it committed still sees the
-/// node, and replay of the log agrees with the live store at every epoch
-/// (inbox: a transactional delete is marked at the start epoch).
+/// node, and replay of the log agrees with the live store at every epoch.
 pub(crate) fn a_delete_is_marked_at_its_commit_epoch<S: Store>(make: &dyn Fn() -> S) -> Outcome {
     let store = make();
     let people = people(&store)?;

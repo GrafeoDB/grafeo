@@ -1100,7 +1100,7 @@ impl GqlTranslator {
                     }
                     ast::QueryClause::Create(create_clause) => {
                         plan = add_write_clause(plan, &self.names, &self.call_scope, |plan| {
-                            self.translate_insert(&create_clause.patterns, plan)
+                            self.translate_insert(create_clause, plan)
                         })?;
                     }
                     ast::QueryClause::Delete(delete_clause) => {
@@ -1184,7 +1184,12 @@ impl GqlTranslator {
                         plan = wrap_filter(plan, predicate);
                     }
                     ast::QueryClause::OrderByAndPage(page) => {
-                        plan = self.apply_order_by_and_page(plan, page, sort_scope.as_ref())?;
+                        plan = self.apply_order_by_and_page(
+                            plan,
+                            page,
+                            sort_scope.as_ref(),
+                            with_columns.clone(),
+                        )?;
                     }
                     // The statement's graph, which `focus` checked is the
                     // one every part reads.
@@ -1197,6 +1202,9 @@ impl GqlTranslator {
                 after_optional_match =
                     matches!(clause, ast::QueryClause::Match(found) if found.optional);
             }
+            // The RETURN comes next, so an ORDER BY that starts the part after
+            // a NEXT sorts the columns of that, not those of the last WITH.
+            self.sort_scope.replace(None);
         } else {
             // Legacy path: process MATCH, then UNWIND, then MERGE separately
             for match_clause in &query.match_clauses {
@@ -1231,7 +1239,7 @@ impl GqlTranslator {
             }
 
             for create_clause in &query.create_clauses {
-                plan = self.translate_create_patterns(&create_clause.patterns, plan)?;
+                plan = self.translate_create_patterns(create_clause, plan)?;
             }
 
             for delete_clause in &query.delete_clauses {
@@ -2518,12 +2526,14 @@ impl GqlTranslator {
 
     /// Applies an `<order by and page statement>` before the result statement
     /// to `plan`: its ORDER BY, then its OFFSET, then its LIMIT. The clauses
-    /// after it read only the rows it keeps, in its order.
+    /// after it read only the rows it keeps, in its order. `with_columns` are
+    /// the columns of a WITH before it whose WHERE keeps others too.
     fn apply_order_by_and_page(
         &self,
         mut plan: LogicalOperator,
         page: &ast::OrderByAndPage,
         after_with: Option<&sort::SortScope>,
+        with_columns: Option<Vec<String>>,
     ) -> Result<LogicalOperator> {
         if let Some(order_by) = &page.order_by {
             plan = match after_with {
@@ -2536,16 +2546,7 @@ impl GqlTranslator {
                     if scope.aggregating || scope.distinct {
                         wrap_sort(plan, keys)
                     } else {
-                        let projected = scope
-                            .items
-                            .iter()
-                            .filter_map(|item| match (&item.alias, &item.expression) {
-                                (Some(alias), _) => Some(alias.clone()),
-                                (None, ast::Expression::Variable(name)) => Some(name.clone()),
-                                (None, _) => None,
-                            })
-                            .collect();
-                        super::common::sort_keeping_input(plan, keys, projected)
+                        super::common::sort_keeping_input(plan, keys, with_columns)
                     }
                 }
                 None => {
@@ -4840,9 +4841,7 @@ impl GqlTranslator {
         input: LogicalOperator,
     ) -> Result<LogicalPlan> {
         let plan = add_write_clause(input, &self.names, &self.call_scope, |input| match dm {
-            ast::DataModificationStatement::Insert(insert) => {
-                self.translate_insert(&insert.patterns, input)
-            }
+            ast::DataModificationStatement::Insert(insert) => self.translate_insert(insert, input),
             ast::DataModificationStatement::Delete(delete) => self.translate_delete(delete, input),
             ast::DataModificationStatement::Set(set) => self.translate_set(set, input),
         })?;
@@ -4941,25 +4940,26 @@ impl GqlTranslator {
         }))
     }
 
-    /// Translates the patterns of an INSERT on the rows of `input`: `Empty`
-    /// when the INSERT starts its statement.
+    /// Translates an INSERT on the rows of `input`: `Empty` when the INSERT
+    /// starts its statement.
     fn translate_insert(
         &self,
-        patterns: &[ast::Pattern],
+        insert: &ast::InsertStatement,
         input: LogicalOperator,
     ) -> Result<LogicalOperator> {
         if matches!(input, LogicalOperator::Empty) {
-            self.insert_chain(patterns)
+            self.insert_chain(insert)
         } else {
-            self.translate_create_patterns(patterns, input)
+            self.translate_create_patterns(insert, input)
         }
     }
 
     /// Builds the [`CreateOp`] of an INSERT that starts a statement (no input
     /// rows): a standalone INSERT, or the first INSERT clause of a query such
     /// as `INSERT (a) INSERT (b) RETURN a, b`.
-    fn insert_chain(&self, patterns: &[ast::Pattern]) -> Result<LogicalOperator> {
-        if patterns.is_empty() {
+    fn insert_chain(&self, insert: &ast::InsertStatement) -> Result<LogicalOperator> {
+        let keyword = insert.keyword;
+        if insert.patterns.is_empty() {
             return Err(Error::from(QueryError::new(
                 QueryErrorKind::Semantic,
                 "Empty INSERT statement",
@@ -4970,46 +4970,42 @@ impl GqlTranslator {
         // With no input rows, a variable is bound only if this INSERT created
         // it earlier: `INSERT (a:A), (a)-[:T]->(b)` creates `a` once and `b`.
         let mut bound: HashSet<String> = HashSet::new();
+        let mut endpoint =
+            |node| pattern::insert_endpoint(keyword, node, &mut bound, true, &self.names);
 
-        for pattern in patterns {
+        for pattern in &insert.patterns {
             match pattern {
                 ast::Pattern::Node(node) => {
-                    let (variable, is_new) =
-                        pattern::insert_endpoint(node, &mut bound, true, &self.names)?;
+                    let (variable, is_new) = endpoint(node)?;
                     if is_new {
-                        elements.push(self.created_node(&variable, node)?);
+                        elements.push(self.created_node(keyword, &variable, node)?);
                     }
                 }
                 ast::Pattern::Path(path) => {
-                    let (source_var, is_new) =
-                        pattern::insert_endpoint(&path.source, &mut bound, true, &self.names)?;
+                    let (source_var, is_new) = endpoint(&path.source)?;
                     if is_new {
-                        elements.push(self.created_node(&source_var, &path.source)?);
+                        elements.push(self.created_node(keyword, &source_var, &path.source)?);
                     }
 
                     let mut current_src = source_var;
                     for edge in &path.edges {
-                        let (target_var, is_new) =
-                            pattern::insert_endpoint(&edge.target, &mut bound, true, &self.names)?;
+                        let (target_var, is_new) = endpoint(&edge.target)?;
                         if is_new {
-                            elements.push(self.created_node(&target_var, &edge.target)?);
+                            elements.push(self.created_node(keyword, &target_var, &edge.target)?);
                         }
 
                         let (from, to) = match edge.direction {
                             ast::EdgeDirection::Incoming => (target_var.clone(), current_src),
                             _ => (current_src, target_var.clone()),
                         };
-                        elements.push(self.created_edge(edge, from, to)?);
+                        elements.push(self.created_edge(keyword, edge, from, to)?);
                         current_src = target_var;
                     }
                 }
                 ast::Pattern::Quantified { .. }
                 | ast::Pattern::Union(_)
                 | ast::Pattern::MultisetUnion(_) => {
-                    return Err(Error::from(QueryError::new(
-                        QueryErrorKind::Semantic,
-                        "INSERT does not support quantified or union patterns",
-                    )));
+                    return Err(pattern::quantified_or_union(keyword));
                 }
             }
         }
@@ -6278,10 +6274,11 @@ mod tests {
     fn test_translate_empty_insert_error() {
         let translator = GqlTranslator::new("");
         let insert = ast::InsertStatement {
+            keyword: "INSERT",
             patterns: vec![],
             span: None,
         };
-        let result = translator.translate_insert(&insert.patterns, LogicalOperator::Empty);
+        let result = translator.translate_insert(&insert, LogicalOperator::Empty);
         assert!(result.is_err());
     }
 

@@ -6,17 +6,24 @@
 //! caller keeps the [`Session`]; its later calls fail with `GRAFEO-T007`. A slot is made only by
 //! [`Slots::register_session`], so none can escape the list.
 //!
-//! Lock order: `close()` first takes the database's open state and lets go of that lock, so no
-//! new statement starts; then it takes each slot's write lock, which waits for the statement in
-//! flight on that slot, if any; then it persists. A statement holds only its slot's read guard,
-//! for the statement, and never waits on the open state's lock. No caller's code runs under
-//! either lock: a caller's iterator is collected before the lock is taken.
+//! A session runs one call at a time (ISO/IEC 39075, 4.5.1): each takes the session's turn, which
+//! the same thread can take again. Its fields hold the state of the running statement (its
+//! transaction, graph and epoch), which another thread's call must not read.
+//!
+//! Lock order: a call takes the turn, then its slot's read guard, and holds both until it is done;
+//! a pull of a stream in a transaction takes the turn, then the stream's lock. `close()` first takes
+//! the database's open state and lets go of that lock, so no new statement starts; then it takes
+//! each slot's write lock, which waits for the call in flight on that slot, if any; then it persists.
+//! It never takes a turn, and a call never waits on the open state's lock. A caller's iterator is
+//! collected before either lock is taken; a procedure runs under both.
 
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Weak};
 
 use grafeo_common::utils::error::{Error, Result, TransactionError};
 use parking_lot::{
-    MappedRwLockReadGuard, MappedRwLockWriteGuard, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Mutex, RecursiveRwLock, RecursiveRwLockReadGuard, RecursiveRwLockWriteGuard, ReentrantMutex,
+    ReentrantMutexGuard,
 };
 
 use grafeo_core::execution::operators::Operator;
@@ -26,7 +33,7 @@ use grafeo_core::execution::operators::OperatorResult;
 use super::SessionInner;
 
 /// A session's slot: `None` once `close()` took it.
-type SessionSlot = RwLock<Option<SessionInner>>;
+type SessionSlot = RecursiveRwLock<Option<SessionInner>>;
 
 /// The slots an open database handed out, listed weakly: a dropped session leaves only a dead
 /// entry, swept as the list grows.
@@ -70,13 +77,18 @@ type StreamSlot = Mutex<Option<Box<dyn Operator>>>;
 /// read (the stores, an operator's buffers) goes with the close, and the stream's next pull
 /// fails with `GRAFEO-T007`. Made only by [`Slots::register_stream`].
 #[cfg(feature = "gql")]
-pub(crate) struct OperatorSlot(Arc<StreamSlot>);
+pub(crate) struct OperatorSlot {
+    slot: Arc<StreamSlot>,
+    /// The turn of the session whose transaction the stream reads: each pull takes it.
+    pub(crate) turn: Option<Arc<ReentrantMutex<()>>>,
+}
 
 #[cfg(feature = "gql")]
 impl OperatorSlot {
     /// The next chunk of the stream's operators; `None` once the database is closed.
     pub(crate) fn next(&self) -> Option<OperatorResult> {
-        self.0.lock().as_mut().map(|operator| operator.next())
+        let _turn = self.turn.as_ref().map(|turn| turn.lock());
+        self.slot.lock().as_mut().map(|operator| operator.next())
     }
 }
 
@@ -88,9 +100,13 @@ impl Slots {
     /// slot.
     pub(crate) fn register_session(&self, inner: SessionInner) -> Session {
         let identity = Arc::clone(&inner.identity);
-        let slot = Arc::new(RwLock::new(Some(inner)));
+        let slot = Arc::new(RecursiveRwLock::new(Some(inner)));
         self.sessions.lock().push(&slot);
-        Session { slot, identity }
+        Session {
+            slot,
+            turn: Arc::default(),
+            identity,
+        }
     }
 
     /// Takes every listed slot: each waits for the statement in flight on it, and what the
@@ -120,7 +136,7 @@ impl Slots {
     pub(crate) fn register_stream(&self, operator: Box<dyn Operator>) -> OperatorSlot {
         let slot = Arc::new(Mutex::new(Some(operator)));
         self.streams.lock().push(&slot);
-        OperatorSlot(slot)
+        OperatorSlot { slot, turn: None }
     }
 }
 
@@ -129,8 +145,14 @@ impl Slots {
 /// Get one from [`GrafeoDB::session()`](crate::GrafeoDB::session). Each session
 /// tracks its own transaction state, so you can have multiple concurrent
 /// sessions without them interfering.
+///
+/// A session runs one call at a time: threads that share one wait for each other, so give each
+/// thread its own. A [`Procedure`](crate::procedures::Procedure) may use the session that calls it,
+/// but must not wait for another thread that uses that session: neither would ever go on.
 pub struct Session {
     slot: Arc<SessionSlot>,
+    /// Held by the call that runs (see the module's lock order).
+    pub(super) turn: Arc<ReentrantMutex<()>>,
     /// Who the session runs as: not data of the database, so it answers after `close()`.
     pub(super) identity: Arc<crate::auth::Identity>,
 }
@@ -139,19 +161,47 @@ impl Session {
     /// A session of a closed database: every call fails with `GRAFEO-T007`.
     pub(crate) fn closed() -> Self {
         Self {
-            slot: Arc::new(RwLock::new(None)),
+            slot: Arc::new(RecursiveRwLock::new(None)),
+            turn: Arc::default(),
             identity: Arc::new(crate::auth::Identity::anonymous()),
         }
     }
 
-    /// The session's state for one call; `GRAFEO-T007` once the database is closed.
-    pub(crate) fn inner(&self) -> Result<MappedRwLockReadGuard<'_, SessionInner>> {
-        RwLockReadGuard::try_map(self.slot.read(), Option::as_ref).map_err(|_| closed())
+    /// The session's state for one call, in its turn; `GRAFEO-T007` once the database is closed.
+    pub(crate) fn inner(&self) -> Result<impl Deref<Target = SessionInner>> {
+        let turn = self.turn.lock();
+        // Recursive: a call inside a call must not wait for a `close()` that waits for the outer.
+        RecursiveRwLockReadGuard::try_map(self.slot.read(), Option::as_ref)
+            .map(|state| InTurn { state, _turn: turn })
+            .map_err(|_| closed())
     }
 
     /// [`inner`](Self::inner), for a call that changes the session.
-    pub(crate) fn inner_mut(&self) -> Result<MappedRwLockWriteGuard<'_, SessionInner>> {
-        RwLockWriteGuard::try_map(self.slot.write(), Option::as_mut).map_err(|_| closed())
+    pub(crate) fn inner_mut(&self) -> Result<impl DerefMut<Target = SessionInner>> {
+        let turn = self.turn.lock();
+        RecursiveRwLockWriteGuard::try_map(self.slot.write(), Option::as_mut)
+            .map(|state| InTurn { state, _turn: turn })
+            .map_err(|_| closed())
+    }
+}
+
+/// A session's state while a call holds the session's turn. The state is let go of first.
+struct InTurn<'a, G> {
+    state: G,
+    _turn: ReentrantMutexGuard<'a, ()>,
+}
+
+impl<G: Deref> Deref for InTurn<'_, G> {
+    type Target = G::Target;
+
+    fn deref(&self) -> &G::Target {
+        &self.state
+    }
+}
+
+impl<G: DerefMut> DerefMut for InTurn<'_, G> {
+    fn deref_mut(&mut self) -> &mut G::Target {
+        &mut self.state
     }
 }
 

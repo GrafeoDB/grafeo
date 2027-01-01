@@ -1553,3 +1553,52 @@ fn gql_writes_an_offset_with_seconds_and_does_not_cast_it_back() {
         assert_eq!(status(&session, query), "22007", "{query}");
     }
 }
+
+/// An instant from the epoch whose local time is past the last or before the first one held is
+/// 22008, as for a map of fields. The year came back from the other end of the range.
+#[test]
+fn an_epoch_datetime_whose_local_time_is_not_held_is_an_error() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    let last_millis = i64::MAX / 1_000;
+    let last_seconds = i64::MAX / 1_000_000;
+
+    for map in [
+        format!("epochMillis: {last_millis}, timezone: '+02:00'"),
+        format!("epochMillis: -{last_millis}, timezone: '-02:00'"),
+        format!("epochSeconds: {last_seconds}, timezone: '+02:00'"),
+        format!("epochSeconds: -{last_seconds}, timezone: '-02:00'"),
+    ] {
+        let query = format!("RETURN datetime({{{map}}}) AS d");
+        assert_eq!(status(&session, &query), "22008", "{query}");
+    }
+}
+
+/// The last instant keeps an offset that moves its local time back into the range, and an ordinary
+/// one keeps any.
+#[test]
+fn an_epoch_datetime_whose_local_time_is_held_keeps_its_offset() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    let last_millis = i64::MAX / 1_000;
+
+    for (map, local) in [
+        (
+            format!("epochMillis: {last_millis}, timezone: '-02:00'"),
+            (294_247, 2, last_millis, -7_200),
+        ),
+        (
+            "epochMillis: 0, timezone: '+02:00'".to_string(),
+            (1970, 2, 0, 7_200),
+        ),
+    ] {
+        let query = format!(
+            "WITH datetime({{{map}}}) AS d RETURN d.year, d.hour, d.epochMillis, d.offsetSeconds"
+        );
+        assert_eq!(
+            cypher(&session, &query),
+            [vec![int(local.0), int(local.1), int(local.2), int(local.3)]],
+            "{query}"
+        );
+    }
+}

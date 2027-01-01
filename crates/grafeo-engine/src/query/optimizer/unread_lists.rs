@@ -24,21 +24,23 @@ use crate::query::plan::{
 /// `root` without the lists, the edge variables of repeated edges and the names of paths that
 /// nothing in it reads. The rows of `root` are the result, all of whose columns are read; a
 /// statement without a result, such as a write without a RETURN, ends in a RETURN of no items.
-pub(super) fn drop_unread_lists(mut root: LogicalOperator) -> LogicalOperator {
-    if !holds_lists(&root) {
-        return root;
-    }
+/// Also whether `root` has a condition on the items of a list, without which it has no
+/// [`paths_of_conditions`].
+pub(super) fn drop_unread_lists(mut root: LogicalOperator) -> (LogicalOperator, bool) {
+    let (lists, conditions) = holds_lists(&root);
     // A list that goes may have been the only reader of a path
-    while let Some(unread) = Unread::in_plan(&root) {
+    while lists && let Some(unread) = Unread::in_plan(&root) {
         unread.drop_from(&mut root);
     }
-    root
+    (root, conditions)
 }
 
 /// Calls `visit` with each operator below `root`, those of subqueries included, and
 /// whether all columns of its rows are read, and with each expression.
 fn walk<'a>(root: Node<'a>, all_read: bool, visit: &mut impl FnMut(Node<'a>, bool) -> bool) {
-    let mut pending = vec![(root, all_read)];
+    // Room for a small plan
+    let mut pending = Vec::with_capacity(16);
+    pending.push((root, all_read));
     while let Some((node, all_read)) = pending.pop() {
         if !visit(node, all_read) {
             return;
@@ -86,22 +88,24 @@ fn reads_all_below(op: &LogicalOperator, all_read: bool) -> bool {
     }
 }
 
-/// Whether the plan has a list this pass may drop.
-fn holds_lists(root: &LogicalOperator) -> bool {
-    let mut found = false;
+/// Whether the plan has a list this pass may drop, and whether it has a condition on the items of
+/// a list.
+fn holds_lists(root: &LogicalOperator) -> (bool, bool) {
+    let (mut lists, mut conditions) = (false, false);
     walk(Node::Operator(root), true, &mut |node, _| {
-        found |= match node {
+        match node {
             Node::Operator(LogicalOperator::Project(project)) => {
-                !project.group_variables.is_empty()
+                lists |= !project.group_variables.is_empty();
             }
             Node::Operator(LogicalOperator::Expand(expand)) => {
-                expand.quantified && expand.edge_variable.is_some()
+                lists |= expand.quantified && expand.edge_variable.is_some();
             }
-            _ => false,
-        };
-        !found
+            Node::Expression(LogicalExpression::ListPredicate { .. }) => conditions = true,
+            _ => {}
+        }
+        !(lists && conditions)
     });
-    found
+    (lists, conditions)
 }
 
 /// The paths of repeated edges in the plan `root` that only conditions on each edge read
@@ -511,4 +515,101 @@ fn names_in<'a>(expression: &'a LogicalExpression, spell: &mut impl FnMut(&'a st
         | LogicalExpression::PatternComprehension { .. } => {}
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{drop_unread_lists, holds_lists, paths_of_conditions};
+    use crate::query::optimizer::Optimizer;
+    use crate::query::plan::LogicalPlan;
+
+    fn translated(query: &str) -> LogicalPlan {
+        crate::query::translators::gql::translate(
+            query,
+            &grafeo_adapters::query::limits::ParseLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("{query}: {error}"))
+    }
+
+    /// The first walk says whether the plan has a condition on the items of a list, whichever of
+    /// the two it meets first, a list or a condition; the lists that nothing reads go, and the
+    /// optimized plan names the paths that only conditions read, as a walk over it finds them.
+    #[test]
+    fn one_walk_finds_the_lists_and_the_conditions_on_their_items() {
+        // The query, whether it has such a condition, whether a list stays, and the paths
+        for (query, condition, list, paths) in [
+            ("RETURN $x AS v", false, false, 0),
+            (
+                "MATCH (a:P)-[e:R]->(b) WHERE e.w > 0 RETURN b.k AS k",
+                false,
+                false,
+                0,
+            ),
+            (
+                "MATCH (a:P) WHERE any(x IN a.l WHERE x > 1) RETURN a.k AS k",
+                true,
+                false,
+                0,
+            ),
+            (
+                "MATCH (a:P) ((x)-[e:R]->(y)){1,3} (b) RETURN b.k AS k",
+                false,
+                false,
+                0,
+            ),
+            (
+                "MATCH (a:P) ((x)-[e:R]->(y)){1,3} (b) RETURN size(x) AS n",
+                false,
+                true,
+                0,
+            ),
+            // The condition is below the lists of the part ...
+            (
+                "MATCH (a:P) ((x)-[e:R WHERE e.w > 0]->(y)){1,3} (b) RETURN b.k AS k",
+                true,
+                false,
+                1,
+            ),
+            (
+                "MATCH (a:P) ((x)-[e:R WHERE e.w > 0]->(y)){1,3} (b) RETURN size(x) AS n",
+                true,
+                true,
+                0,
+            ),
+            // ... or above them
+            (
+                "MATCH p = (a:P) ((x)-[f:R]->(y)){1,3} (b) \
+                 WHERE all(e IN edges(p) WHERE e.w > 0) RETURN b.k AS k",
+                true,
+                false,
+                1,
+            ),
+            (
+                "MATCH p = (a:P) ((x)-[f:R]->(y)){1,3} (b) \
+                 WHERE all(e IN edges(p) WHERE e.w > 0) RETURN length(p) AS n",
+                true,
+                false,
+                0,
+            ),
+            // In a subquery alone
+            (
+                "MATCH (a:P) RETURN COUNT { MATCH p = (a) ((x)-[f:R]->(y)){1,3} (b) \
+                 WHERE all(e IN edges(p) WHERE e.w > 0) } AS n",
+                true,
+                false,
+                1,
+            ),
+        ] {
+            let (root, found) = drop_unread_lists(translated(query).root);
+            assert_eq!(found, condition, "{query}: a condition on a list's items");
+            assert_eq!(holds_lists(&root).0, list, "{query}: a list that stays");
+            let plan = Optimizer::new().optimize(translated(query)).unwrap();
+            assert_eq!(
+                plan.paths_of_conditions,
+                paths_of_conditions(&plan.root),
+                "{query}"
+            );
+            assert_eq!(plan.paths_of_conditions.len(), paths, "{query}: {plan:?}");
+        }
+    }
 }

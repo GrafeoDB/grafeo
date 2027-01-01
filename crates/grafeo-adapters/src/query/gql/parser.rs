@@ -1036,12 +1036,7 @@ impl<'a> Parser<'a> {
                     ordered_clauses.push(QueryClause::Merge(clause.clone()));
                     merge_clauses.push(clause);
                 }
-                TokenKind::Create => {
-                    let clause = self.parse_create_clause_in_query()?;
-                    ordered_clauses.push(QueryClause::Create(clause.clone()));
-                    create_clauses.push(clause);
-                }
-                TokenKind::Insert => {
+                TokenKind::Create | TokenKind::Insert => {
                     let clause = self.parse_insert()?;
                     ordered_clauses.push(QueryClause::Create(clause.clone()));
                     create_clauses.push(clause);
@@ -5372,8 +5367,14 @@ impl<'a> Parser<'a> {
         Ok(properties)
     }
 
+    /// Parses an INSERT, or a CREATE in its place.
     fn parse_insert(&mut self) -> Result<InsertStatement> {
-        self.expect(TokenKind::Insert)?;
+        let keyword = if self.current.kind == TokenKind::Create {
+            "CREATE"
+        } else {
+            "INSERT"
+        };
+        self.advance();
 
         let mut patterns = Vec::new();
         patterns.push(self.parse_pattern()?);
@@ -5383,31 +5384,11 @@ impl<'a> Parser<'a> {
             patterns.push(self.parse_pattern()?);
         }
         for pattern in &patterns {
-            self.check_one_type_each("INSERT", pattern)?;
+            self.check_one_type_each(keyword, pattern)?;
         }
 
         Ok(InsertStatement {
-            patterns,
-            span: None,
-        })
-    }
-
-    /// Parses CREATE clause within a query (e.g., MATCH ... CREATE ...).
-    fn parse_create_clause_in_query(&mut self) -> Result<InsertStatement> {
-        self.expect(TokenKind::Create)?;
-
-        let mut patterns = Vec::new();
-        patterns.push(self.parse_pattern()?);
-
-        while self.current.kind == TokenKind::Comma {
-            self.advance();
-            patterns.push(self.parse_pattern()?);
-        }
-        for pattern in &patterns {
-            self.check_one_type_each("CREATE", pattern)?;
-        }
-
-        Ok(InsertStatement {
+            keyword,
             patterns,
             span: None,
         })

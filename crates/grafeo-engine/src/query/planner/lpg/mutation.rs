@@ -744,6 +744,12 @@ impl super::Planner {
         &self,
         merge_rel: &MergeRelationshipOp,
     ) -> Result<(Box<dyn Operator>, Vec<String>)> {
+        // No translator makes this operator; the browser package goes without it.
+        if cfg!(target_arch = "wasm32") {
+            return Err(Error::Internal(
+                "MERGE of a relationship has no plan".into(),
+            ));
+        }
         let (input_op, mut columns) = self.plan_operator(&merge_rel.input)?;
         let first = self
             .reads_rows_first(|| super::after_write::edge_merge_reads_its_rows_first(merge_rel));
@@ -1384,6 +1390,7 @@ impl super::Planner {
             &session.parse_limits(),
             session.known_writes(),
         )?;
+        session.check_body_access(&plan.root)?;
         // The statement, taken from the cache as another session replaced the
         // procedure, was planned to read: it would lose writes.
         if !call.writes() && plan.root.has_mutations() {
@@ -2035,7 +2042,14 @@ impl super::Planner {
             self.chain_rows_first.set(None);
             return planned;
         }
-        let (op, columns) = self.plan_operator(input)?;
+        // A write in the body of a subquery runs again for the next row
+        let before_the_writes = first
+            && !input.has_mutations()
+            && self.statement_writes.get().is_some_and(|w| !w.per_row);
+        let outer = self.before_the_writes.replace(before_the_writes);
+        let planned = self.plan_operator(input);
+        self.before_the_writes.set(outer);
+        let (op, columns) = planned?;
         let op = if first { self.read_whole(op) } else { op };
         Ok((
             Box::new(grafeo_core::execution::operators::OneRowAtATimeOperator::new(op)),

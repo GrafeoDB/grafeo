@@ -82,7 +82,7 @@ fn execute(
     result.map(|r| r.rows().to_vec())
 }
 
-fn on_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) fn on_small_stack<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     on_stack(STACK, work)
 }
 
@@ -238,6 +238,11 @@ fn nested_list_comprehensions(size: usize) -> String {
 
 fn not_chain(size: usize) -> String {
     format!("RETURN {}true AS v", "NOT ".repeat(size))
+}
+
+fn nested_null_tests(size: usize) -> String {
+    let test = nested(size, "x", |inner| format!("({inner}) IS NULL"));
+    format!("UNWIND [19] AS x RETURN {test} AS v")
 }
 
 fn nested_exists(size: usize) -> String {
@@ -416,6 +421,12 @@ fn shared_expression_shapes() -> Vec<Shape> {
             NESTING / 3 - 2,
         ),
         ("NOT chain", not_chain, NESTING, NESTING - 2),
+        (
+            "nested null tests",
+            nested_null_tests,
+            NESTING,
+            NESTING / 2 - 2,
+        ),
         ("nested EXISTS", nested_exists, NESTING, NESTING / 4 - 2),
         (
             "nested CALL subqueries",

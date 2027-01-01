@@ -354,17 +354,10 @@ enum CachedColumn {
 }
 
 impl CachedColumn {
-    fn get(&self, row: usize) -> Option<Value> {
+    fn get(&self, row: usize) -> Option<&Value> {
         match self {
-            Self::Dense { first, values } => row
-                .checked_sub(*first)
-                .and_then(|at| values.get(at))
-                .cloned()
-                .flatten(),
-            Self::Sparse { rows, values } => rows
-                .binary_search(&row)
-                .ok()
-                .and_then(|idx| values[idx].clone()),
+            Self::Dense { first, values } => values.get(row.checked_sub(*first)?)?.as_ref(),
+            Self::Sparse { rows, values } => values[rows.binary_search(&row).ok()?].as_ref(),
         }
     }
 }
@@ -392,13 +385,11 @@ impl BatchPropertyCache {
             .any(|(col, prop, _)| *col == col_idx && prop == key)
     }
 
-    fn get(&self, col_idx: usize, property: &str, row: usize) -> BatchLookup {
+    fn get(&self, col_idx: usize, property: &str) -> Option<&CachedColumn> {
         self.columns
             .iter()
             .find(|(col, prop, _)| *col == col_idx && prop.as_str() == property)
-            .map_or(BatchLookup::Miss, |(_, _, cached)| {
-                BatchLookup::Hit(cached.get(row))
-            })
+            .map(|(_, _, cached)| cached)
     }
 }
 
@@ -437,31 +428,22 @@ impl Drop for BatchCacheGuard {
     }
 }
 
-/// Outcome of looking up a property in the active chunk's batch cache.
-enum BatchLookup {
-    /// The property was pre-read for this chunk (`None` means absent/invisible).
-    Hit(Option<Value>),
-    /// No batch cache is active for this chunk or property; fall back per row.
-    Miss,
-}
-
-/// Looks up a pre-read property value in the active chunk's batch cache.
-fn lookup_batched_property(
+/// What `read` makes of a property's value in the active chunk's batch cache (`None`: absent or
+/// invisible), without a copy of it; `None` when the property was not pre-read for this chunk.
+fn read_batched_property<R>(
     chunk: &DataChunk,
     col_idx: usize,
     property: &str,
     row: usize,
-) -> BatchLookup {
-    let tag = std::ptr::from_ref(chunk) as usize;
+    read: impl FnOnce(Option<&Value>) -> R,
+) -> Option<R> {
     ACTIVE_BATCH_CACHE.with(|slot| {
         let borrow = slot.borrow();
-        let Some(cache) = borrow.as_ref() else {
-            return BatchLookup::Miss;
-        };
-        if cache.chunk_tag != tag {
-            return BatchLookup::Miss;
+        let cache = borrow.as_ref()?;
+        if cache.chunk_tag != std::ptr::from_ref(chunk) as usize {
+            return None;
         }
-        cache.get(col_idx, property, row)
+        Some(read(cache.get(col_idx, property)?.get(row)))
     })
 }
 
@@ -1941,6 +1923,58 @@ impl ExpressionPredicate {
         self.eval_expr(&self.expression, chunk, row)
     }
 
+    /// The value of `property` of what column `col_idx` holds at `row`, not pre-read.
+    #[expect(
+        clippy::inline_always,
+        reason = "called, it takes a returned property 3 to 7% longer: a call and a copy of the value"
+    )]
+    #[inline(always)]
+    fn stored_property(
+        &self,
+        col_idx: usize,
+        property: &str,
+        chunk: &DataChunk,
+        row: usize,
+    ) -> Option<Value> {
+        let col = chunk.column(col_idx)?;
+        // Try as node first, then as edge: an entity not visible to
+        // the read lets the next interpretation try.
+        if let Some(node_id) = col.get_node_id(row) {
+            match self.resolve_node_property(node_id, property) {
+                PropertyRead::Value(value) => return Some(value),
+                PropertyRead::Absent => return None,
+                PropertyRead::NotVisible => {}
+            }
+        }
+        if let Some(edge_id) = col.get_edge_id(row) {
+            match self.resolve_edge_property(edge_id, property) {
+                PropertyRead::Value(value) => return Some(value),
+                PropertyRead::Absent => return None,
+                PropertyRead::NotVisible => {}
+            }
+        }
+        match col.get_value(row)? {
+            // A key of a map value (e.g. from UNWIND with map elements)
+            Value::Map(map) => map.get(&PropertyKey::new(property)).cloned(),
+            // A component of a temporal value or a point (`d.month`, `p.x`)
+            value => value.component(property),
+        }
+    }
+
+    /// Whether `expr` is null or has no value at `row`; a pre-read property is not copied for it.
+    fn is_null_at(&self, expr: &FilterExpression, chunk: &DataChunk, row: usize) -> bool {
+        let FilterExpression::Property { variable, property } = expr else {
+            return (self.eval_expr(expr, chunk, row)).is_none_or(|value| value.is_null());
+        };
+        let Some(&col_idx) = self.variable_columns.get(variable) else {
+            return true;
+        };
+        let is_null = |value: Option<&Value>| value.is_none_or(Value::is_null);
+        read_batched_property(chunk, col_idx, property, row, is_null).unwrap_or_else(|| {
+            is_null((self.stored_property(col_idx, property, chunk, row)).as_ref())
+        })
+    }
+
     fn eval_expr(&self, expr: &FilterExpression, chunk: &DataChunk, row: usize) -> Option<Value> {
         match expr {
             FilterExpression::Literal(v) => Some(v.clone()),
@@ -1950,34 +1984,12 @@ impl ExpressionPredicate {
             }
             FilterExpression::Property { variable, property } => {
                 let col_idx = *self.variable_columns.get(variable)?;
-                if let BatchLookup::Hit(cached) =
-                    lookup_batched_property(chunk, col_idx, property, row)
-                {
-                    return cached;
+                let read_ahead =
+                    read_batched_property(chunk, col_idx, property, row, |value| value.cloned());
+                if let Some(value) = read_ahead {
+                    return value;
                 }
-                let col = chunk.column(col_idx)?;
-                // Try as node first, then as edge: an entity not visible to
-                // the read lets the next interpretation try.
-                if let Some(node_id) = col.get_node_id(row) {
-                    match self.resolve_node_property(node_id, property) {
-                        PropertyRead::Value(value) => return Some(value),
-                        PropertyRead::Absent => return None,
-                        PropertyRead::NotVisible => {}
-                    }
-                }
-                if let Some(edge_id) = col.get_edge_id(row) {
-                    match self.resolve_edge_property(edge_id, property) {
-                        PropertyRead::Value(value) => return Some(value),
-                        PropertyRead::Absent => return None,
-                        PropertyRead::NotVisible => {}
-                    }
-                }
-                match col.get_value(row)? {
-                    // A key of a map value (e.g. from UNWIND with map elements)
-                    Value::Map(map) => map.get(&PropertyKey::new(property)).cloned(),
-                    // A component of a temporal value or a point (`d.month`, `p.x`)
-                    value => value.component(property),
-                }
+                self.stored_property(col_idx, property, chunk, row)
             }
             FilterExpression::InConstantList { needle, items, set } => {
                 self.eval_in_constant_list(needle, items, set.as_deref(), chunk, row)
@@ -2031,6 +2043,12 @@ impl ExpressionPredicate {
                 op: UnaryFilterOp::IsNode,
                 operand,
             } => Some(Value::Bool(self.node_id_of(operand, chunk, row).is_some())),
+            FilterExpression::Unary {
+                op: op @ (UnaryFilterOp::IsNull | UnaryFilterOp::IsNotNull),
+                operand,
+            } => Some(Value::Bool(
+                self.is_null_at(operand, chunk, row) == (*op == UnaryFilterOp::IsNull),
+            )),
             FilterExpression::Unary { op, operand } => {
                 let val = self.eval_expr(operand, chunk, row);
                 self.eval_unary_op(*op, val)
@@ -5182,14 +5200,8 @@ impl ExpressionPredicate {
                 let v = val?.as_bool()?;
                 Some(Value::Bool(!v))
             }
-            UnaryFilterOp::IsNull => Some(Value::Bool(
-                val.is_none() || matches!(val, Some(Value::Null)),
-            )),
-            UnaryFilterOp::IsNotNull => Some(Value::Bool(
-                val.is_some() && !matches!(val, Some(Value::Null)),
-            )),
-            // Asked of the variable, not of its value.
-            UnaryFilterOp::IsNode => None,
+            // Asked of the expression, not of its value.
+            UnaryFilterOp::IsNull | UnaryFilterOp::IsNotNull | UnaryFilterOp::IsNode => None,
             UnaryFilterOp::Neg => match val? {
                 Value::Int64(i) => match i.checked_neg() {
                     Some(negated) => Some(Value::Int64(negated)),
@@ -9734,6 +9746,129 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// A null test answers alike for values read ahead for the chunk and for a row at a time, of
+    /// nodes and of edges, also inside `NOT`, `AND` and `OR`. Row 0 has an integer, 1 no value, 2 a
+    /// stored null, 3 a text, and 4 is a null entity; `w` is on rows 1 and 3. The values are read
+    /// ahead for every row of the chunk without row 4, and for a list of rows with it.
+    #[test]
+    fn null_tests_answer_alike_read_ahead_and_row_by_row() {
+        use std::sync::atomic::Ordering;
+
+        let read = |variable: &str, property: &str| FilterExpression::Property {
+            variable: variable.to_string(),
+            property: property.to_string(),
+        };
+        let null = |operand| unary(UnaryFilterOp::IsNull, operand);
+        let held = |operand| unary(UnaryFilterOp::IsNotNull, operand);
+        let both = |left, op, right| FilterExpression::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        };
+        let one = || FilterExpression::Literal(Value::Int64(1));
+        let (v, w) = (|| read("n", "v"), || read("n", "w"));
+        let (and, or) = (BinaryFilterOp::And, BinaryFilterOp::Or);
+        let not = UnaryFilterOp::Not;
+        let any_item = |predicate| FilterExpression::ListPredicate {
+            kind: ListPredicateKind::Any,
+            variable: "y".to_string(),
+            list_expr: Box::new(FilterExpression::Literal(Value::List(
+                [Value::Int64(1)].into(),
+            ))),
+            predicate: Box::new(predicate),
+        };
+        let cases = [
+            (null(v()), vec![1, 2, 4]),
+            (held(v()), vec![0, 3]),
+            (unary(not, null(v())), vec![0, 3]),
+            (unary(not, held(v())), vec![1, 2, 4]),
+            (both(null(v()), and, null(w())), vec![2, 4]),
+            (both(held(v()), and, held(w())), vec![3]),
+            (both(null(v()), or, held(w())), vec![1, 2, 3, 4]),
+            (both(held(v()), or, held(w())), vec![0, 1, 3]),
+            (
+                both(held(v()), and, both(v(), BinaryFilterOp::Eq, one())),
+                vec![0],
+            ),
+            (both(v(), BinaryFilterOp::Eq, one()), vec![0]),
+            // A property that nothing has, and one of a variable the row does not hold
+            (null(read("n", "nobody")), vec![0, 1, 2, 3, 4]),
+            (held(read("n", "nobody")), vec![]),
+            (null(read("m", "v")), vec![0, 1, 2, 3, 4]),
+            (held(read("m", "v")), vec![]),
+            // A null test of a computed value
+            (null(both(v(), BinaryFilterOp::Eq, one())), vec![1, 2, 4]),
+            (null(null(v())), vec![]),
+            // Inside a list predicate the row is another chunk's first, not one read ahead
+            (
+                both(held(v()), or, any_item(null(v()))),
+                vec![0, 1, 2, 3, 4],
+            ),
+        ];
+        for (edges, null_row) in [(false, false), (false, true), (true, false), (true, true)] {
+            let store = Arc::new(RowGroupStore::new());
+            let kind = [LogicalType::Node, LogicalType::Edge][usize::from(edges)].clone();
+            let mut builder = DataChunkBuilder::new(&[kind]);
+            let end = store.create_node(&["End"]);
+            for (value, has_w) in [
+                (Some(Value::Int64(1)), false),
+                (None, true),
+                (Some(Value::Null), false),
+                (Some(Value::from("Mia")), true),
+            ] {
+                let values = [("v", value), ("w", has_w.then(|| Value::from("x")))];
+                let values = values.into_iter().filter_map(|(k, v)| Some((k, v?)));
+                let col = builder.column_mut(0).unwrap();
+                if edges {
+                    let id = store.create_edge(end, end, "ROW");
+                    values.for_each(|(key, value)| store.set_edge_property(id, key, value));
+                    col.push_edge_id(id);
+                } else {
+                    let id = store.create_node(&["Row"]);
+                    values.for_each(|(key, value)| store.set_node_property(id, key, value));
+                    col.push_node_id(id);
+                }
+                builder.advance_row();
+            }
+            if null_row {
+                builder.column_mut(0).unwrap().push_value(Value::Null);
+                builder.advance_row();
+            }
+            let whole = builder.finish();
+            let mut selected = whole.clone();
+            let mut selection = SelectionVector::new_empty();
+            for row in (1..whole.row_count()).filter(|row| *row != 2) {
+                selection.push(row);
+            }
+            selected.set_selection(selection);
+
+            for (expr, expected) in &cases {
+                let spy = CountingPropertyStore::new(Arc::clone(&store));
+                let pred = ExpressionPredicate::new(
+                    expr.clone(),
+                    HashMap::from([("n".to_string(), 0)]),
+                    Arc::clone(&spy) as Arc<dyn GraphStore>,
+                    ReadView::latest(),
+                );
+                for chunk in [&whole, &selected] {
+                    let of_chunk: Vec<usize> = (expected.iter().copied())
+                        .filter(|row| chunk.selected_indices().any(|other| other == *row))
+                        .collect();
+                    let ahead: Vec<usize> = pred.evaluate_batch(chunk).unwrap().iter().collect();
+                    assert_eq!(ahead, of_chunk, "read ahead, edges {edges}: {expr:?}");
+                    let per_row: Vec<usize> = (chunk.selected_indices())
+                        .filter(|&row| pred.evaluate(chunk, row).unwrap())
+                        .collect();
+                    assert_eq!(per_row, of_chunk, "row by row, edges {edges}: {expr:?}");
+                }
+                let read_ahead = spy.node_batch_calls.load(Ordering::SeqCst)
+                    + spy.edge_batch_calls.load(Ordering::SeqCst);
+                let of_the_row = !format!("{expr:?}").contains(r#"variable: "m""#);
+                assert_eq!(read_ahead > 0, of_the_row, "{expr:?}");
             }
         }
     }

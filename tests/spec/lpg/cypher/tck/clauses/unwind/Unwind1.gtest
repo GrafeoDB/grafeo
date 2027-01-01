@@ -239,7 +239,7 @@ tests:
   - name: s13_multiple_unwinds_after_each_other
     xfail:
       spec: "openCypher TCK 2024.3 Unwind1: [13] Multiple unwinds after each other"
-      issue: "fix in 0.6.5"
+      issue: "fix in 0.6.6"
     query: |
       WITH [1, 2] AS xs, [3, 4] AS ys, [5, 6] AS zs
       UNWIND xs AS x

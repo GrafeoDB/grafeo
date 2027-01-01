@@ -478,8 +478,9 @@ impl VariableLengthExpandOperator {
     /// `WHERE` of a variable-length edge pattern. The condition reads one
     /// row: the columns of the input row, then the candidate edge in the
     /// column after them. `of_the_edge` says that it reads the edge alone, that
-    /// its answer cannot change while the operator lives, and that walks may
-    /// meet an edge again: then each edge is asked once.
+    /// its answer cannot change while the operator lives, also across a
+    /// `reset()`, and that walks may meet an edge again: then each edge is asked
+    /// once.
     #[must_use]
     pub fn with_edge_condition(mut self, condition: Box<dyn Predicate>, of_the_edge: bool) -> Self {
         self.edge_condition = Some(condition);

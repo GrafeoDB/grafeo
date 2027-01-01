@@ -43,12 +43,12 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::Result;
+use crate::query::limits::{Node, expression_children};
 use crate::query::plan::{
     AggregateOp, ApplyOp, CreateElement, CreateOp, DeleteOp, LogicalExpression, LogicalOperator,
     MergeOp, MergeRelationshipOp, ProjectOp, ReturnOp, SortOp, UnwindOp,
 };
-#[cfg(any(feature = "gql", feature = "cypher", test))]
-use crate::query::plan::{BuiltinFunction, Callee};
+use crate::query::plan::{BuiltinFunction, Callee, collect_expression_variables, has_subquery};
 #[cfg(any(feature = "gql", feature = "cypher", test))]
 use grafeo_common::types::STAR;
 
@@ -127,7 +127,8 @@ pub(crate) fn deletes_at_the_end(delete: &DeleteOp) -> bool {
 /// file, the row of a subquery or no input; an aggregate or a sort, which read
 /// their whole input before their first row; and another write, whose own input
 /// is read whole first when it is not one pass. A join, an expand, a scan or a
-/// lookup per input row, a subquery in an expression, a `MERGE` and anything
+/// lookup per input row, a subquery in an expression, a text score (it weighs
+/// every text of its index, those just written too), a `MERGE` and anything
 /// else read the store again after the write's first rows, and would see them: a
 /// statement reads the graph as it was when it started (ISO/IEC 39075:2024 and
 /// openCypher), so their rows are read whole first (see
@@ -216,14 +217,16 @@ impl<'a> Rows<'a> {
 
     /// The rows of `op`, unless they are not read in one pass.
     fn of(op: &'a LogicalOperator) -> Option<Self> {
-        use crate::query::plan::has_subquery;
         if !is_a_write(op)
             && !matches!(
                 op,
                 LogicalOperator::Aggregate(AggregateOp { having: None, .. })
                     | LogicalOperator::Sort(_)
             )
-            && op.expressions().into_iter().any(has_subquery)
+            && op
+                .expressions()
+                .into_iter()
+                .any(|expression| has_subquery(expression) || scores_a_text(expression, &|_| true))
         {
             return None;
         }
@@ -492,7 +495,7 @@ impl<'a> Changes<'a> {
         match Origin::of(name, input, row) {
             Origin::Made => {}
             Origin::Row(name) => self.own.push(name),
-            Origin::Edge | Origin::Unknown => self.any = true,
+            Origin::Edge | Origin::Value | Origin::Unknown => self.any = true,
         }
     }
 }
@@ -537,6 +540,8 @@ enum Origin<'a> {
     Row(&'a str),
     /// It is an edge the body's pattern matched, or its `MERGE` merged.
     Edge,
+    /// It is a value of a list without elements, or of a file.
+    Value,
     /// Anything else.
     Unknown,
 }
@@ -632,6 +637,17 @@ impl<'a> Origin<'a> {
                 {
                     Some(&*unwind.input)
                 }
+                LogicalOperator::Unwind(unwind) => {
+                    let mut read = HashSet::new();
+                    collect_expression_variables(&unwind.expression, &mut read);
+                    let is_value = |name: &String| {
+                        matches!(Origin::of(name, &unwind.input, row), Origin::Value)
+                    };
+                    let values = unwind.variable != name
+                        || !has_subquery(&unwind.expression) && read.iter().all(is_value);
+                    return if values { Self::Value } else { Self::Unknown };
+                }
+                LogicalOperator::LoadData(load) if load.variable == name => return Self::Value,
                 // A `MERGE` of a path in a `FOREACH`: its first branch matches
                 // the pattern, the other makes it.
                 LogicalOperator::Apply(apply) => {
@@ -849,8 +865,7 @@ impl<'a> MadeNodes<'a> {
                     .is_none_or(|input| self.are_not_read_by(input));
             }
             LogicalOperator::Filter(filter) => {
-                return !crate::query::plan::has_subquery(&filter.predicate)
-                    && self.are_not_read_by(&filter.input);
+                return !has_subquery(&filter.predicate) && self.are_not_read_by(&filter.input);
             }
             LogicalOperator::Empty
             | LogicalOperator::LoadData(_)
@@ -869,10 +884,7 @@ impl<'a> MadeNodes<'a> {
             _ => false,
         };
         reads_neither
-            && !op
-                .expressions()
-                .into_iter()
-                .any(crate::query::plan::has_subquery)
+            && !op.expressions().into_iter().any(has_subquery)
             && op.each_child().all(|input| self.are_not_read_by(input))
     }
 }
@@ -1055,6 +1067,31 @@ pub(crate) fn unwind_reads(unwind: &UnwindOp) -> bool {
     reads_the_graph(&unwind.expression)
 }
 
+/// Whether `expression` scores a text of a property `which` names, which weighs
+/// it against all the others of its index. A `text_match` reads the text of its
+/// own node alone.
+pub(crate) fn scores_a_text(expression: &LogicalExpression, which: &dyn Fn(&str) -> bool) -> bool {
+    let mut pending = vec![expression];
+    while let Some(expression) = pending.pop() {
+        if let LogicalExpression::FunctionCall {
+            callee: Callee::Builtin(BuiltinFunction::TextScore),
+            args,
+            ..
+        } = expression
+            && !matches!(args.first(), Some(LogicalExpression::Property { property, .. })
+                if !which(property))
+        {
+            return true;
+        }
+        expression_children(expression, &mut |child| {
+            if let Node::Expression(child) = child {
+                pending.push(child);
+            }
+        });
+    }
+    false
+}
+
 /// Whether evaluating `expression` may read the graph: a property, labels,
 /// a type, a subquery or pattern, a map projection, an index or key into a
 /// value that may be a node (`n['name']`), any function. Values, parameters,
@@ -1109,6 +1146,8 @@ pub(crate) struct Touched<'a> {
     reads_structure: bool,
     /// The properties set, with the entities: `None` for every property.
     sets: HashMap<Option<&'a str>, Entities<'a>>,
+    /// The properties of the nodes and edges made.
+    makes: HashSet<&'a str>,
     /// Whether the properties set depend on the row (`SET a += m`).
     sets_differ_by_row: bool,
     /// The nodes whose labels change.
@@ -1226,6 +1265,62 @@ impl<'a> Touched<'a> {
             || elsewhere(&self.labels, &earlier.labels)
     }
 
+    /// Whether this may change which texts of the property `name` an index holds.
+    pub(crate) fn changes_texts_of(&self, name: &str) -> bool {
+        !self.labels.is_empty()
+            || self.makes.contains(name)
+            || [None, Some(name)]
+                .iter()
+                .any(|set| self.sets.contains_key(set))
+    }
+
+    /// Whether `part` of a value of this clause, a `SET` over the rows of `input`, is read for
+    /// every row before the clause (ISO/IEC 39075:2024 13.3): it may read what the clause writes,
+    /// through variables the clause has no item on, one of which may hold an element another row
+    /// writes. A value computed from such parts stays, as some rows may skip it
+    /// (`CASE WHEN a.k > 0 THEN 1 / b.k END`): only what looks into an element moves, and
+    /// neither a property nor `date(b.s)` holds one (`b.list[0]`, `date(b.s).year`).
+    pub(crate) fn reads_before(
+        &self,
+        part: &LogicalExpression,
+        input: &LogicalOperator,
+        row: Option<&HashSet<String>>,
+    ) -> bool {
+        use BuiltinFunction::{Keys, Properties, PropertyValues};
+        use LogicalExpression::{
+            Binary, Case, IndexAccess, List, Map, MapAccess, SliceAccess, Unary, Variable,
+        };
+        use grafeo_core::execution::operators::FunctionGroup::{GraphElement, Path, Text};
+        let mut root = part;
+        while let IndexAccess { base, .. } | MapAccess { base, .. } = root {
+            root = base;
+        }
+        let is_read = match (root.called(), part) {
+            (Some(function), _) => {
+                matches!(function, Keys | Properties | PropertyValues)
+                    || matches!(function.group(), GraphElement | Path | Text)
+            }
+            (_, Binary { .. } | Unary { .. } | Case { .. } | List(_) | Map(_)) => false,
+            (_, SliceAccess { .. }) => false,
+            _ => matches!(root, Variable(_)) || std::ptr::eq(root, part),
+        };
+        let (mut reads, mut names) = (Touched::default(), HashSet::new());
+        reads.add_read(part, false);
+        collect_expression_variables(part, &mut names);
+        let is_written = |name: &String| {
+            let mut written = self.sets.values().chain([&self.labels]);
+            written.any(|entities| entities.contains(&Some(name.as_str())))
+        };
+        let is_shared =
+            |name: &String| !matches!(Origin::of(name, input, row), Origin::Value | Origin::Made);
+        is_read
+            && !has_subquery(part)
+            && !scores_a_text(part, &|_| true)
+            && reads.reads_what_is_written(self)
+            && !names.iter().any(is_written)
+            && names.iter().any(is_shared)
+    }
+
     fn writes(&self) -> bool {
         self.writes_structure || self.deletes || !self.sets.is_empty()
     }
@@ -1311,7 +1406,8 @@ impl<'a> Touched<'a> {
     /// property: no other row holds the node or edge yet.
     fn add_created(&mut self, properties: &'a [(String, LogicalExpression)]) {
         self.writes_structure = true;
-        for (_, value) in properties {
+        for (property, value) in properties {
+            self.makes.insert(property);
             self.add_read(value, false);
         }
     }

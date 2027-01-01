@@ -2861,7 +2861,8 @@ pub(super) fn edge_conditions(
     kinds: grafeo_core::execution::operators::value_utils::EqualAcrossKinds,
 ) -> Option<EdgeConditions<'_>> {
     let (expand, path) = path_below(filter)?;
-    let row = expand.input.bound_variables(None)?;
+    // Without the names, as behind a CALL without YIELD, only what reads the edge alone is taken
+    let row = expand.input.bound_variables(None).unwrap_or_default();
     let checked_before = matches!(*filter.input, LogicalOperator::Filter(_));
     let mut conjuncts = Vec::new();
     split_conjuncts(&filter.predicate, &mut conjuncts);

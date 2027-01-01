@@ -452,7 +452,7 @@ tests:
   - name: pp37
     xfail:
       spec: "W3C SPARQL 1.1 property-path/pp37"
-      issue: fix in 0.6.5
+      issue: fix in 0.6.6
     setup:
       - |
         INSERT DATA {

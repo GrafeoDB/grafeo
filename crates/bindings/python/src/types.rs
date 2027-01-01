@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyByteArray, PyBytes, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyInt, PyList, PyTime,
-    PyTzInfo,
+    PyByteArray, PyBytes, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyInt, PyList, PyString,
+    PyTime, PyTuple, PyTzInfo,
 };
 
 use grafeo_common::types::{
@@ -91,7 +91,7 @@ fn unsupported_term_kind(term: &grafeo_common::types::rdf::Term) -> PyGrafeoErro
 /// `grafeo.BlankNode` or a `grafeo.Literal`.
 fn py_term(obj: &Bound<'_, PyAny>) -> PyGrafeoResult<Option<grafeo_common::types::rdf::Term>> {
     use grafeo_common::types::rdf::{Literal, Term};
-    if !obj.is_instance_of::<pyo3::types::PyString>() {
+    if !obj.is_instance_of::<PyString>() {
         return Ok(None);
     }
     let py = obj.py();
@@ -271,66 +271,87 @@ impl PyValue {
             return Ok(Value::Null);
         }
 
-        // An RDF term (a `str` subclass) before the strings: the exact term.
-        if let Some(term) = py_term(obj)? {
-            return Ok(Value::RdfTerm(std::sync::Arc::new(term)));
+        // The usual kinds by their exact type: a check below that fails makes a Python error and
+        // drops it. A subclass can be an RDF term or a number, so it takes them all.
+        if let Ok(text) = obj.cast_exact::<PyString>()
+            && let Ok(text) = text.to_str()
+        {
+            return Ok(Value::String(text.into()));
         }
-
-        if let Ok(v) = obj.extract::<bool>() {
-            return Ok(Value::Bool(v));
+        if let Ok(float) = obj.cast_exact::<PyFloat>() {
+            return Ok(Value::Float64(float.value()));
         }
-
-        if let Ok(v) = obj.extract::<i64>() {
-            return Ok(Value::Int64(v));
+        if obj.is_exact_instance_of::<PyInt>()
+            && let Ok(int) = obj.extract::<i64>()
+        {
+            return Ok(Value::Int64(int));
         }
+        let is_dict = obj.is_exact_instance_of::<PyDict>();
+        if !is_dict
+            && !obj.is_exact_instance_of::<PyList>()
+            && !obj.is_exact_instance_of::<PyTuple>()
+        {
+            // An RDF term (a `str` subclass) before the strings: the exact term.
+            if let Some(term) = py_term(obj)? {
+                return Ok(Value::RdfTerm(std::sync::Arc::new(term)));
+            }
 
-        // An int past 64 bits is an exact DECIMAL up to 38 digits (an i128
-        // holds every one of them), and an error past that.
-        if obj.is_instance_of::<PyInt>() {
-            let too_wide =
-                || PyGrafeoError::Type(format!("the integer {obj} has more than 38 digits"));
-            let wide = obj.extract::<i128>().map_err(|_| too_wide())?;
-            return Value::from_wide_integer(wide).map_err(|_| too_wide());
-        }
+            if let Ok(v) = obj.extract::<bool>() {
+                return Ok(Value::Bool(v));
+            }
 
-        // decimal.Decimal before float: it converts to a float, which would
-        // lose its exact value. `format(d, 'f')` writes `1E+3` as `1000`.
-        let decimal_type = obj
-            .py()
-            .import("decimal")
-            .and_then(|module| module.getattr("Decimal"))
-            .map_err(|e| PyGrafeoError::Type(format!("decimal module unavailable: {e}")))?;
-        if obj.is_instance(&decimal_type).unwrap_or(false) {
-            let text: String = obj
+            if let Ok(v) = obj.extract::<i64>() {
+                return Ok(Value::Int64(v));
+            }
+
+            // An int past 64 bits is an exact DECIMAL up to 38 digits (an i128
+            // holds every one of them), and an error past that.
+            if obj.is_instance_of::<PyInt>() {
+                let too_wide =
+                    || PyGrafeoError::Type(format!("the integer {obj} has more than 38 digits"));
+                let wide = obj.extract::<i128>().map_err(|_| too_wide())?;
+                return Value::from_wide_integer(wide).map_err(|_| too_wide());
+            }
+
+            // decimal.Decimal before float: it converts to a float, which would
+            // lose its exact value. `format(d, 'f')` writes `1E+3` as `1000`.
+            let decimal_type = obj
                 .py()
-                .import("builtins")
-                .and_then(|builtins| builtins.getattr("format"))
-                .and_then(|format| format.call1((obj, "f")))
-                .and_then(|text| text.extract())
-                .map_err(|e| PyGrafeoError::Type(format!("cannot read decimal {obj}: {e}")))?;
-            return Decimal::parse(&text).map(Value::Decimal).map_err(|e| {
-                PyGrafeoError::Type(format!("decimal {obj} has no exact value here: {e}"))
-            });
+                .import("decimal")
+                .and_then(|module| module.getattr("Decimal"))
+                .map_err(|e| PyGrafeoError::Type(format!("decimal module unavailable: {e}")))?;
+            if obj.is_instance(&decimal_type).unwrap_or(false) {
+                let text: String = obj
+                    .py()
+                    .import("builtins")
+                    .and_then(|builtins| builtins.getattr("format"))
+                    .and_then(|format| format.call1((obj, "f")))
+                    .and_then(|text| text.extract())
+                    .map_err(|e| PyGrafeoError::Type(format!("cannot read decimal {obj}: {e}")))?;
+                return Decimal::parse(&text).map(Value::Decimal).map_err(|e| {
+                    PyGrafeoError::Type(format!("decimal {obj} has no exact value here: {e}"))
+                });
+            }
+
+            if let Ok(v) = obj.extract::<f64>() {
+                return Ok(Value::Float64(v));
+            }
+
+            if let Ok(v) = obj.extract::<String>() {
+                return Ok(Value::String(v.into()));
+            }
+
+            // Bytes before sequences: `bytes` and `bytearray` are sequences of
+            // ints, so the list case below would read them as a list.
+            if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
+                let bytes: Vec<u8> = obj
+                    .extract()
+                    .map_err(|e| PyGrafeoError::Type(format!("Cannot read bytes: {}", e)))?;
+                return Ok(Value::Bytes(bytes.into()));
+            }
         }
 
-        if let Ok(v) = obj.extract::<f64>() {
-            return Ok(Value::Float64(v));
-        }
-
-        if let Ok(v) = obj.extract::<String>() {
-            return Ok(Value::String(v.into()));
-        }
-
-        // Bytes before sequences: `bytes` and `bytearray` are sequences of
-        // ints, so the list case below would read them as a list.
-        if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
-            let bytes: Vec<u8> = obj
-                .extract()
-                .map_err(|e| PyGrafeoError::Type(format!("Cannot read bytes: {}", e)))?;
-            return Ok(Value::Bytes(bytes.into()));
-        }
-
-        if let Ok(v) = obj.extract::<Vec<Bound<'_, PyAny>>>() {
+        if !is_dict && let Ok(v) = obj.extract::<Vec<Bound<'_, PyAny>>>() {
             if !v.is_empty() && is_vector(obj)? {
                 let components: Vec<f32> = v
                     .iter()

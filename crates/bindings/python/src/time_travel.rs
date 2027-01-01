@@ -15,6 +15,8 @@ use pyo3::types::{PyBool, PyDateTime, PyDelta, PyDict, PyInt, PyString};
 use grafeo_common::types::{EdgeId, EpochId, NodeId, Timestamp};
 use grafeo_engine::{AsOfView, HistoryRetention, TimePoint};
 
+use crate::error::PyGrafeoError;
+use crate::gil::without_gil;
 use crate::graph::{PyEdge, PyNode};
 use crate::query::PyQueryResult;
 use crate::types::PyValue;
@@ -142,14 +144,24 @@ impl PyAsOfView {
         }
     }
 
-    /// Runs `read` on the open view.
-    fn with_view<T>(&self, read: impl FnOnce(&AsOfView) -> PyResult<T>) -> PyResult<T> {
+    /// Runs `read`, which reads one node or edge, on the open view. A free view is read with
+    /// the GIL held, which costs less than giving it up; while a query of another thread holds
+    /// the view, the GIL is released: that thread needs it to go on.
+    fn with_view<T: Send>(
+        &self,
+        py: Python<'_>,
+        read: impl FnOnce(&AsOfView) -> Result<T, PyGrafeoError> + Send,
+    ) -> PyResult<T> {
         self.db.check()?;
-        let view = self.view.lock();
-        let view = view.as_ref().ok_or_else(|| {
-            PyValueError::new_err("the AsOfView is closed: open another with GrafeoDB.as_of")
-        })?;
-        read(view)
+        let read = match self.view.try_lock() {
+            Some(view) => view.as_ref().map(read),
+            None => py.detach(|| self.view.lock().as_ref().map(read)),
+        };
+        Ok(read.ok_or_else(Self::closed)??)
+    }
+
+    fn closed() -> PyErr {
+        PyValueError::new_err("the AsOfView is closed: open another with GrafeoDB.as_of")
     }
 }
 
@@ -172,44 +184,44 @@ impl PyAsOfView {
         py: Python<'_>,
     ) -> PyResult<PyQueryResult> {
         let params = crate::direct::params(params)?;
-        self.with_view(|view| {
-            let result = crate::gil::without_gil(py, || {
-                Ok(match params {
-                    Some(params) => view.execute_with_params(query, params),
-                    None => view.execute(query),
-                }?)
-            })?;
-            crate::direct::surfaced(py, Ok(crate::direct::query_result(result)))
-        })
+        self.db.check()?;
+        let result = without_gil(py, || {
+            let view = self.view.lock();
+            let run = view.as_ref().map(|view| match params {
+                Some(params) => view.execute_with_params(query, params),
+                None => view.execute(query),
+            });
+            Ok(run.transpose()?)
+        })?;
+        let result = result.map(crate::direct::query_result);
+        crate::direct::surfaced(py, result.ok_or_else(Self::closed))
     }
 
     /// The node as it was at the view's epoch, or None.
-    fn get_node(&self, id: u64) -> PyResult<Option<PyNode>> {
-        self.with_view(|view| {
-            Ok(crate::error::raised(view.get_node(NodeId(id)))?.map(crate::direct::node))
+    fn get_node(&self, id: u64, py: Python<'_>) -> PyResult<Option<PyNode>> {
+        self.with_view(py, |view| {
+            Ok(view.get_node(NodeId(id))?.map(crate::direct::node))
         })
     }
 
     /// The edge as it was at the view's epoch, or None.
-    fn get_edge(&self, id: u64) -> PyResult<Option<PyEdge>> {
-        self.with_view(|view| {
-            Ok(crate::error::raised(view.get_edge(EdgeId(id)))?.map(crate::direct::edge))
+    fn get_edge(&self, id: u64, py: Python<'_>) -> PyResult<Option<PyEdge>> {
+        self.with_view(py, |view| {
+            Ok(view.get_edge(EdgeId(id))?.map(crate::direct::edge))
         })
     }
 
     /// A node's value of `key` as it was at the view's epoch, or None.
     fn get_node_property(&self, id: u64, key: &str, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.with_view(|view| {
-            crate::error::raised(view.get_node_property(NodeId(id), key))?
-                .map(|value| PyValue::to_py(&value, py))
-                .transpose()
-        })
+        self.with_view(py, |view| Ok(view.get_node_property(NodeId(id), key)?))?
+            .map(|value| PyValue::to_py(&value, py))
+            .transpose()
     }
 
     /// Releases the view and the history it keeps; later calls raise
     /// `ValueError`. Closing twice is fine.
-    fn close(&self) {
-        self.view.lock().take();
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| drop(self.view.lock().take()));
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -221,13 +233,14 @@ impl PyAsOfView {
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_val: Option<&Bound<'_, PyAny>>,
         _exc_tb: Option<&Bound<'_, PyAny>>,
+        py: Python<'_>,
     ) -> bool {
-        self.close();
+        self.close(py);
         false
     }
 
-    fn __repr__(&self) -> String {
-        let open = if self.view.lock().is_some() {
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let open = if py.detach(|| self.view.lock().is_some()) {
             ""
         } else {
             ", closed"

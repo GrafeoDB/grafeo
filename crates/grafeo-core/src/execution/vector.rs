@@ -554,6 +554,17 @@ impl ValueVector {
         }
     }
 
+    /// The values of a column that stores them as [`Value`]s, also when they
+    /// happen to have one type; `None` for a column with storage of its own
+    /// type.
+    #[must_use]
+    pub(crate) fn as_value_slice(&self) -> Option<&[Value]> {
+        match &self.data {
+            VectorData::Generic(values) => Some(values),
+            _ => None,
+        }
+    }
+
     /// Returns the logical type of this vector.
     #[must_use]
     pub fn logical_type(&self) -> LogicalType {

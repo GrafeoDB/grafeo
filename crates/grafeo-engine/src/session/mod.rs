@@ -106,6 +106,21 @@ impl Drop for StatementFocus<'_> {
     }
 }
 
+/// A statement that reads at an epoch: the session's viewing epoch until this drops, when it
+/// goes back to the one before.
+#[cfg(feature = "gql")]
+struct EpochFocus<'a> {
+    session: &'a SessionInner,
+    previous: Option<EpochId>,
+}
+
+#[cfg(feature = "gql")]
+impl Drop for EpochFocus<'_> {
+    fn drop(&mut self) {
+        *self.session.viewing_epoch_override.lock() = self.previous;
+    }
+}
+
 /// How a statement writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlanWrites {
@@ -4990,10 +5005,7 @@ impl SessionInner {
 
     #[cfg(feature = "gql")]
     pub(crate) fn execute_at_epoch(&self, query: &str, epoch: EpochId) -> Result<QueryResult> {
-        let previous = self.viewing_epoch_override.lock().replace(epoch);
-        let result = self.execute(query);
-        *self.viewing_epoch_override.lock() = previous;
-        result
+        self.execute_at_epoch_with_params(query, epoch, None)
     }
 
     #[cfg(feature = "gql")]
@@ -5003,14 +5015,15 @@ impl SessionInner {
         epoch: EpochId,
         params: Option<std::collections::HashMap<String, Value>>,
     ) -> Result<QueryResult> {
-        let previous = self.viewing_epoch_override.lock().replace(epoch);
-        let result = if let Some(p) = params {
+        let _focus = EpochFocus {
+            session: self,
+            previous: self.viewing_epoch_override.lock().replace(epoch),
+        };
+        if let Some(p) = params {
             self.execute_with_params(query, p)
         } else {
             self.execute(query)
-        };
-        *self.viewing_epoch_override.lock() = previous;
-        result
+        }
     }
 
     #[cfg(feature = "gql")]
@@ -6657,14 +6670,7 @@ impl SessionInner {
         }
         if self.needs_auto_commit(has_mutations) {
             let _running = HeldCount::new(&self.running_statements);
-            self.begin_statement_transaction()?;
-            match body() {
-                Ok(result) => {
-                    self.commit_inner()?;
-                    Ok(result)
-                }
-                Err(e) => Err(with_failed_rollback(e, self.rollback_inner())),
-            }
+            self.in_own_transaction(body)
         } else {
             // Inside an open transaction a failed statement undoes its own
             // writes, and the transaction goes on.
@@ -6694,7 +6700,8 @@ impl SessionInner {
                         .map(|state| (tx, state))
                 })
                 .transpose()?;
-            let result = match (body(), &start) {
+            let mut panic = None;
+            let result = match (caught(body, &mut panic), &start) {
                 (Err(error), Some((tx, start))) => Err(with_failed_rollback(
                     error,
                     self.restore_savepoint(*tx, start),
@@ -6706,8 +6713,37 @@ impl SessionInner {
                 self.trim_claims_unless_marked(tx);
             }
             drop(running);
-            self.after_given_up(result)
+            let result = self.after_given_up(result);
+            if let Some(panic) = panic {
+                std::panic::resume_unwind(panic);
+            }
+            result
         }
+    }
+
+    /// Runs `body` in a transaction of its own, which ends with it however it ends: committed,
+    /// or rolled back when `body` fails or panics, or when its commit is refused. A transaction
+    /// left open would take the session's next writes, which nobody would see.
+    fn in_own_transaction<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        // The commit would be refused: fail before anything is written.
+        self.check_no_active_streams("commit")?;
+        self.begin_statement_transaction()?;
+        let mut panic = None;
+        let result = caught(body, &mut panic);
+        // A transaction `body` began and left open is a level of this one, and ends with it.
+        *self.transaction_nesting_depth.lock() = 0;
+        let result = match result.and_then(|value| self.commit_inner().map(|()| value)) {
+            // Also when `body` left a stream open: its transaction does not wait for that.
+            Err(error) if self.in_transaction() => Err(with_failed_rollback(
+                error,
+                self.rollback_regardless_of_streams(),
+            )),
+            result => result,
+        };
+        if let Some(panic) = panic {
+            std::panic::resume_unwind(panic);
+        }
+        result
     }
 
     /// Fails with the error the open transaction was given up on, while the session is in it
@@ -6802,20 +6838,10 @@ impl SessionInner {
         if self.current_transaction.lock().is_some() {
             return self.with_auto_commit(true, body);
         }
-        self.begin_statement_transaction()?;
-        match self.with_auto_commit(true, body) {
-            Ok(result) => {
-                self.commit_inner()?;
-                // No result shows it (the caller's API reports a summary): `tracing` has it.
-                self.limit_notice.lock().take();
-                Ok(result)
-            }
-            Err(error) => {
-                // The body's error is the one to report, as in
-                // `with_auto_commit`.
-                Err(with_failed_rollback(error, self.rollback_inner()))
-            }
-        }
+        let result = self.in_own_transaction(|| self.with_auto_commit(true, body))?;
+        // No result shows it (the caller's API reports a summary): `tracing` has it.
+        self.limit_notice.lock().take();
+        Ok(result)
     }
 
     /// Fails when the selected graph is gone or this identity has no grant
@@ -7451,72 +7477,63 @@ impl SessionInner {
         if self.identity.can_access_external() {
             return Ok(());
         }
-        match plan
-            .root
-            .reaches_outside(&mut |call| self.call_reaches_outside(call, 0))
-        {
+        match self.outside_reach(plan) {
             None => Ok(()),
-            Some(reach) => Err(grafeo_common::utils::error::Error::from(
-                grafeo_common::utils::error::QueryError::external_access_denied(
-                    crate::auth::external_access_denied(&reach.what, reach.how),
-                ),
-            )),
+            Some(reach) => Err(crate::auth::external_access_denied(&reach)),
         }
     }
 
-    /// What the procedure `call` calls reaches outside the database, resolved
-    /// as the planner resolves it: a load procedure, else a stored procedure
-    /// by its body (and the procedures that calls, a call nested deeper than
-    /// any that runs taken to reach outside), else the built-in or registered
-    /// procedure by the access it states. An unknown name reaches nothing:
-    /// planning refuses it.
-    #[cfg(query_language)]
-    fn call_reaches_outside(
+    /// The first part of `plan`, or of a stored procedure it reaches, that
+    /// reaches outside the database. The body of each procedure is read once
+    /// and one after another, in the order they are called: a long chain of
+    /// calls takes no more stack than one, and a circle ends.
+    #[cfg(stored_procedures)]
+    fn outside_reach(
         &self,
-        call: &crate::query::plan::CallProcedureOp,
-        depth: u8,
+        plan: &crate::query::plan::LogicalPlan,
     ) -> Option<crate::query::plan::OutsideReach> {
-        use crate::procedures::ExternalAccess;
-        use crate::query::plan::OutsideReach;
-
-        #[cfg(stored_procedures)]
-        if !crate::loader::is_load(&call.name)
-            // The planner looks a stored procedure up by its whole name.
-            && let Some(procedure) = self.effective_catalog().get_procedure(&call.stored_name())
+        let catalog = self.effective_catalog();
+        let mut seen = std::collections::HashSet::new();
+        let mut called = std::collections::VecDeque::new();
+        let mut reach_of = |root: &crate::query::plan::LogicalOperator,
+                            called: &mut std::collections::VecDeque<_>| {
+            root.reaches_outside(&mut |call| {
+                // As the planner resolves a call: a load procedure first, then a
+                // stored one by its whole name.
+                if !crate::loader::is_load(&call.name)
+                    && let Some(procedure) = catalog.get_procedure(&call.stored_name())
+                {
+                    if seen.insert(call.stored_name()) {
+                        called.push_back(procedure);
+                    }
+                    return None;
+                }
+                self.procedures.outside_reach(call)
+            })
+        };
+        let mut reach = reach_of(&plan.root, &mut called);
+        while reach.is_none()
+            && let Some(procedure) = called.pop_front()
         {
-            if depth >= crate::query::executor::user_procedure::MAX_CALL_DEPTH {
-                return Some(OutsideReach {
-                    what: format!("procedure '{}'", procedure.name),
-                    how: ExternalAccess::Reads,
-                });
-            }
             // A body that does not translate fails when the call is planned.
-            let body = crate::query::translators::gql::translate(
+            if let Ok(body) = crate::query::translators::gql::translate(
                 &procedure.body,
                 &self.plan_options.parse_limits,
-            )
-            .ok()?;
-            return body
-                .root
-                .reaches_outside(&mut |inner| self.call_reaches_outside(inner, depth + 1));
-        }
-        let _ = depth;
-        let (procedure, what) = match crate::procedures::registry().get(&call.name) {
-            Some(procedure) => {
-                let what = format!("grafeo.{}", procedure.name());
-                (procedure, what)
+            ) {
+                reach = reach_of(&body.root, &mut called);
             }
-            // A procedure registered on the database's configuration, by its whole name.
-            None => {
-                let procedure = self.procedures.get(&call.name)?;
-                let what = procedure.name().to_string();
-                (procedure, what)
-            }
-        };
-        match procedure.external_access() {
-            ExternalAccess::None => None,
-            how => Some(OutsideReach { what, how }),
         }
+        reach
+    }
+
+    /// The first part of `plan` that reaches outside the database.
+    #[cfg(all(query_language, not(stored_procedures)))]
+    fn outside_reach(
+        &self,
+        plan: &crate::query::plan::LogicalPlan,
+    ) -> Option<crate::query::plan::OutsideReach> {
+        plan.root
+            .reaches_outside(&mut |call| self.procedures.outside_reach(call))
     }
 
     /// What the statement being run writes through and what checks its
@@ -7951,6 +7968,20 @@ impl SessionInner {
     }
 }
 
+/// Runs `body`. A panic in it goes to `panic` and comes back as an error, so the caller undoes
+/// what `body` wrote before it raises the panic again.
+fn caught<T>(
+    body: impl FnOnce() -> Result<T>,
+    panic: &mut Option<Box<dyn std::any::Any + Send>>,
+) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|raised| {
+        *panic = Some(raised);
+        Err(grafeo_common::utils::error::Error::Internal(
+            "the statement panicked".to_string(),
+        ))
+    })
+}
+
 /// `error`, the error of a statement whose writes were rolled back by
 /// `rollback`, telling also that the rollback failed (which poisoned the
 /// database) when it did. The statement's error is the one to report either
@@ -8269,7 +8300,10 @@ impl Session {
 
         let inner = self.inner()?;
         let plan = inner.build_streaming_plan(query)?;
-        ResultStream::new(plan, &inner.slots, StreamGuard::new(&inner.active_streams))
+        let guard = StreamGuard::new(&inner.active_streams);
+        let mut stream = ResultStream::new(plan, &inner.slots, guard)?;
+        stream.operator.turn = inner.in_transaction().then(|| Arc::clone(&self.turn));
+        Ok(stream)
     }
 
     /// [`execute_streaming`](Self::execute_streaming) as a stream that owns
@@ -8292,7 +8326,10 @@ impl Session {
         &self,
         query: &str,
     ) -> Result<crate::query::executor::stream::OwnedResultStream> {
-        self.inner()?.execute_streaming_owned(query)
+        let inner = self.inner()?;
+        let mut stream = inner.execute_streaming_owned(query)?;
+        stream.operator.turn = inner.in_transaction().then(|| Arc::clone(&self.turn));
+        Ok(stream)
     }
 
     /// Executes a GQL query with visibility at the specified epoch.

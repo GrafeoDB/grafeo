@@ -411,6 +411,42 @@ fn a_projected_parameter_binds_by_its_value() {
     }
 }
 
+/// A statement that binds by its value keeps its plan as it was parsed: every call answers with
+/// its own value, one without the value fails, whatever ran before it, and the kept plan holds
+/// the parameter and no value.
+#[test]
+fn a_statement_bound_by_its_value_keeps_its_parsed_plan() {
+    let statement = "RETURN $x AS v";
+    for (name, language) in [
+        ("gql", QueryLanguage::Gql),
+        #[cfg(feature = "cypher")]
+        ("cypher", QueryLanguage::Cypher),
+    ] {
+        let db = people();
+        let session = db.session();
+        for value in [None, Some("Gus"), None, Some("Mia"), Some("Gus"), None] {
+            let values = value.map(|value| ("x", Value::from(value)));
+            let got = outcome(&session, name, statement, Some(params(values.as_slice())));
+            let expected = value
+                .map(|value| vec![vec![Value::from(value)]])
+                .ok_or("GRAFEO-Q002: semantic error: Missing parameter: $x".to_string());
+            assert_eq!(got, expected, "{name}: {value:?}");
+        }
+        let plan = db
+            .query_cache()
+            .get(
+                &CacheKey::in_scope(statement, language, None, None),
+                grafeo_engine::query::cache::Stage::Parsed,
+            )
+            .expect("the parsed plan is kept");
+        let text = format!("{plan:?}");
+        assert!(text.contains("Parameter(\"x\")"), "{name}: {text}");
+        for value in ["Gus", "Mia"] {
+            assert!(!text.contains(value), "{name}: {value} is in {text}");
+        }
+    }
+}
+
 /// What a call gives: its rows, or its error's text.
 fn outcome(
     session: &grafeo_engine::Session,

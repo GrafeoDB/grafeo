@@ -387,23 +387,20 @@ impl HashKey {
         columns: &[usize],
         key: impl Fn(&Value) -> Self,
     ) -> Result<Self, OperatorError> {
-        let of = |column: usize| {
+        let values = |column: usize| {
             chunk
                 .column(column)
-                .map(|values| Self::of_column(values, row, &key).unwrap_or(HashKey::Null))
                 .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))
         };
-        match columns {
-            [column] => of(*column),
-            columns => {
-                // A `collect` into a `Result` leaves room for four keys.
-                let mut keys = Vec::with_capacity(columns.len());
-                for &column in columns {
-                    keys.push(of(column)?);
-                }
-                Ok(HashKey::Composite(keys))
-            }
+        if let &[column] = columns {
+            return Ok(Self::of_column(values(column)?, row, key).unwrap_or(HashKey::Null));
         }
+        // A `collect` into a `Result` leaves room for four keys.
+        let mut keys = Vec::with_capacity(columns.len());
+        for &column in columns {
+            keys.push(Self::of_column(values(column)?, row, &key).unwrap_or(HashKey::Null));
+        }
+        Ok(HashKey::Composite(keys))
     }
 
     /// The key of `row` of `chunk` by the `columns` that stand for it (see
@@ -797,10 +794,10 @@ impl HashJoinOperator {
                 }
             }
 
-            // Add each row to the hash table
-            let mut table = std::mem::take(&mut self.hash_table);
-            let met_vector = !self.file_rows(&mut table, &chunk, chunk_idx)?;
-            self.hash_table = table;
+            if self.meets_vector(&chunk, &self.build_keys) {
+                self.file_again_beside_vectors()?;
+            }
+            self.file_rows(&chunk, chunk_idx)?;
 
             // The build chunk, its table entries and what their keys hold on
             // the heap, against the statement's memory: a chunk at a time, a
@@ -815,30 +812,16 @@ impl HashJoinOperator {
             })?;
             self.build_types.add(&chunk);
             self.build_chunks.push(chunk);
-            if met_vector {
-                self.keys.set_beside_vectors(true);
-                let table = std::mem::take(&mut self.hash_table);
-                self.hash_table = self.filed_again(table)?;
-            }
         }
 
         self.build_complete = true;
         Ok(())
     }
 
-    /// Files the rows of build chunk `chunk_idx` in `table` by their keys. `false` at the first
-    /// vector in a key, unless keys are [beside vectors](KeyMatch::ValueEquality) already: every row
-    /// then has to be [filed again](Self::filed_again).
-    fn file_rows(
-        &self,
-        table: &mut HashMap<HashKey, Vec<(usize, usize)>>,
-        chunk: &DataChunk,
-        chunk_idx: usize,
-    ) -> Result<bool, OperatorError> {
+    /// Files the rows of build chunk `chunk_idx` in the hash table by their keys.
+    fn file_rows(&mut self, chunk: &DataChunk, chunk_idx: usize) -> Result<(), OperatorError> {
         for row in chunk.selected_indices() {
-            let Some(key) = self.extract_key(chunk, row, &self.build_keys)? else {
-                return Ok(false);
-            };
+            let key = self.extract_key(chunk, row, &self.build_keys)?;
 
             // Skip null keys for inner/semi/anti joins
             if matches!(key, HashKey::Null)
@@ -851,22 +834,47 @@ impl HashJoinOperator {
                 continue;
             }
 
-            table.entry(key).or_default().push((chunk_idx, row));
+            self.hash_table
+                .entry(key)
+                .or_default()
+                .push((chunk_idx, row));
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// `table` with every build row read so far under its key beside vectors, once per join.
-    fn filed_again(
-        &self,
-        mut table: HashMap<HashKey, Vec<(usize, usize)>>,
-    ) -> Result<HashMap<HashKey, Vec<(usize, usize)>>, OperatorError> {
-        table.clear();
-        for (chunk_idx, chunk) in self.build_chunks.iter().enumerate() {
+    /// Whether a key of `chunk` is or holds the first vector that keys by value equality meet. Asked
+    /// once for a chunk, not by [`extract_key`](Self::extract_key): an `Option` around its key makes
+    /// the key move in parts, and joins on nodes took 10 to 40% longer.
+    fn meets_vector(&self, chunk: &DataChunk, key_columns: &[usize]) -> bool {
+        let beside_none = matches!(
+            self.keys,
+            KeyMatch::ValueEquality {
+                beside_vectors: false,
+                ..
+            }
+        );
+        beside_none
+            && key_columns
+                .iter()
+                .filter_map(|&column| chunk.column(column)?.as_value_slice())
+                .any(|values| {
+                    chunk
+                        .selected_indices()
+                        .any(|row| values.get(row).is_some_and(holds_vector))
+                })
+    }
+
+    /// Files every build row read so far under its key beside vectors, once per join.
+    fn file_again_beside_vectors(&mut self) -> Result<(), OperatorError> {
+        self.keys.set_beside_vectors(true);
+        self.hash_table.clear();
+        let chunks = std::mem::take(&mut self.build_chunks);
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
             crate::execution::deadline::check()?;
-            self.file_rows(&mut table, chunk, chunk_idx)?;
+            self.file_rows(chunk, chunk_idx)?;
         }
-        Ok(table)
+        self.build_chunks = chunks;
+        Ok(())
     }
 
     /// The column types of the rows joined from `probe_chunk`: its own, then
@@ -912,59 +920,45 @@ impl HashJoinOperator {
     }
 
     /// Extracts a hash key from a chunk row. With value-equality keys, a row
-    /// with NULL in a key column has the key `Null`, which meets no row, and
-    /// the first one with a vector has no key: the build side has to be
-    /// [filed again](Self::filed_again) first.
+    /// with NULL in a key column has the key `Null`, which meets no row.
     fn extract_key(
         &self,
         chunk: &DataChunk,
         row: usize,
         key_columns: &[usize],
-    ) -> Result<Option<HashKey>, OperatorError> {
-        if let KeyMatch::ValueEquality {
-            comparison,
-            beside_vectors,
-        } = self.keys
-        {
-            let mut keys = Vec::with_capacity(key_columns.len());
-            for &column in key_columns {
-                let value = chunk
-                    .column(column)
-                    .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))?
-                    .kept_value(row);
-                let Some(value) = value else {
-                    return Ok(Some(HashKey::Null));
-                };
-                let key = if beside_vectors {
-                    HashKey::for_equality_beside_vectors_in(&value, comparison)
-                } else if holds_vector(&value) {
-                    return Ok(None);
-                } else {
-                    HashKey::for_equality_in(&value, comparison)
-                };
-                match key {
-                    Some(key) => keys.push(key),
-                    None => return Ok(Some(HashKey::Null)),
-                }
+    ) -> Result<HashKey, OperatorError> {
+        let (comparison, beside_vectors) = match self.keys {
+            KeyMatch::Exact => {
+                return HashKey::of_columns(chunk, row, key_columns, HashKey::from_value);
             }
-            return Ok(Some(if keys.len() == 1 {
-                keys.swap_remove(0)
-            } else {
-                HashKey::Composite(keys)
-            }));
-        }
-        let key = if self.keys == KeyMatch::Row {
-            HashKey::of_row(chunk, row, key_columns)?
-        } else if let &[column] = key_columns {
-            // Most joins have one key column: read without the steps of `of_columns`.
-            let values = chunk
-                .column(column)
-                .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))?;
-            HashKey::from_column(values, row).unwrap_or(HashKey::Null)
-        } else {
-            HashKey::of_columns(chunk, row, key_columns, HashKey::from_value)?
+            KeyMatch::Row => return HashKey::of_row(chunk, row, key_columns),
+            KeyMatch::ValueEquality {
+                comparison,
+                beside_vectors,
+            } => (comparison, beside_vectors),
         };
-        Ok(Some(key))
+        let mut keys = Vec::with_capacity(key_columns.len());
+        for &column in key_columns {
+            let value = chunk
+                .column(column)
+                .ok_or_else(|| OperatorError::ColumnNotFound(format!("column {column}")))?
+                .kept_value(row);
+            match value.as_ref().and_then(|value| {
+                if beside_vectors {
+                    HashKey::for_equality_beside_vectors_in(value, comparison)
+                } else {
+                    HashKey::for_equality_in(value, comparison)
+                }
+            }) {
+                Some(key) => keys.push(key),
+                None => return Ok(HashKey::Null),
+            }
+        }
+        Ok(if keys.len() == 1 {
+            keys.swap_remove(0)
+        } else {
+            HashKey::Composite(keys)
+        })
     }
 
     /// Whether `=` raises for a key of this probe row and one of the build side (see
@@ -1090,6 +1084,9 @@ impl HashJoinOperator {
         };
         if let Some(ref c) = chunk {
             self.check_probe_elements(c)?;
+            if self.meets_vector(c, &self.probe_keys) {
+                self.file_again_beside_vectors()?;
+            }
             // Initialize match tracking for outer joins
             if matches!(self.join_type, JoinType::Left | JoinType::Full) {
                 self.probe_matched = vec![false; c.row_count()];
@@ -1236,16 +1233,7 @@ impl Operator for HashJoinOperator {
                     if self.residual.is_some() {
                         crate::execution::deadline::check()?;
                     }
-                    let key = match self.extract_key(probe_chunk, probe_row, &self.probe_keys)? {
-                        Some(key) => key,
-                        None => {
-                            self.keys.set_beside_vectors(true);
-                            let table = std::mem::take(&mut self.hash_table);
-                            self.hash_table = self.filed_again(table)?;
-                            self.extract_key(probe_chunk, probe_row, &self.probe_keys)?
-                                .unwrap_or(HashKey::Null)
-                        }
-                    };
+                    let key = self.extract_key(probe_chunk, probe_row, &self.probe_keys)?;
                     let every_row: Vec<(usize, usize)>;
                     // A NULL value-equality key meets nothing, not even the
                     // NULL keys an outer join keeps on the build side.
@@ -3505,6 +3493,258 @@ mod tests {
                     "{what}: a vector in the second probe chunk"
                 );
             }
+        }
+
+        /// The chunks of one run after the other: `reset` goes on to the next.
+        struct Runs(VecDeque<VecDeque<DataChunk>>);
+
+        impl Operator for Runs {
+            fn next(&mut self) -> OperatorResult {
+                Ok(self.0.front_mut().and_then(VecDeque::pop_front))
+            }
+
+            fn reset(&mut self) {
+                self.0.pop_front();
+            }
+
+            fn name(&self) -> &'static str {
+                "Runs"
+            }
+
+            fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+                self
+            }
+        }
+
+        /// One side of a join: for each run its chunks of keys, each row with a 1 and its place.
+        fn side(runs: &[&[&[Value]]]) -> Runs {
+            let types = [LogicalType::Any, LogicalType::Int64, LogicalType::Int64];
+            let run = |chunks: &&[&[Value]]| {
+                let mut places = 0_i64..;
+                let mut chunk = |keys: &&[Value]| {
+                    let mut rows = DataChunkBuilder::new(&types);
+                    for key in *keys {
+                        let place = places.next().unwrap();
+                        let row = [key.clone(), Value::Int64(1), Value::Int64(place)];
+                        for (column, value) in row.into_iter().enumerate() {
+                            rows.column_mut(column).unwrap().push_value(value);
+                        }
+                        rows.advance_row();
+                    }
+                    rows.finish()
+                };
+                chunks.iter().map(&mut chunk).collect()
+            };
+            Runs(runs.iter().map(run).collect())
+        }
+
+        /// The places on both sides in each row that `join` still gives, sorted; for a mark join
+        /// the mark as the second.
+        fn places(join: &mut HashJoinOperator) -> Vec<(Option<i64>, Option<i64>)> {
+            let mut places = Vec::new();
+            while let Some(chunk) = join.next().unwrap() {
+                for row in chunk.selected_indices() {
+                    let number = |column: usize| match chunk.column(column)?.get_value(row)? {
+                        Value::Bool(mark) => Some(i64::from(mark)),
+                        value => value.as_int64(),
+                    };
+                    places.push((
+                        number(2),
+                        number(chunk.column_count() - 1).filter(|_| chunk.column_count() > 3),
+                    ));
+                }
+            }
+            places.sort_unstable();
+            places
+        }
+
+        /// Every kind of join, on one key column and on two, pairs what a loop over both sides
+        /// pairs: by `=`, wherever the first vector is, and by keys that stand for their row, where
+        /// a null meets a null. A second run after `reset` starts as the first did.
+        #[test]
+        fn a_join_pairs_what_a_loop_over_both_sides_pairs() {
+            let numbers = || list(vec![Value::Float64(0.1), Value::Int64(2)]);
+            let vector = || Value::Vector(vec![0.1_f32, 2.0].into());
+            let other = || list(vec![Value::Float64(0.5)]);
+            let within = |value| list(vec![value, Value::from("x")]);
+            let sides: [&[&[Value]]; 7] = [
+                &[],
+                &[
+                    &[numbers(), Value::Null, other()],
+                    &[numbers(), Value::Null],
+                ],
+                &[&[vector(), Value::Null], &[other()]],
+                &[
+                    &[other(), numbers()],
+                    &[Value::Null, vector()],
+                    &[numbers()],
+                ],
+                &[&[Value::Null]],
+                &[&[other()], &[vector()]],
+                &[
+                    &[within(numbers()), Value::Null],
+                    &[numbers(), vector(), within(vector())],
+                ],
+            ];
+            let equal = |a: &Value, b: &Value| {
+                super::super::super::value_utils::equals(a, b, TemporalComparison::default())
+                    == Some(true)
+            };
+            let one_row = |a: &Value, b: &Value| HashKey::for_row(a) == HashKey::for_row(b);
+            let types = [
+                JoinType::Inner,
+                JoinType::Left,
+                JoinType::Right,
+                JoinType::Full,
+                JoinType::Semi,
+                JoinType::Anti,
+                JoinType::Mark,
+            ];
+            for (probe, build) in sides
+                .iter()
+                .flat_map(|p| sides.iter().map(move |b| (*p, *b)))
+            {
+                for (join_type, keys) in types.iter().flat_map(|t| [(*t, &[0][..]), (*t, &[1, 0])])
+                {
+                    for by_row in [false, true] {
+                        let meets: &dyn Fn(&Value, &Value) -> bool =
+                            if by_row { &one_row } else { &equal };
+                        let probes: Vec<&Value> = probe.iter().copied().flatten().collect();
+                        let builds: Vec<&Value> = build.iter().copied().flatten().collect();
+                        let met = |p: &Value| builds.iter().any(|b| meets(p, b));
+                        let mut expected = Vec::new();
+                        for (p, value) in (0_i64..).zip(&probes) {
+                            let row = Some(p);
+                            match join_type {
+                                JoinType::Semi if met(value) => expected.push((row, None)),
+                                JoinType::Anti if !met(value) => expected.push((row, None)),
+                                JoinType::Semi | JoinType::Anti => {}
+                                JoinType::Mark => {
+                                    expected.push((row, Some(i64::from(met(value)))));
+                                }
+                                _ => {
+                                    let pairs =
+                                        (0_i64..).zip(&builds).filter(|(_, b)| meets(value, b));
+                                    expected.extend(pairs.map(|(b, _)| (row, Some(b))));
+                                    if matches!(join_type, JoinType::Left | JoinType::Full)
+                                        && !met(value)
+                                    {
+                                        expected.push((row, None));
+                                    }
+                                }
+                            }
+                        }
+                        if matches!(join_type, JoinType::Right | JoinType::Full) {
+                            let alone = (0_i64..)
+                                .zip(&builds)
+                                .filter(|(_, b)| !probes.iter().any(|p| meets(p, b)));
+                            expected.extend(alone.map(|(b, _)| (None, Some(b))));
+                        }
+                        expected.sort_unstable();
+
+                        let columns = match join_type {
+                            JoinType::Semi | JoinType::Anti => 3,
+                            JoinType::Mark => 4,
+                            _ => 6,
+                        };
+                        let mut join = HashJoinOperator::new(
+                            Box::new(side(&[probe, probe])),
+                            Box::new(side(&[build, build])),
+                            keys.to_vec(),
+                            keys.to_vec(),
+                            join_type,
+                            vec![LogicalType::Any; columns],
+                        );
+                        join = if by_row {
+                            join.with_row_keys()
+                        } else {
+                            join.with_value_equality_keys()
+                        };
+                        let what = format!(
+                            "{join_type:?}, keys {keys:?}, by row {by_row}: {probe:?} with {build:?}"
+                        );
+                        assert_eq!(places(&mut join), expected, "{what}");
+                        join.reset();
+                        assert_eq!(places(&mut join), expected, "{what}, again");
+                    }
+                }
+            }
+        }
+
+        /// A key column that a side does not have is an error, by `=` and by row, alone and as the
+        /// second of two.
+        #[test]
+        fn a_key_column_that_is_not_there_is_an_error() {
+            let vector = [Value::Vector(vec![0.1_f32].into())];
+            let chunks: [&[&[Value]]; 1] = [&[&vector]];
+            for (probe_keys, build_keys) in [
+                (vec![7], vec![0]),
+                (vec![0], vec![7]),
+                (vec![0, 7], vec![0, 1]),
+                (vec![0, 1], vec![0, 7]),
+            ] {
+                for by_row in [false, true] {
+                    let mut join = HashJoinOperator::new(
+                        Box::new(side(&chunks)),
+                        Box::new(side(&chunks)),
+                        probe_keys.clone(),
+                        build_keys.clone(),
+                        JoinType::Inner,
+                        vec![LogicalType::Any; 6],
+                    );
+                    join = if by_row {
+                        join.with_row_keys()
+                    } else {
+                        join.with_value_equality_keys()
+                    };
+                    let error = join.next().unwrap_err();
+                    assert!(
+                        matches!(&error, OperatorError::ColumnNotFound(c) if c == "column 7"),
+                        "{probe_keys:?}, {build_keys:?}, by row {by_row}: {error}"
+                    );
+                }
+            }
+        }
+
+        /// Two lists that are one vector in 32 bits meet only while a vector is there: not in a
+        /// run after the one with the vector, nor for a vector in a row that is not selected.
+        #[test]
+        fn lists_keep_their_own_keys_where_no_vector_is_met() {
+            let short = [list(vec![Value::Float64(0.1)])];
+            let long = [list(vec![Value::Float64(0.1_f32.into())])];
+            let vector = [Value::Vector(vec![0.1_f32].into())];
+            let runs = |keys: &'static str, first: Runs, second: Runs| {
+                let mut join = HashJoinOperator::new(
+                    Box::new(first),
+                    Box::new(second),
+                    vec![0],
+                    vec![0],
+                    JoinType::Inner,
+                    vec![LogicalType::Any; 6],
+                )
+                .with_value_equality_keys();
+                let met = places(&mut join).len();
+                join.reset();
+                (keys, met, places(&mut join).len())
+            };
+            let with: [&[&[Value]]; 2] = [&[&short, &vector], &[&short]];
+            let without: [&[&[Value]]; 2] = [&[&long], &[&long]];
+            // The probe rows before the vector were looked up by then.
+            assert_eq!(runs("probe", side(&with), side(&without)), ("probe", 1, 0));
+            assert_eq!(runs("build", side(&without), side(&with)), ("build", 2, 0));
+
+            let both = [short[0].clone(), vector[0].clone()];
+            let hidden = || {
+                let mut side = side(&[&[&both]]);
+                let chunk = &mut side.0[0][0];
+                chunk.set_selection(
+                    crate::execution::selection::SelectionVector::from_predicate(2, |row| row == 0),
+                );
+                side
+            };
+            let long: [&[&[Value]]; 1] = [&[&long]];
+            assert_eq!(runs("hidden", hidden(), side(&long)), ("hidden", 0, 0));
+            assert_eq!(runs("hidden", side(&long), hidden()), ("hidden", 0, 0));
         }
 
         /// 5 meets 5.0 and no string, '5' and '5.0' included (GA04): the keys

@@ -240,6 +240,11 @@ fn not_chain(size: usize) -> String {
     format!("RETURN {}true AS v", "NOT ".repeat(size))
 }
 
+fn nested_null_tests(size: usize) -> String {
+    let test = nested(size, "x", |inner| format!("({inner}) IS NULL"));
+    format!("UNWIND [19] AS x RETURN {test} AS v")
+}
+
 fn nested_exists(size: usize) -> String {
     let exists = nested(size, "MATCH (z)", |inner| {
         format!("MATCH (x) WHERE EXISTS {{ {inner} }}")
@@ -416,6 +421,12 @@ fn shared_expression_shapes() -> Vec<Shape> {
             NESTING / 3 - 2,
         ),
         ("NOT chain", not_chain, NESTING, NESTING - 2),
+        (
+            "nested null tests",
+            nested_null_tests,
+            NESTING,
+            NESTING / 2 - 2,
+        ),
         ("nested EXISTS", nested_exists, NESTING, NESTING / 4 - 2),
         (
             "nested CALL subqueries",

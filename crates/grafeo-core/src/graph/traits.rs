@@ -1724,10 +1724,10 @@ pub(crate) fn compare_for_range(a: &Value, b: &Value) -> Option<CmpOrdering> {
         // Decimals by value, also against integers and floats, as a filter
         // compares them (#610).
         (Value::Decimal(_), _) | (_, Value::Decimal(_)) => a.compare_decimal(b),
-        (Value::Int64(a), Value::Int64(b)) => order_numbers(Number::Int64(*a), Number::Int64(*b)),
-        (Value::Float64(a), Value::Float64(b)) => {
-            order_numbers(Number::Float64(*a), Number::Float64(*b))
-        }
+        // Two of a kind as `order_numbers` has them, written out: a range over chunks compares
+        // here for every row, and wrapping both numbers costs more than comparing them.
+        (Value::Int64(a), Value::Int64(b)) => Some(a.cmp(b)),
+        (Value::Float64(a), Value::Float64(b)) => a.partial_cmp(b),
         (Value::Int64(a), Value::Float64(b)) => {
             order_numbers(Number::Int64(*a), Number::Float64(*b))
         }

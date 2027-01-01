@@ -349,8 +349,9 @@ pub(crate) fn struct_type(fields: Vec<(String, LogicalType)>) -> LogicalType {
 }
 
 /// A chunk of at most this many rows, as one inside a subquery often is, has its columns copied:
-/// that costs less than giving back their room (see [`DataChunk::fitted`]).
-const FEW_ROWS: usize = 2;
+/// that costs less than giving back their room (see [`DataChunk::fitted`]). Not 2, as instruction
+/// counts alone say: where the sizes change from chunk to chunk, it costs wrong branches up to 6.
+const FEW_ROWS: usize = 6;
 
 /// A project operator that selects and transforms columns.
 pub struct ProjectOperator {
@@ -1388,7 +1389,7 @@ mod tests {
         }
     }
 
-    /// Asserts it for the first `count` of three rows.
+    /// Asserts it for `count` rows, of three kinds in turn.
     fn assert_values_kept(count: usize) {
         let name = |name: &str| Value::from(name);
         let mut names = ValueVector::with_type(LogicalType::String);
@@ -1401,7 +1402,8 @@ mod tests {
             (Value::Null, name("a")),
             (name("Butch"), Value::Null),
         ];
-        for (row, (value, other)) in (0..).zip(values.into_iter().take(count)) {
+        let values = || (0..).zip(values.iter().cloned().cycle().take(count));
+        for (row, (value, other)) in values() {
             names.push_value(value);
             ages.push_value(Value::Int64(20 + row));
             nodes.push_node_id(NodeId::new(row.unsigned_abs()));
@@ -1433,28 +1435,24 @@ mod tests {
                 ProjectExpr::Column(0),
             ]
         };
-        let row = |row: u64, value: Value, age: i64, mixed: Value| {
+        let row = |(row, (value, mixed)): (i64, (Value, Value))| {
             let first = if value.is_null() {
-                Value::Int64(age)
+                Value::Int64(20 + row)
             } else {
                 value.clone()
             };
             vec![
                 value.clone(),
-                Value::NodeRef(NodeId::new(row)),
+                Value::NodeRef(NodeId::new(row.unsigned_abs())),
                 first,
-                Value::EdgeRef(EdgeId::new(7 + row)),
+                Value::EdgeRef(EdgeId::new(7 + row.unsigned_abs())),
                 value.clone(),
                 Value::Int64(5),
                 mixed,
                 value,
             ]
         };
-        let expected = [
-            row(0, name("Mia"), 20, Value::Int64(1)),
-            row(1, Value::Null, 21, name("a")),
-            row(2, name("Butch"), 22, Value::Null),
-        ];
+        let expected: Vec<_> = values().map(row).collect();
         let any = [const { LogicalType::Any }; 8];
         let mut own = any.clone();
         own[0] = LogicalType::String;
@@ -1462,12 +1460,12 @@ mod tests {
         own[3] = LogicalType::Edge;
         for types in [any, own] {
             let (rows, columns) = projected(&whole, projections, &types);
-            assert_eq!(rows, expected[..count]);
+            assert_eq!(rows, expected);
             assert_eq!(columns[1], LogicalType::Node);
             assert_eq!(columns[3], LogicalType::Edge);
             let (rows, _) = projected(&selected, projections, &types);
             assert_eq!(rows[0], expected[0]);
-            assert_eq!(rows[1..], expected[2..count.max(2)]);
+            assert_eq!(rows[1..], expected[2..]);
             let (rows, columns) = projected(&empty, projections, &types);
             assert_eq!(rows, Vec::<Vec<Value>>::new());
             assert_eq!(columns.len(), 8);

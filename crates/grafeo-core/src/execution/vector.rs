@@ -554,6 +554,16 @@ impl ValueVector {
         }
     }
 
+    /// The values of a column of mixed or nested types; `None` for a column of
+    /// one plain type.
+    #[must_use]
+    pub(crate) fn as_value_slice(&self) -> Option<&[Value]> {
+        match &self.data {
+            VectorData::Generic(values) => Some(values),
+            _ => None,
+        }
+    }
+
     /// Returns the logical type of this vector.
     #[must_use]
     pub fn logical_type(&self) -> LogicalType {

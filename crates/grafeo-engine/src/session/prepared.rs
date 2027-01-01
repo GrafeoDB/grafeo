@@ -193,13 +193,15 @@ impl SessionInner {
                     .put(key.prepared(), Stage::Optimized, prepared, generation);
             return self.fill_prepared(key, prepared, Some(params));
         }
-        let mut filled = plan.clone();
+        // The first call keeps the plan as it was parsed for the later ones
+        let parsed = (!bound_by_value).then(|| plan.clone());
+        let mut filled = plan;
         fill_values(&mut filled, params)?;
         Binder::new().bind(&filled)?;
         bound.transpose()?;
-        if !bound_by_value {
+        if let Some(parsed) = parsed {
             self.plan_cache()
-                .put(key.clone(), Stage::Parsed, plan, generation);
+                .put(key.clone(), Stage::Parsed, parsed, generation);
         }
         optimizer.optimize(filled).map(RunPlan::Owned)
     }

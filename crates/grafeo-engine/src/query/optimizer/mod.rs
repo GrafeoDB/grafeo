@@ -466,8 +466,8 @@ impl Optimizer {
         // Before a subquery that names an element of a repeated pattern is decorrelated: a list
         // that nothing reads would keep it from that.
         #[cfg(feature = "gql")]
-        let root = if over_triples {
-            root
+        let (root, conditions_on_items) = if over_triples {
+            (root, false)
         } else {
             unread_lists::drop_unread_lists(root)
         };
@@ -583,10 +583,12 @@ impl Optimizer {
         let no_rows_first =
             super::planner::lpg::after_write::writes_without_their_rows_first(&root);
         #[cfg(feature = "gql")]
-        let paths_of_conditions = if over_triples {
-            HashMap::new()
-        } else {
+        let paths_of_conditions = if conditions_on_items {
             unread_lists::paths_of_conditions(&root)
+        } else {
+            // No pass makes such a condition
+            debug_assert!(over_triples || unread_lists::paths_of_conditions(&root).is_empty());
+            HashMap::new()
         };
         #[cfg(not(feature = "gql"))]
         let paths_of_conditions = HashMap::new();

@@ -124,11 +124,14 @@ fn for_each_row_with_labels(
 /// itself.
 struct RangeTest<'a> {
     range: &'a crate::graph::ValueRange,
-    numbers: Option<(
-        super::column::Numbers<'a>,
-        crate::graph::traits::NumberRange,
-    )>,
+    numbers: Option<OnNumbers<'a>>,
 }
+
+/// A column's numbers and the range's bounds as numbers.
+type OnNumbers<'a> = (
+    super::column::Numbers<'a>,
+    crate::graph::traits::NumberRange,
+);
 
 impl<'a> RangeTest<'a> {
     /// The test of `range`, whose bounds as numbers are `bounds`, on `column` (`None` for a
@@ -150,39 +153,25 @@ impl<'a> RangeTest<'a> {
         row: usize,
         read_value: impl FnOnce() -> std::result::Result<Option<Value>, E>,
     ) -> std::result::Result<bool, E> {
-        if let Some((numbers, bounds)) = &self.numbers {
-            grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
-            return Ok(numbers
-                .in_range(row, bounds)
-                .unwrap_or_else(|| self.range.contains(&numbers.value(row))));
+        if let Some(numbers) = &self.numbers {
+            return Ok(self.number_holds(numbers, row));
         }
-        Ok(read_value()?.is_some_and(|value| self.range.contains(&value)))
+        // By reference: `?` and a closure that takes the value copy it for each row.
+        match read_value() {
+            Ok(Some(ref value)) => Ok(self.range.contains(value)),
+            Ok(None) => Ok(false),
+            Err(missing) => Err(missing),
+        }
     }
 
-    /// The value at `row` when it lies in the range, `None` when it does not or the row holds
-    /// none: on the numbers, made only for a row in range; off them, the value `read_value`
-    /// reads (and counts), kept when the range holds it.
+    /// Whether the number of `numbers` (the test's own) at `row` lies in the range; `false` for
+    /// a row without one.
     #[inline]
-    fn value_in<E>(
-        &self,
-        row: usize,
-        read_value: impl FnOnce() -> std::result::Result<Option<Value>, E>,
-    ) -> std::result::Result<Option<Value>, E> {
-        let found = match &self.numbers {
-            Some((numbers, bounds)) => {
-                grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
-                match numbers.in_range(row, bounds) {
-                    Some(true) => return Ok(Some(numbers.value(row))),
-                    Some(false) => return Ok(None),
-                    None => Some(numbers.value(row)),
-                }
-            }
-            None => read_value()?,
-        };
-        Ok(match found {
-            Some(value) if self.range.contains(&value) => Some(value),
-            _ => None,
-        })
+    fn number_holds(&self, (numbers, bounds): &OnNumbers<'_>, row: usize) -> bool {
+        grafeo_common::work::count(grafeo_common::work::Work::ColumnRead, 1);
+        numbers
+            .in_range(row, bounds)
+            .unwrap_or_else(|| self.range.contains(&numbers.value(row)))
     }
 }
 
@@ -689,23 +678,32 @@ impl Inner {
                 if stopped || at < from {
                     return;
                 }
-                // A read counts once it found its chunk: a load between
-                // runs counts nothing twice.
-                let found = test.value_in(row, || {
-                    let found = column.value_at(row, read)?;
-                    count(Work::ColumnRead, 1);
-                    Ok(found)
-                });
-                let value = match found {
-                    Ok(Some(value)) => value,
-                    Ok(None) => {
+                // Compared where it is read: handed on inside other types, a value of a cold
+                // column costs a matching row more than its test.
+                let value = if let Some(on_numbers) = &test.numbers {
+                    if !test.number_holds(on_numbers, row) {
                         resume.set(at + 1);
                         return;
                     }
-                    Err(chunk) => {
-                        on_file = Some(group.columns.missing(key, chunk));
-                        stopped = true;
-                        return;
+                    on_numbers.0.value(row)
+                } else {
+                    let found = match column.value_at(row, read) {
+                        Ok(found) => found,
+                        Err(chunk) => {
+                            on_file = Some(group.columns.missing(key, chunk));
+                            stopped = true;
+                            return;
+                        }
+                    };
+                    // A read counts once it found its chunk: a load between
+                    // runs counts nothing twice.
+                    count(Work::ColumnRead, 1);
+                    match found {
+                        Some(value) if range.contains(&value) => value,
+                        _ => {
+                            resume.set(at + 1);
+                            return;
+                        }
                     }
                 };
                 values.clear();

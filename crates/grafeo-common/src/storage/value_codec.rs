@@ -321,7 +321,16 @@ pub fn nests_too_deep_to_encode(value: &Value) -> bool {
 }
 
 /// Whether `value` nests lists, maps and paths more than `room` levels deep.
+/// Inlined: every value of a parameter asks, and most are no container; the
+/// walk of one stays out of line, as a recursive function does not inline.
+#[inline]
 fn deeper_than(value: &Value, room: usize) -> bool {
+    matches!(value, Value::List(_) | Value::Map(_) | Value::Path { .. })
+        && container_deeper_than(value, room)
+}
+
+/// [`deeper_than`] of a list, map or path.
+fn container_deeper_than(value: &Value, room: usize) -> bool {
     let inner = |item: &Value| deeper_than(item, room - 1);
     match value {
         Value::List(items) => room == 0 || items.iter().any(inner),

@@ -12,6 +12,43 @@ use parking_lot::Mutex;
 use super::chunk::DataChunk;
 use super::operators::{Operator, OperatorError, OperatorResult};
 use super::pipeline::{ChunkSizeHint, PushOperator, Sink};
+use grafeo_common::testing::execution_chunk;
+
+/// The operators that hand on chunks above the execution chunk size: a sink
+/// that gives its whole result as one chunk, or an operator that keeps all the
+/// rows one row of its input gives together (every match of a MERGE, the paths
+/// of a search up to its share of the path budget).
+const HANDS_ON_LARGER_CHUNKS: &[&str] = &[
+    "AggregatePush",
+    "SpillableAggregatePush",
+    "SortPush",
+    "SpillableSortPush",
+    "DistinctMaterializing",
+    "Apply",
+    "Merge",
+    "ShortestPath",
+];
+
+/// `chunk`, or an error when a test set an execution chunk size
+/// (`grafeo_common::testing::with_execution_chunk_size`) that `operator`
+/// exceeds: it does not read the size, so a test at that size does not test
+/// it. One of [`HANDS_ON_LARGER_CHUNKS`] may, and so may what then reads that
+/// chunk and hands its rows on.
+fn within_size(operator: &'static str, chunk: DataChunk) -> Result<DataChunk, OperatorError> {
+    let rows = chunk.row_count();
+    match execution_chunk::largest_allowed() {
+        Some(most) if rows > most => {
+            if !HANDS_ON_LARGER_CHUNKS.contains(&operator) {
+                return Err(OperatorError::Execution(format!(
+                    "{operator} handed on {rows} rows under an execution chunk size of {most}"
+                )));
+            }
+            execution_chunk::allow(rows);
+        }
+        _ => {}
+    }
+    Ok(chunk)
+}
 
 /// Runtime statistics for a single operator in a profiled query.
 #[derive(Debug, Clone, Default)]
@@ -101,7 +138,9 @@ impl Operator for ProfiledOperator {
         stats.note = self.inner.profile_note();
         drop(stats);
 
-        result
+        result?
+            .map(|chunk| within_size(self.inner.name(), chunk))
+            .transpose()
     }
 
     fn reset(&mut self) {
@@ -156,6 +195,7 @@ impl ProfiledPushOperator {
     ) -> R {
         let mut pausing = PausingSink {
             inner: sink,
+            operator: self.inner.name(),
             paused_ns: 0,
             rows: 0,
             downstream: grafeo_common::work::WorkCounts::empty(),
@@ -209,6 +249,8 @@ impl PushOperator for ProfiledPushOperator {
 /// wraps runs, it stops the operator's clock and keeps that sink's work out of the operator's tally.
 struct PausingSink<'a> {
     inner: &'a mut dyn Sink,
+    /// The operator that hands its rows to it.
+    operator: &'static str,
     paused_ns: u64,
     rows: u64,
     downstream: grafeo_common::work::WorkCounts,
@@ -229,6 +271,7 @@ impl PausingSink<'_> {
 impl Sink for PausingSink<'_> {
     fn consume(&mut self, chunk: DataChunk) -> Result<bool, OperatorError> {
         self.rows += chunk.row_count() as u64;
+        let chunk = within_size(self.operator, chunk)?;
         self.paused(|sink| sink.consume(chunk))
     }
 
@@ -313,6 +356,41 @@ mod tests {
         assert_eq!(stats.rows_out, 0);
         assert_eq!(stats.time_ns, 0);
         assert_eq!(stats.calls, 0);
+    }
+
+    /// An operator that ignores a test's chunk size fails that test, by name.
+    #[test]
+    fn a_chunk_above_the_size_a_test_set_is_an_error() {
+        let run = |rows| {
+            let stats = Arc::new(Mutex::new(ProfileStats::default()));
+            ProfiledOperator::new(Box::new(MockOperator::new(1, rows)), stats).next()
+        };
+        execution_chunk::with_execution_chunk_size(3, || {
+            assert_eq!(run(3).unwrap().unwrap().row_count(), 3);
+            let error = run(4)
+                .expect_err("four rows in chunks of three")
+                .to_string();
+            assert!(error.contains("MockOperator handed on 4 rows"), "{error}");
+        });
+        assert_eq!(run(4).unwrap().unwrap().row_count(), 4);
+    }
+
+    /// The same for what a push operator hands to its sink.
+    #[test]
+    fn a_pushed_chunk_above_the_size_a_test_set_is_an_error() {
+        use crate::execution::operators::push::LimitPushOperator;
+        use crate::execution::sink::CollectorSink;
+
+        execution_chunk::with_execution_chunk_size(3, || {
+            let push = |rows| {
+                let chunk = MockOperator::new(1, rows).next().unwrap().unwrap();
+                let stats = Arc::new(Mutex::new(ProfileStats::default()));
+                ProfiledPushOperator::new(Box::new(LimitPushOperator::new(10)), stats)
+                    .push(chunk, &mut CollectorSink::new())
+            };
+            assert!(push(3).unwrap());
+            assert!(push(4).is_err());
+        });
     }
 
     #[test]

@@ -86,6 +86,8 @@ pub struct ExceptOperator {
     /// outside a budgeted statement. It cannot spill: past the query memory limit or the
     /// memory limit it fails with `GRAFEO-S001`.
     memory: crate::execution::memory::OperatorMemory,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl ExceptOperator {
@@ -100,6 +102,7 @@ impl ExceptOperator {
             position: 0,
             temporal: TemporalComparison::TypesApart,
             memory: crate::execution::memory::capture(),
+            chunk_rows: grafeo_common::testing::execution_chunk::chunk_rows(1024),
         }
     }
 
@@ -152,8 +155,7 @@ impl Operator for ExceptOperator {
         if self.position >= rows.len() {
             return Ok(None);
         }
-        // Emit up to 1024 rows per chunk
-        let end = (self.position + 1024).min(rows.len());
+        let end = (self.position + self.chunk_rows).min(rows.len());
         let batch = &rows[self.position..end];
         self.position = end;
         if batch.is_empty() {
@@ -198,6 +200,8 @@ pub struct IntersectOperator {
     /// outside a budgeted statement. It cannot spill: past the query memory limit or the
     /// memory limit it fails with `GRAFEO-S001`.
     memory: crate::execution::memory::OperatorMemory,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl IntersectOperator {
@@ -212,6 +216,7 @@ impl IntersectOperator {
             position: 0,
             temporal: TemporalComparison::TypesApart,
             memory: crate::execution::memory::capture(),
+            chunk_rows: grafeo_common::testing::execution_chunk::chunk_rows(1024),
         }
     }
 
@@ -266,7 +271,7 @@ impl Operator for IntersectOperator {
         if self.position >= rows.len() {
             return Ok(None);
         }
-        let end = (self.position + 1024).min(rows.len());
+        let end = (self.position + self.chunk_rows).min(rows.len());
         let batch = &rows[self.position..end];
         self.position = end;
         if batch.is_empty() {

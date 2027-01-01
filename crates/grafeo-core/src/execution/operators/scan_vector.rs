@@ -111,7 +111,7 @@ impl VectorScanOperator {
             results: Vec::new(),
             position: 0,
             executed: false,
-            chunk_capacity: 2048,
+            chunk_capacity: crate::execution::chunk::default_chunk_rows(),
             view,
             reads: None,
         }

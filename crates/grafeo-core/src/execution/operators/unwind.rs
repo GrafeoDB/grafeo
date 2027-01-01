@@ -38,6 +38,8 @@ pub struct UnwindOperator {
     current_list_idx: u64,
     /// Current list being unwound.
     current_list: Option<Items>,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 /// What an UNWIND's list column holds.
@@ -173,6 +175,7 @@ impl UnwindOperator {
             current_row: 0,
             current_list_idx: 0,
             current_list: None,
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -387,12 +390,11 @@ impl Operator for UnwindOperator {
                 if any {
                     types[element_col_idx] = LogicalType::Any;
                 }
-                let builder = if self.rows_per_chunk == RowsPerChunk::One {
-                    DataChunkBuilder::with_capacity(&types, 1)
-                } else {
-                    DataChunkBuilder::new(&types)
+                let rows = match self.rows_per_chunk {
+                    RowsPerChunk::One => 1,
+                    RowsPerChunk::Full => self.chunk_rows,
                 };
-                (builder, any)
+                (DataChunkBuilder::with_capacity(&types, rows), any)
             });
             self.push_row(builder, element);
             if self.rows_per_chunk == RowsPerChunk::One || builder.is_full() {

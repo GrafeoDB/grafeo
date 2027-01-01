@@ -6,11 +6,19 @@
 use super::selection::SelectionVector;
 use super::vector::ValueVector;
 use crate::index::ZoneMapEntry;
+use grafeo_common::testing::execution_chunk::chunk_rows;
 use grafeo_common::types::{LogicalType, Value};
 use grafeo_common::utils::hash::FxHashMap;
 
 /// Default chunk size (number of tuples).
 pub const DEFAULT_CHUNK_SIZE: usize = 2048;
+
+/// The rows an operator's chunks hold at most: [`DEFAULT_CHUNK_SIZE`], or what
+/// a test sets (`grafeo_common::testing::with_execution_chunk_size`).
+#[must_use]
+pub fn default_chunk_rows() -> usize {
+    chunk_rows(DEFAULT_CHUNK_SIZE)
+}
 
 /// Zone map hints for chunk-level predicate pruning.
 ///

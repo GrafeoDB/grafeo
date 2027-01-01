@@ -79,7 +79,7 @@ impl ScanOperator {
             cursor: IdCursor::default(),
             listed: false,
             exhausted: false,
-            chunk_capacity: 2048,
+            chunk_capacity: crate::execution::chunk::default_chunk_rows(),
             view,
             reads: None,
             memory: crate::execution::memory::capture().forced(),

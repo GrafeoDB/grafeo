@@ -31,6 +31,8 @@ pub struct ShuffleOperator {
     /// outside a budgeted statement. Read whole, it cannot spill: past the query memory limit or the
     /// memory limit it fails with `GRAFEO-S001`.
     memory: crate::execution::memory::OperatorMemory,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl ShuffleOperator {
@@ -46,6 +48,7 @@ impl ShuffleOperator {
             shuffled: false,
             position: 0,
             memory: crate::execution::memory::capture(),
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -145,7 +148,7 @@ impl Operator for ShuffleOperator {
         for chunk in &self.chunks {
             column_types.add(chunk);
         }
-        let mut builder = DataChunkBuilder::with_capacity(column_types.types(), 2048);
+        let mut builder = DataChunkBuilder::with_capacity(column_types.types(), self.chunk_rows);
         while self.position < self.rows.len() && !builder.is_full() {
             let (chunk_index, row) = self.rows[self.position];
             let source_chunk = &self.chunks[chunk_index];

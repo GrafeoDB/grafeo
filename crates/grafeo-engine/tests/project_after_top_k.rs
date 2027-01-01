@@ -15,10 +15,12 @@
 
 use std::collections::HashMap;
 
-use grafeo_common::types::Value;
+use grafeo_common::types::{PropertyKey, Value};
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::query::optimizer::{PlannerRule, PlannerRules};
 use grafeo_engine::session::Session;
+
+use crate::errors_past_a_limit::in_chunks_of;
 
 /// Twelve `:C` comments (two share a creation time, one has no content), five `:P` people, and
 /// replies from the first eight comments to people, with a weight.
@@ -288,7 +290,9 @@ fn a_key_that_is_not_returned_answers_as_without_the_rule() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The rows of a hand-made order: the newest three, by a key that no column gives.
+/// The rows of a hand-made order, by a key that no column gives, in chunks of one, two and three
+/// rows too: the items read after the sort are those of its rows, whichever chunk they came in.
+/// Without a limit `RETURN n` runs as a sort that projects what it kept.
 #[test]
 fn a_key_that_is_not_returned_keeps_the_first_rows_of_its_order() {
     let db = GrafeoDB::new_in_memory();
@@ -298,20 +302,39 @@ fn a_key_that_is_not_returned_keeps_the_first_rows_of_its_order() {
     )
     .unwrap();
     db.execute("INSERT (:Note {text: 'Jules'})").unwrap();
-    for language in ["gql", "cypher"] {
+    // The note without a time is last in GQL and first in Cypher.
+    for (language, newest_first) in [
+        ("gql", vec!["Mia", "Alix", "Butch", "Gus", "Jules"]),
+        ("cypher", vec!["Jules", "Mia", "Alix", "Butch", "Gus"]),
+    ] {
         for (rest, expected) in [
             ("ORDER BY n.at LIMIT 2", vec!["Gus", "Alix"]),
             ("ORDER BY n.at LIMIT 3", vec!["Gus", "Alix", "Butch"]),
             ("ORDER BY n.at, n.text DESC LIMIT 2", vec!["Gus", "Butch"]),
             ("ORDER BY n.at SKIP 1 LIMIT 2", vec!["Alix", "Butch"]),
             ("ORDER BY n.at SKIP 3 LIMIT 9", vec!["Mia", "Jules"]),
+            ("ORDER BY n.at SKIP 2", vec!["Butch", "Mia", "Jules"]),
+            ("ORDER BY n.at DESC", newest_first),
+            (
+                "ORDER BY n.at",
+                vec!["Gus", "Alix", "Butch", "Mia", "Jules"],
+            ),
         ] {
-            for item in ["n.text", "n.text AS t"] {
+            for item in ["n.text", "n.text AS t", "n"] {
                 let query = format!("MATCH (n:Note) RETURN {item} {rest}");
-                let result = db.execute_language(&query, language, None).unwrap();
-                let found: Vec<&str> =
-                    (result.rows().iter().map(|row| row[0].as_str().unwrap())).collect();
-                assert_eq!(found, expected, "{language} `{query}`");
+                for size in [None, Some(1), Some(2), Some(3)] {
+                    let result =
+                        in_chunks_of(size, || db.execute_language(&query, language, None)).unwrap();
+                    let found: Vec<&str> = (result.rows().iter().map(|row| match &row[0] {
+                        Value::Map(node) => node[&PropertyKey::new("text")].as_str().unwrap(),
+                        text => text.as_str().unwrap(),
+                    }))
+                    .collect();
+                    assert_eq!(
+                        found, expected,
+                        "{language} in chunks of {size:?} `{query}`"
+                    );
+                }
             }
         }
     }

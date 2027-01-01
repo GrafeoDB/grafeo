@@ -401,6 +401,10 @@ pub struct Planner {
     profiling: std::cell::Cell<bool>,
     /// Profile entries collected during planning (post-order).
     profile_entries: std::cell::RefCell<Vec<crate::query::profile::ProfileEntry>>,
+    /// The index the operator planned now reads, until its profile entry takes
+    /// it (see [`Self::note_index`]).
+    #[cfg(feature = "testing-physical-shape")]
+    index_read: std::cell::RefCell<Option<String>>,
     /// The store's edge type names, read once per plan when a pattern names
     /// a type (see [`stored_edge_types`](Self::stored_edge_types)).
     edge_type_names: std::cell::OnceCell<Vec<String>>,
@@ -507,6 +511,8 @@ impl Planner {
             chain_rows_first: std::cell::Cell::new(None),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
+            #[cfg(feature = "testing-physical-shape")]
+            index_read: std::cell::RefCell::default(),
             edge_type_names: std::cell::OnceCell::new(),
             created_edge_types: std::cell::RefCell::default(),
             recording: None,
@@ -598,6 +604,8 @@ impl Planner {
             chain_rows_first: std::cell::Cell::new(None),
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
+            #[cfg(feature = "testing-physical-shape")]
+            index_read: std::cell::RefCell::default(),
             edge_type_names: std::cell::OnceCell::new(),
             created_edge_types: std::cell::RefCell::default(),
             recording: None,
@@ -1345,6 +1353,8 @@ impl Planner {
         grafeo_common::work::count(grafeo_common::work::Work::PlanBuilt, 1);
         self.profiling.set(true);
         self.profile_entries.borrow_mut().clear();
+        #[cfg(feature = "testing-physical-shape")]
+        self.index_read.take();
         self.check_statement_scope();
         let warnings = self.warnings();
         warnings.raise_all(logical_plan.warnings);
@@ -1460,6 +1470,38 @@ impl Planner {
         planned
     }
 
+    /// Names the index on `property` of `labels` (none: of every label) that
+    /// the operator planned now reads: its profile entry, the next one kept,
+    /// carries the name into the plan's shape
+    /// ([`physical_shape`](crate::query::physical_shape)). Nothing in a build
+    /// without shapes.
+    #[cfg_attr(
+        not(feature = "testing-physical-shape"),
+        allow(clippy::unused_self, unused_variables)
+    )]
+    pub(super) fn note_index<L: AsRef<str>>(&self, labels: &[L], property: &str) {
+        #[cfg(feature = "testing-physical-shape")]
+        if self.profiling.get() {
+            let labels: Vec<&str> = labels.iter().map(AsRef::as_ref).collect();
+            let name = if labels.is_empty() {
+                property.to_string()
+            } else {
+                format!("{}:{property}", labels.join("|"))
+            };
+            self.index_read.replace(Some(name));
+        }
+    }
+
+    /// Adds a profile entry that keeps its line, with the index noted for it.
+    pub(super) fn push_kept_entry(&self, entry: crate::query::profile::ProfileEntry) {
+        #[cfg(feature = "testing-physical-shape")]
+        let entry = crate::query::profile::ProfileEntry {
+            index: self.index_read.take(),
+            ..entry
+        };
+        self.profile_entries.borrow_mut().push(entry);
+    }
+
     /// If profiling is enabled, a planned result as [`Self::profiled`].
     fn maybe_profile(
         &self,
@@ -1486,7 +1528,7 @@ impl Planner {
     fn profiled(&self, physical: Box<dyn Operator>, label: String) -> Box<dyn Operator> {
         let (entry, stats) =
             crate::query::profile::ProfileEntry::new(physical.profile_name(), label);
-        self.profile_entries.borrow_mut().push(entry);
+        self.push_kept_entry(entry);
         Box::new(grafeo_core::execution::ProfiledOperator::new(
             physical, stats,
         ))
@@ -1779,6 +1821,7 @@ impl Planner {
                 self.read_view(),
             )
         };
+        self.note_index(&[&scan.label], &scan.property);
         // The documents the query's view sees.
         let operator: Box<dyn Operator> = Box::new(operator.with_read_counter(self.read_counter()));
 
@@ -1851,6 +1894,9 @@ impl Planner {
             .or(index_metric)
             .unwrap_or(DistanceMetric::Cosine);
 
+        if index_metric == Some(metric) {
+            self.note_index(scan.label.as_slice(), &scan.property);
+        }
         // The store's vector_search routes HNSW when an index exists whose
         // metric matches `metric`, and brute-force scan otherwise. No handle
         // downcast; no Arc<dyn Any>.
@@ -1936,6 +1982,20 @@ struct StaticResultOperator {
     rows: Vec<Vec<Value>>,
     column_indices: Vec<usize>,
     row_index: usize,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
+}
+
+impl StaticResultOperator {
+    /// The columns `column_indices` of `rows`.
+    fn new(rows: Vec<Vec<Value>>, column_indices: Vec<usize>) -> Self {
+        Self {
+            rows,
+            column_indices,
+            row_index: 0,
+            chunk_rows: grafeo_common::testing::execution_chunk::chunk_rows(1024),
+        }
+    }
 }
 
 impl Operator for StaticResultOperator {
@@ -1947,7 +2007,7 @@ impl Operator for StaticResultOperator {
         }
 
         let remaining = self.rows.len() - self.row_index;
-        let chunk_rows = remaining.min(1024);
+        let chunk_rows = remaining.min(self.chunk_rows);
         let col_count = self.column_indices.len();
 
         let col_types: Vec<LogicalType> = vec![LogicalType::Any; col_count];
@@ -4387,11 +4447,7 @@ mod tests {
             vec![Value::Int64(1), Value::String("Vincent".into())],
             vec![Value::Int64(2), Value::String("Jules".into())],
         ];
-        let mut op = StaticResultOperator {
-            rows,
-            column_indices: vec![0, 1],
-            row_index: 0,
-        };
+        let mut op = StaticResultOperator::new(rows, vec![0, 1]);
         assert_eq!(op.name(), "StaticResult");
         let chunk = op.next().unwrap().expect("first chunk");
         assert_eq!(chunk.row_count(), 2);
@@ -4401,11 +4457,8 @@ mod tests {
         op.reset();
         assert!(op.next().unwrap().is_some());
         // into_any round trip.
-        let boxed: Box<dyn Operator> = Box::new(StaticResultOperator {
-            rows: vec![vec![Value::Null]],
-            column_indices: vec![0],
-            row_index: 0,
-        });
+        let boxed: Box<dyn Operator> =
+            Box::new(StaticResultOperator::new(vec![vec![Value::Null]], vec![0]));
         let _any = boxed.into_any();
     }
 

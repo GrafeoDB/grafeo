@@ -211,6 +211,22 @@ impl SessionInner {
         // EXPLAIN: return the logical plan tree without executing
         if optimized_plan.explain {
             use crate::query::processor::explain_result;
+            #[cfg(feature = "testing-physical-shape")]
+            if crate::query::physical_shape::wanted() {
+                // Planned to be dropped: its operators hold nothing.
+                let _memory = grafeo_core::execution::enter_operator_memory(
+                    grafeo_core::execution::StatementMemory::Unbudgeted,
+                );
+                let (view, _read) = match view {
+                    Some(view) => (view, None),
+                    None => self.rdf_view()?,
+                };
+                let planner = self
+                    .make_rdf_planner(self.query_deadline(), view, expands_copies)?
+                    .with_query_values(language == "graphql");
+                let (_, entries) = planner.plan_profiled(optimized_plan)?;
+                crate::query::physical_shape::record(&optimized_plan.root, entries)?;
+            }
             return Ok(explain_result(
                 optimized_plan,
                 crate::query::optimizer::PlannerRules::all(),

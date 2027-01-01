@@ -20,6 +20,8 @@ pub(crate) mod functions;
 pub(crate) mod group_variables;
 pub mod limits;
 pub mod optimizer;
+#[cfg(feature = "testing-physical-shape")]
+pub mod physical_shape;
 pub mod plan;
 pub mod planner;
 pub mod processor;

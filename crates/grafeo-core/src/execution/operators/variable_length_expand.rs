@@ -448,7 +448,7 @@ impl VariableLengthExpandOperator {
             edge_types: stored_types(edge_types),
             min_hops,
             max_hops: max_hops.max(min_hops), // Ensure max >= min
-            chunk_capacity: 2048,
+            chunk_capacity: crate::execution::chunk::default_chunk_rows(),
             view,
             reads: None,
             expansions: None,

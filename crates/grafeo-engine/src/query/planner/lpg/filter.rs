@@ -39,6 +39,7 @@ use grafeo_common::collections::GrafeoSet;
 use super::seek::LookupRead;
 use super::subquery::reads_outer_values;
 use grafeo_common::types::{NodeId, TemporalComparison};
+use grafeo_core::execution::chunk::default_chunk_rows;
 use grafeo_core::execution::operators::{KeyColumnChecks, KeyColumnIndexes, KeyColumnScanOperator};
 use grafeo_core::execution::operators::{Steps, find_through_label_indexes};
 use grafeo_core::graph::rowgroup::KeyColumnQuery;
@@ -1189,6 +1190,7 @@ impl super::Planner {
                     .is_none_or(|best| found.len() < best.len())
                 {
                     candidates = Some(found);
+                    self.note_index(read, property);
                 }
             }
         }
@@ -1357,7 +1359,7 @@ impl super::Planner {
     ) -> Result<Box<dyn Operator>> {
         let predicate = self.predicate_over(columns, predicate)?;
         Ok(Box::new(
-            NodeListOperator::new(nodes, 2048).with_predicate(predicate),
+            NodeListOperator::new(nodes, default_chunk_rows()).with_predicate(predicate),
         ))
     }
 
@@ -1462,7 +1464,7 @@ impl super::Planner {
                 self.record_absorbed_scan_entry("Filter", check);
             }
             let columns = vec![scan_variable];
-            let empty = Box::new(NodeListOperator::new(Vec::new(), 2048));
+            let empty = Box::new(NodeListOperator::new(Vec::new(), default_chunk_rows()));
             return Ok(Some((empty, columns)));
         }
 
@@ -1529,6 +1531,7 @@ impl super::Planner {
         for (check, _) in &checked.checks {
             self.record_absorbed_scan_entry("Filter", check);
         }
+        self.note_index(indexed, property);
 
         let columns = vec![scan_variable];
         // The lookup finds candidates: the checks and `IN` decide each, in the order the chain of
@@ -1640,7 +1643,7 @@ impl super::Planner {
         }
         let (entry, _stats) =
             crate::query::profile::ProfileEntry::new(op_name, replaced.display_label());
-        self.profile_entries.borrow_mut().push(entry);
+        self.push_kept_entry(entry);
     }
 
     /// [`FilterRoute::RangeIndex`] for a filter of range queries on properties.
@@ -1955,6 +1958,7 @@ impl super::Planner {
             .with_equal_across_kinds(kinds);
         let mut scan = self.key_column_operator(query, checks);
         if let Some(indexes) = indexes {
+            self.note_index(indexed, property);
             scan = scan.with_indexes(indexes);
         }
         Some(Box::new(scan))
@@ -2081,7 +2085,7 @@ impl super::Planner {
             Arc::clone(&self.store),
             property.to_string(),
             range,
-            2048,
+            default_chunk_rows(),
             self.read_view(),
         )
         .with_read_counter(self.read_counter());

@@ -5728,6 +5728,27 @@ impl SessionInner {
         }
     }
 
+    /// See the public session's method.
+    #[cfg(feature = "testing-physical-shape")]
+    pub(crate) fn physical_shape(
+        &self,
+        query: &str,
+        language: &str,
+        params: Option<std::collections::HashMap<String, Value>>,
+    ) -> Result<crate::query::physical_shape::PhysicalShape> {
+        crate::query::physical_shape::capture(|| {
+            self.execute_language(&format!("EXPLAIN {query}"), language, params)
+        })?
+        .ok_or_else(|| {
+            grafeo_common::utils::error::Error::from(
+                grafeo_common::utils::error::QueryError::semantic(
+                    "the statement was not planned, so it has no shape: a parameter has no \
+                     value, or the statement runs without a plan",
+                ),
+            )
+        })
+    }
+
     pub(crate) fn clear_plan_cache(&self) {
         self.query_cache.advance();
     }
@@ -7212,6 +7233,11 @@ impl SessionInner {
         let _memory = grafeo_core::execution::enter_operator_memory(
             grafeo_core::execution::StatementMemory::Unbudgeted,
         );
+        #[cfg(feature = "testing-physical-shape")]
+        if crate::query::physical_shape::wanted() {
+            let (_, entries) = planner.plan_profiled(plan)?;
+            return crate::query::physical_shape::record(&plan.root, entries);
+        }
         drop(planner.plan(plan)?);
         Ok(())
     }
@@ -8568,6 +8594,33 @@ impl Session {
         params: Option<std::collections::HashMap<String, Value>>,
     ) -> Result<QueryResult> {
         self.inner()?.execute_language(query, language, params)
+    }
+
+    /// The operators `query` would run, without running it (feature
+    /// `testing-physical-shape`, for tests of plan shapes). It is planned where
+    /// `EXPLAIN` plans it, so the shape leaves out:
+    ///
+    /// - a repeated call's own path: a statement the plan cache holds a recipe
+    ///   for runs the operators of the recipe, which this does not show;
+    /// - which operators run pushed: a GQL statement's sort, grouping,
+    ///   distinct, skip and limit become a push pipeline after planning, which
+    ///   `PROFILE` shows;
+    /// - an index that waits for its first use: a plan that never runs does not
+    ///   build it, and reads the scan instead.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `EXPLAIN query`, and an error for a statement that is not
+    /// planned: one with a parameter `params` gives no value, or one that runs
+    /// without a plan.
+    #[cfg(feature = "testing-physical-shape")]
+    pub fn physical_shape(
+        &self,
+        query: &str,
+        language: &str,
+        params: Option<std::collections::HashMap<String, Value>>,
+    ) -> Result<crate::query::physical_shape::PhysicalShape> {
+        self.inner()?.physical_shape(query, language, params)
     }
 
     /// Begins a new transaction. After `close()` it does nothing; it returns a `Result` from 0.7.0.

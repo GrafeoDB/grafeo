@@ -555,7 +555,8 @@ fn an_owned_stream_outside_a_transaction_reads_on_after_its_session_drops() {
 
 /// Which statements stream: a sort, a limit or a skip below a projection runs inside the stream's
 /// source, and one nothing hides is refused, as in 0.6.4. Streamed since #890 reads the RETURN's
-/// properties after the limit: `ORDER BY ... SKIP ... LIMIT`.
+/// properties after the limit: `ORDER BY ... SKIP ... LIMIT`. So do a sort with a limit and an
+/// aggregate without groups as the result, and a grouping below an expression.
 #[test]
 fn what_a_projection_covers_streams() {
     let db = GrafeoDB::new_in_memory();
@@ -566,6 +567,8 @@ fn what_a_projection_covers_streams() {
             .map(|i| vec![Value::from(format!("t{i}"))])
             .collect()
     };
+    let numbers =
+        |of: &[i64]| -> Vec<Vec<Value>> { of.iter().map(|i| vec![Value::Int64(*i)]).collect() };
     for (query, want) in [
         ("RETURN p.s AS s SKIP 5", text(6, 20)),
         ("WITH p LIMIT 5 RETURN p.s AS s", text(1, 5)),
@@ -588,6 +591,29 @@ fn what_a_projection_covers_streams() {
         ),
         ("RETURN p.s AS s ORDER BY p.k LIMIT 5", text(1, 5)),
         ("RETURN p.s AS s ORDER BY p.k SKIP 2 LIMIT 5", text(3, 7)),
+        ("RETURN p.k AS k ORDER BY k LIMIT 3", numbers(&[1, 2, 3])),
+        (
+            "WHERE p.k > 3 RETURN p.k AS k ORDER BY k DESC LIMIT 2",
+            numbers(&[20, 19]),
+        ),
+        ("RETURN count(*) AS c", numbers(&[20])),
+        ("WHERE p.k > 3 RETURN count(*) AS c", numbers(&[17])),
+        ("RETURN sum(p.k) AS c", numbers(&[210])),
+        ("RETURN min(p.k) AS c", numbers(&[1])),
+        ("RETURN count(DISTINCT p.k % 7) AS c", numbers(&[7])),
+        (
+            "WHERE p.k < 4 RETURN collect(p.k) AS c",
+            vec![vec![Value::List([1, 2, 3].map(Value::Int64).into())]],
+        ),
+        ("WITH count(*) AS c WHERE c > 1 RETURN c", numbers(&[20])),
+        (
+            "WITH p.k % 2 AS g, count(*) AS c RETURN g + c AS x",
+            numbers(&[11, 10]),
+        ),
+        (
+            "WHERE p.k < 4 WITH p.k AS k ORDER BY k DESC RETURN k + 1 AS x",
+            numbers(&[4, 3, 2]),
+        ),
     ] {
         let query = format!("MATCH (p:P) {query}");
         let streamed = db
@@ -610,6 +636,10 @@ fn what_a_projection_covers_streams() {
         "RETURN p.s AS s ORDER BY p.k SKIP 2",
         "WITH DISTINCT p.s AS s RETURN s",
         "RETURN DISTINCT p.s AS s",
+        "RETURN p.k AS k ORDER BY k SKIP 2 LIMIT 5",
+        "RETURN p.k % 2 AS g, count(*) AS c",
+        "RETURN p.k % 2 AS g, count(*) AS c ORDER BY g",
+        "RETURN p.k AS k UNION MATCH (p:P) RETURN p.k AS k",
     ] {
         let Err(refused) = db.execute_streaming(&format!("MATCH (p:P) {query}")) else {
             panic!("{query}: streamed");

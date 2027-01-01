@@ -39,10 +39,6 @@ use grafeo_core::execution::{
 use super::term_ids::{QueryTermIds, id_of};
 use super::terms;
 
-/// The rows a merged run hands out at a time: an output chunk's.
-#[cfg(feature = "spill")]
-const MERGE_BATCH_ROWS: usize = 2048;
-
 /// One ORDER BY key: the column of its terms, its direction, and where
 /// unbound goes.
 #[derive(Debug, Clone, Copy)]
@@ -238,6 +234,8 @@ pub(super) struct RdfSortOperator {
     /// what the merge's memory counts under.
     #[cfg(feature = "spill")]
     spill: Option<OperatorMemoryContext>,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl RdfSortOperator {
@@ -263,6 +261,7 @@ impl RdfSortOperator {
             #[cfg(feature = "spill")]
             spill: grafeo_core::execution::memory::current()
                 .filter(|ctx| ctx.spill_manager().is_some()),
+            chunk_rows: grafeo_core::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -356,7 +355,7 @@ impl RdfSortOperator {
         drop(chunks);
         drop(rows);
         self.memory.release();
-        let merge = runs.merge(OperatorMemory::new(ctx.clone()), MERGE_BATCH_ROWS)?;
+        let merge = runs.merge(OperatorMemory::new(ctx.clone()), self.chunk_rows)?;
         Ok(Sorted::Merged {
             merge: Box::new(merge),
             left,
@@ -574,7 +573,7 @@ impl Operator for RdfSortOperator {
         if self.position >= sorted.len() {
             return Ok(None);
         }
-        let mut builder = DataChunkBuilder::with_capacity(&self.output_types, 2048);
+        let mut builder = DataChunkBuilder::with_capacity(&self.output_types, self.chunk_rows);
         while self.position < sorted.len() && !builder.is_full() {
             match sorted {
                 Sorted::Chunks { chunks, rows } => {

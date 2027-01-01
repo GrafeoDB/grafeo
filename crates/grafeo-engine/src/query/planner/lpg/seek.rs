@@ -720,6 +720,15 @@ impl super::Planner {
                 Vec::new(),
             ),
         };
+        let bound = columns.contains(&scan.variable);
+        let index_labels = match &seek.key {
+            SeekKey::Property(property) if !bound => {
+                let labels = labels.to_read(self.store.as_ref(), property);
+                self.note_index(&labels, property);
+                labels
+            }
+            _ => Vec::new(),
+        };
         // PROFILE entries for the scan and the checks the seek absorbs, in
         // the order the plan's tree lists them (children first).
         self.record_kept_entry("NodeSeek", operator);
@@ -752,7 +761,7 @@ impl super::Planner {
                 .with_session_context(self.session_context.clone()))
             };
 
-        if columns.contains(&scan.variable) {
+        if bound {
             // The input binds the variable already (a correlated subquery):
             // no lookup, the filter checks the bound node, labels included.
             let label = scan.label.as_ref().map(|label| {
@@ -779,10 +788,6 @@ impl super::Planner {
                 .chain(std::iter::once(&filter.predicate)),
             |conjunct| std::ptr::eq(conjunct, seek.conjunct),
         );
-        let index_labels = match &seek.key {
-            SeekKey::Property(property) => labels.to_read(self.store.as_ref(), property),
-            SeekKey::Id => Vec::new(),
-        };
         let mut rows = NodeSeekOperator::new(
             Arc::clone(&store),
             input,

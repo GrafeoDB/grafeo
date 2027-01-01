@@ -19,9 +19,6 @@ use crate::execution::DataChunk;
 use crate::graph::traits::{CommonEdge, EdgeTypeFilter, FilteredHop};
 use crate::graph::{Direction, GraphStore};
 
-/// The most rows a chunk of the operator holds.
-const CHUNK_ROWS: usize = 2048;
-
 /// One side of the intersection.
 pub struct IntersectSide {
     /// The input column of the bound node the side reads the list of.
@@ -49,6 +46,8 @@ pub struct IntersectExpandOperator {
     current_row: usize,
     common: Vec<CommonEdge>,
     next_common: usize,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl IntersectExpandOperator {
@@ -79,6 +78,7 @@ impl IntersectExpandOperator {
             current_row: 0,
             common: Vec::new(),
             next_common: 0,
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -169,7 +169,7 @@ impl Operator for IntersectExpandOperator {
         let mut output: Option<DataChunk> = None;
         let mut count = 0;
         let mut columns = 0;
-        while count < CHUNK_ROWS {
+        while count < self.chunk_rows {
             if self.next_common >= self.common.len() {
                 if !self.next_row()? {
                     break;
@@ -192,7 +192,7 @@ impl Operator for IntersectExpandOperator {
                     LogicalType::Edge,
                     LogicalType::Node,
                 ]);
-                DataChunk::with_capacity(&schema, CHUNK_ROWS)
+                DataChunk::with_capacity(&schema, self.chunk_rows)
             });
             for index in 0..columns {
                 if let (Some(from), Some(to)) = (input.column(index), chunk.column_mut(index)) {

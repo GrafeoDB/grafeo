@@ -1585,14 +1585,19 @@ fn an_epoch_datetime_whose_local_time_is_held_keeps_its_offset() {
     for (map, local) in [
         (
             format!("epochMillis: {last_millis}, timezone: '-02:00'"),
-            (294_247, 2),
+            (294_247, 2, last_millis, -7_200),
         ),
-        ("epochMillis: 0, timezone: '+02:00'".to_string(), (1970, 2)),
+        (
+            "epochMillis: 0, timezone: '+02:00'".to_string(),
+            (1970, 2, 0, 7_200),
+        ),
     ] {
-        let query = format!("WITH datetime({{{map}}}) AS d RETURN d.year, d.hour");
+        let query = format!(
+            "WITH datetime({{{map}}}) AS d RETURN d.year, d.hour, d.epochMillis, d.offsetSeconds"
+        );
         assert_eq!(
             cypher(&session, &query),
-            [vec![int(local.0), int(local.1)]],
+            [vec![int(local.0), int(local.1), int(local.2), int(local.3)]],
             "{query}"
         );
     }

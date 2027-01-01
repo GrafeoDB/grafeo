@@ -8,7 +8,9 @@
 //! The rule that keeps this free of deadlocks: every blocking lock (the
 //! database lock, a transaction's session) is taken inside the closure,
 //! Python arguments are converted before it and errors become Python
-//! exceptions after it. No lock is held while the GIL is taken again.
+//! exceptions after it. No lock is held while the GIL is taken again. A
+//! cheap call takes the database lock with the GIL held, but gives the GIL
+//! up when it has to wait for it (`SharedDb::read`).
 
 use pyo3::prelude::*;
 

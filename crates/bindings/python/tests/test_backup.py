@@ -121,13 +121,16 @@ def test_a_full_backup_during_concurrent_writers_holds_whole_transactions(tmp_pa
     threads = [threading.Thread(target=write, args=(writer,)) for writer in range(WRITERS)]
     for thread in threads:
         thread.start()
-    for event in started:
-        assert event.wait(timeout=60)
-    before = list(counts)
-    db.backup_full(backups)
-    stop.set()
-    for thread in threads:
-        thread.join()
+    # A failure here must still stop the writers: they would write on, and Python waits for them.
+    try:
+        for event in started:
+            assert event.wait(timeout=60)
+        before = list(counts)
+        db.backup_full(backups)
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
     assert errors == []
     total = list(counts)
 

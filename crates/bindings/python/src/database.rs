@@ -329,12 +329,28 @@ impl SharedDb {
     }
 
     /// The open database; `GRAFEO-T007` once closed.
+    ///
+    /// A caller that has to wait for `compact()` waits with the GIL released: `compact()` waits
+    /// for the calls before it, and one of them can need the GIL to finish. So no caller may
+    /// hold another lock here.
     pub(crate) fn read(&self) -> Result<parking_lot::RwLockReadGuard<'_, GrafeoDB>, PyGrafeoError> {
-        let db = self.0.read();
+        let db = loop {
+            if let Some(db) = self.0.try_read() {
+                break db;
+            }
+            self.wait_to_read();
+        };
         if db.is_closed() {
             return Err(closed_error());
         }
         Ok(db)
+    }
+
+    /// Waits until the lock can be read, with the GIL released. A guard cannot leave `detach`,
+    /// so [`read`](Self::read) takes the lock again.
+    #[cold]
+    fn wait_to_read(&self) {
+        Python::attach(|py| py.detach(|| drop(self.0.read())));
     }
 
     /// The open database, alone (no statement runs beside it); `GRAFEO-T007` once closed.

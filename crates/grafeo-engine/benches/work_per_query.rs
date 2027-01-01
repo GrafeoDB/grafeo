@@ -522,15 +522,17 @@ mod counted {
     }
 
     /// 100 `V`, each with an `E` to five others, so the walks of a repeated pattern meet each edge
-    /// many times.
+    /// many times. `seen` is loaded, so the statement that sets it replaces a value in both states.
     fn steps() -> Graph {
-        vertices_and_edges(
+        let mut graph = vertices_and_edges(
             "steps",
-            (0..100).map(|i: u32| i.to_string()).collect(),
+            (0..100).map(|i: u32| format!("{i},0")).collect(),
             (0..500)
-                .map(|i: u32| format!("{},{}", i / 5, (i + 1) % 100))
+                .map(|i: u32| format!("{},{}", i / 5, (i / 5 + 1 + i % 5) % 100))
                 .collect(),
-        )
+        );
+        graph.nodes[0].columns = &[("id", ColumnKind::Int64), ("seen", ColumnKind::Int64)];
+        graph
     }
 
     /// A graph whose texts are read from a reopened file: each name once, 100 cities, and 50

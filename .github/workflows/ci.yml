@@ -1189,11 +1189,13 @@ jobs:
           uv pip install --system dist/*.whl
           uv pip install --system pytest pytest-asyncio networkx numpy scipy solvor pandas pyarrow polars tzdata
 
+      # A test that hangs prints the stack of every thread after 5 minutes.
       - name: Run Python tests
+        timeout-minutes: 15
         env:
           # The wheel above has the release features: check every language is in.
           GRAFEO_RELEASE_BUILD: "1"
-        run: pytest crates/bindings/python/tests/ -v --ignore=crates/bindings/python/tests/benchmark_phases.py
+        run: pytest crates/bindings/python/tests/ -v -o faulthandler_timeout=300 --ignore=crates/bindings/python/tests/benchmark_phases.py
 
       # The docs' Python and query examples run against the wheel built above.
       - name: Test the docs example checker
@@ -1269,8 +1271,10 @@ jobs:
         if: matrix.profile == 'rdf'
         run: python -c "import grafeo; assert 'shacl' in grafeo.features(), grafeo.features()"
 
+      # A test that hangs prints the stack of every thread after 5 minutes.
       - name: Run Python tests
-        run: pytest crates/bindings/python/tests/ -v --ignore=crates/bindings/python/tests/benchmark_phases.py
+        timeout-minutes: 15
+        run: pytest crates/bindings/python/tests/ -v -o faulthandler_timeout=300 --ignore=crates/bindings/python/tests/benchmark_phases.py
 
   # The demo dataset (datasets/) and its packages (@grafeo-db/datasets, grafeo-datasets):
   # the derived files match the source, the tools and the staged npm package pass their

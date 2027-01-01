@@ -762,9 +762,12 @@ pub enum DataModificationStatement {
     Set(SetStatement),
 }
 
-/// An INSERT statement.
+/// An INSERT statement, or a CREATE in its place.
 #[derive(Debug, Clone)]
 pub struct InsertStatement {
+    /// The word its errors name: `INSERT` or `CREATE`, as it was written, or `MERGE` for what a
+    /// MERGE inserts.
+    pub keyword: &'static str,
     /// Patterns to insert.
     pub patterns: Vec<Pattern>,
     /// Source span.

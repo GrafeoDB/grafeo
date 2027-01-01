@@ -554,8 +554,9 @@ impl ValueVector {
         }
     }
 
-    /// The values of a column of mixed or nested types; `None` for a column of
-    /// one plain type.
+    /// The values of a column that stores them as [`Value`]s, also when they
+    /// happen to have one type; `None` for a column with storage of its own
+    /// type.
     #[must_use]
     pub(crate) fn as_value_slice(&self) -> Option<&[Value]> {
         match &self.data {

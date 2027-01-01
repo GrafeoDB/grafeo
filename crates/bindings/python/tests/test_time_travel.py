@@ -7,6 +7,8 @@ ago); a bare number is never a time, and a naive datetime is refused.
 """
 
 import datetime
+import subprocess
+import sys
 import time
 
 import grafeo
@@ -145,6 +147,74 @@ def test_a_closed_view_raises(db):
     with pytest.raises(ValueError, match="closed"):
         view.execute("MATCH (n) RETURN n")
     assert "closed" in repr(view)
+
+
+# Two threads on one view: a query, and the call named by argv[1] while it runs. A hang ends
+# after 60 s: the child prints what each thread was doing, and exits with an error. The thread
+# keeps the GIL from `started` until the query gives it up, so the call comes during the query
+# (or, on a busy machine, just before or after it: the test then passes without the overlap).
+BESIDE_A_QUERY = """
+import faulthandler, sys, threading
+from grafeo import GrafeoDB
+
+faulthandler.dump_traceback_later(60, exit=True)
+sys.setswitchinterval(1000)
+db = GrafeoDB(history_retention="forever")
+alix = db.create_node(["Person"], {"name": "Alix"}).id
+view = db.as_of(db.current_epoch())
+epoch = view.epoch
+calls = {
+    "get_node": (lambda: view.get_node(alix).properties()["name"], "Alix"),
+    "get_edge": (lambda: view.get_edge(0), None),
+    "get_node_property": (lambda: view.get_node_property(alix, "name"), "Alix"),
+    "execute": (lambda: view.execute("MATCH (p:Person) RETURN p.name").scalar(), "Alix"),
+    "repr": (lambda: repr(view), f"AsOfView(epoch={epoch})"),
+    "close": (view.close, None),
+}
+counts = []
+started = threading.Event()
+
+
+def query():
+    started.set()
+    try:
+        rows = view.execute(
+            "UNWIND range(1, 2000) AS a UNWIND range(1, 2000) AS b RETURN count(*)"
+        )
+        counts.append(rows.scalar())
+    except ValueError as error:
+        counts.append(str(error))
+
+
+thread = threading.Thread(target=query)
+thread.start()
+started.wait()
+call, expected = calls[sys.argv[1]]
+assert call() == expected
+thread.join()
+closed_first = sys.argv[1] == "close" and "the AsOfView is closed" in str(counts)
+assert counts == [4_000_000] or closed_first, counts
+
+view.close()
+assert repr(view) == f"AsOfView(epoch={epoch}, closed)"
+for name in ("get_node", "get_edge", "get_node_property", "execute"):
+    try:
+        calls[name][0]()
+    except ValueError as error:
+        assert "the AsOfView is closed" in str(error)
+    else:
+        raise AssertionError(f"{name} reads a closed view")
+"""
+
+
+@pytest.mark.parametrize(
+    "call", ["get_node", "get_edge", "get_node_property", "execute", "repr", "close"]
+)
+def test_a_call_beside_a_query_on_the_same_view_ends(call):
+    child = subprocess.run(
+        [sys.executable, "-c", BESIDE_A_QUERY, call], capture_output=True, text=True
+    )
+    assert child.returncode == 0, child.stderr
 
 
 @pytest.mark.parametrize("retention", ["off", "forever", "FOREVER", datetime.timedelta(hours=1)])

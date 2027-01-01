@@ -536,6 +536,79 @@ fn a_write_refuses_a_where_inside_its_pattern() {
     }
 }
 
+/// Asserts that GQL refuses an `INSERT` of `pattern` with `message`, and a `CREATE` of it with the
+/// same message about the `CREATE`, wherever the clause stands.
+fn assert_the_error_names_the_statement(pattern: &str, message: &str) {
+    for word in ["INSERT", "CREATE"] {
+        let message = message.replace("INSERT", word);
+        for statement in [
+            format!("{word} {pattern}"),
+            format!("{word} {pattern} RETURN 1 AS x"),
+            format!("MATCH (o:O) {word} {pattern}"),
+            format!("MATCH (o:O) CALL (o) {{ {word} {pattern} }} RETURN o.k"),
+        ] {
+            let (_db, session) = fresh();
+            run_all(&session, &["INSERT (:O {k: 1})"]);
+
+            let error = session.execute(&statement).expect_err(&statement);
+
+            assert!(error.to_string().contains(&message), "{statement}: {error}");
+            assert_eq!(nodes(&session), ["1:O"], "{statement}");
+        }
+    }
+}
+
+#[test]
+fn the_error_for_a_where_names_the_statement() {
+    for pattern in [
+        "(:P WHERE true)",
+        "(:P)-[:R]->(n:P WHERE n.k > 1)",
+        "(:P)-[r:R WHERE r.w > 1]->(:P)",
+    ] {
+        assert_the_error_names_the_statement(
+            pattern,
+            "INSERT takes labels and properties on its nodes and edges, not a WHERE: put the \
+             condition in a WHERE before the INSERT",
+        );
+    }
+}
+
+#[test]
+fn the_error_for_a_quantifier_names_the_statement() {
+    assert_the_error_names_the_statement(
+        "(:P)-[:R]->{2}(:P)",
+        "INSERT makes one edge for each it names, without a quantifier such as `{2}`, `+`, `*` or \
+         `?`",
+    );
+}
+
+#[test]
+fn the_error_for_a_label_expression_names_the_statement() {
+    for pattern in ["(:A|B)", "(:A)-[:R]->(:!B)"] {
+        assert_the_error_names_the_statement(
+            pattern,
+            "INSERT gives a node the labels it names, as `:A&B` or `IS A&B`: `|`, `!`, `%` and \
+             parentheses name no labels to give",
+        );
+    }
+}
+
+#[test]
+fn the_error_for_labels_on_a_bound_variable_names_the_statement() {
+    assert_the_error_names_the_statement(
+        "(n:A), (n:B)-[:R]->(:C)",
+        "INSERT cannot add labels or properties to the bound variable 'n': use SET",
+    );
+}
+
+#[test]
+fn the_error_for_a_quantified_part_names_the_statement() {
+    assert_the_error_names_the_statement(
+        "((:P)-[:R]->(:P)){2}",
+        "INSERT does not support quantified or union patterns",
+    );
+}
+
 /// So it is in Cypher, where the parser takes a condition on a relationship only: `CREATE` made
 /// the relationship whatever it said.
 #[test]

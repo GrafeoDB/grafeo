@@ -215,6 +215,11 @@ fn the_graph_of_one_statement_is_not_the_graph_of_another_threads_statement() {
         (0, 1),
         "`:A` in `g` and `:B` in the default graph"
     );
+    let in_g = db
+        .session()
+        .execute("USE GRAPH g MATCH (a:A) RETURN count(a) AS c")
+        .unwrap();
+    assert_eq!(in_g.rows(), [[Value::Int64(100)]], "`:A` in `g`");
 }
 
 /// `execute_at_epoch` holds for its own statement: a read on another thread reads the present.
@@ -232,8 +237,10 @@ fn the_epoch_of_one_statement_is_not_the_epoch_of_another_threads_statement() {
     let stop = Arc::clone(&done);
     let reader = thread::spawn(move || {
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-            past.execute_at_epoch("MATCH (n:B) RETURN count(n) AS c", before)
+            let then = past
+                .execute_at_epoch("MATCH (n:B) RETURN count(n) AS c", before)
                 .unwrap();
+            assert_eq!(then.rows(), [[Value::Int64(0)]], "the past");
         }
     });
     let counts: std::collections::BTreeSet<i64> = (0..2000).map(|_| count(&session, "B")).collect();
@@ -530,9 +537,6 @@ fn a_procedure_uses_its_session_while_another_thread_closes_the_database() {
         });
         let result = session.execute("CALL myapp.again() YIELD c RETURN c");
         close.join().unwrap().unwrap();
-        println!(
-            "the call: {:?}",
-            result.map(|result| result.rows().to_vec())
-        );
+        assert_eq!(result.unwrap().rows(), [[Value::Int64(2)]], "the call");
     });
 }

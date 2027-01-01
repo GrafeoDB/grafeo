@@ -364,6 +364,27 @@ tests:
     expect:
       error: "use SET"
 
+  # GQL takes a CREATE for an INSERT, and its errors say CREATE.
+  - name: create_with_a_where_in_its_pattern_names_create
+    query: "CREATE (:A WHERE true)"
+    expect:
+      error: "CREATE takes labels and properties on its nodes and edges, not a WHERE"
+
+  - name: create_with_a_quantifier_names_create
+    query: "CREATE (:A)-[:T]->{2}(:B)"
+    expect:
+      error: "CREATE makes one edge for each it names"
+
+  - name: create_with_alternative_labels_names_create
+    query: "CREATE (:A|B)"
+    expect:
+      error: "CREATE gives a node the labels it names"
+
+  - name: create_cannot_relabel_a_variable_it_created
+    query: "CREATE (n:E {id: 5}), (n:F)-[:T]->(:G {id: 6})"
+    expect:
+      error: "CREATE cannot add labels or properties to the bound variable 'n'"
+
   - name: insert_after_merge_uses_the_merged_node
     statements:
       - "INSERT (:A {id: 1})"

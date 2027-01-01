@@ -104,7 +104,7 @@ def test_an_aborted_increment_is_not_counted():
 
 def increment(db):
     """Reads the counter and writes it plus one in a transaction, retried on a conflict."""
-    while True:
+    for _ in range(1_000):
         tx = db.begin_transaction()
         try:
             n = read_counter(tx)
@@ -117,6 +117,7 @@ def increment(db):
             if tx.is_active:
                 with contextlib.suppress(GrafeoError):
                     tx.rollback()
+    raise TimeoutError("1,000 attempts in a row met a conflict")
 
 
 STEP_TIMEOUT = 10.0  # seconds a thread waits for a step of the other one

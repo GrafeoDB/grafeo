@@ -924,7 +924,6 @@ jobs:
     name: Discord Release Notification
     runs-on: ubuntu-latest
     needs: [publish-crates, publish-npm, publish-wasm, publish-nuget, publish-pub-dev, publish-cli]
-    if: always() && needs.publish-crates.result == 'success'
     steps:
       - uses: actions/checkout@v7
 

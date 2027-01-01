@@ -68,7 +68,7 @@ MATCH (p:Person {name: 'Alix'})
 SET p += {city: 'NYC', active: true}
 ```
 
-A `SET` runs one row at a time. A value reads what earlier rows wrote through a variable that the same `SET` writes, so `SET p.n = p.n + x` adds up over the rows. Through any other variable it reads the graph as it was before the `SET` (since 0.6.5): `MATCH (a:P)-[:R]->(b:P) SET a.k = b.k + 1` gives each `a` the old `k` of its `b`, in any order of the rows. If the `SET` writes both variables (`SET a.k = b.k + 1, b.seen = true`), read the value first: `WITH a, b, b.k + 1 AS v SET a.k = v, b.seen = true`.
+A `SET` runs one row at a time. A value reads what earlier rows wrote through a variable that the same `SET` writes, so `SET p.n = p.n + x` adds up over the rows (where `p.n` may have no value yet, write `SET p.n = coalesce(p.n, 0) + x`, as null plus `x` is null). Through any other variable it reads the graph as it was before the `SET` (since 0.6.5): `MATCH (a:P)-[:R]->(b:P) SET a.k = b.k + 1` gives each `a` the old `k` of its `b`, in any order of the rows. If the `SET` writes both variables (`SET a.k = b.k + 1, b.seen = true`), read the value first: `WITH a, b, b.k + 1 AS v SET a.k = v, b.seen = true`.
 
 A property holds a value, never a node, a relationship or a path, nor a list or a map with one in it. Writing one (`SET p.friend = q`, `CREATE (:Team {members: collect(q)})`) raises an invalid value type error (`22G12`), and the statement writes nothing. Create a relationship to point at a node, or store ids:
 

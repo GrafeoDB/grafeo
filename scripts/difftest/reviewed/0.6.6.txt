@@ -1,0 +1,26 @@
+# Reviewed differences between 0.6.5 and 0.6.6: case key, fingerprint of the reviewed result, why it changed.
+KA1|gql bad5d44068 A plain `-` between two node patterns matches an edge of any type and direction (GQL abbreviated edge pattern, ISO/IEC 39075 16.7); 0.6.5 refused it with a syntax error.
+KA2|gql ceb8a334af As KA1 with the second node unlabelled, so more edges match.
+KA3|sql bad5d44068 As KA1 inside GRAPH_TABLE (SQL:2023); 0.6.5 refused the abbreviated edge there too.
+KB1|cypher 15e727a51f With a leading minus a hexadecimal literal may reach the smallest 64-bit integer -9223372036854775808; 0.6.5 checked the magnitude against the positive maximum and rejected it.
+KB2|cypher 15e727a51f As KB1 for the octal form of the same value.
+KC2|cypher 0197c21812 DETACH DELETE accepts any expression that yields a node or an edge, here a list element (openCypher); 0.6.5 allowed only a bare variable and refused it.
+KC3|cypher 5d966be177 KC2 now deletes one of the three Del nodes, so two remain; 0.6.5 deleted nothing and all three remained.
+KD1|cypher 290414fe3c Normalized betweenness divides by the count of ordered vertex pairs that exclude the node; the corrected denominator is twice 0.6.5's, so every score halves (standard normalization).
+KD1|gql 290414fe3c As KD1 in GQL.
+NV1|gql 85cdbca8db A float compared with a decimal compares exact values; the float rounds to 2^60 and so does not equal the decimal 1152921504606847000, giving false; 0.6.5's `Decimal::cmp_f64` read the float by its shortest text 1152921504606847000 and compared that with the decimal, which agree, so it returned true.
+NV2|gql 46f21225b4 As NV1: the float's exact value lies below the decimal, so `<` holds; 0.6.5 returned false.
+NV3|gql 85cdbca8db As NV1 with the operands swapped; equality is symmetric and still false.
+NV4|gql 160b12822c Converting the float to decimal keeps its exact value 2^60, which equals the decimal 1152921504606846976, giving true; 0.6.5's `toDecimal` converted the float to the shortest text's value, 1152921504606847000, not the exact 2^60, so it did not equal 1152921504606846976 and returned false.
+NT1|sparql ee6980e2df A SPARQL property path may begin with `a` (rdf:type), so `a/rdfs:subClassOf*` finds a node's type and that type's superclasses; 0.6.5 refused a path that starts with `a` with a syntax error.
+NT2|sparql 61473c6338 A blank-node bracket binds a fresh node, so the OPTIONAL's `[ :s ?x ]` is independent of the `[ :q ?o ]` before it and `?x` binds where `:r` matches (two rows, `?x` = 2 for the first). 0.6.5 gave the two brackets one variable, so the OPTIONAL matched nothing and `?x` stayed unbound.
+NW2|sparql ad0c086e02 Reading back the two blank nodes inserted in NW1 (`?s :p ?o . ?o :name ?n`) gives two names, one per subject; 0.6.5 wrote one node for both brackets, with both names, so each subject read both.
+NW4|sparql cf1677417b A blank node in a DELETE is refused now (use a variable): `DELETE WHERE { ?s :p [] }` errors. 0.6.5 accepted it and deleted nothing, reporting success.
+NW6|sparql cf1677417b As NW4 with the blank node as the subject, `DELETE WHERE { [ ] :p ?o }`, refused now. 0.6.5 accepted it and deleted every `:p` triple, which NW7 reads back.
+NW7|sparql bf3834776a After NW6 the new build has refused both deletes, so all five `:p` triples remain; 0.6.5 deleted every match in NW6 and left none.
+NX1|gremlin 6d633db849 Gremlin `values('name', 'age')` over several vertices returns each vertex's properties in turn; 0.6.5 returned all the names first and then all the ages.
+NX2|gql 3b8820add6 ORDER BY compares the three numbers by exact value: the float 2^60, then the integer 2^60 + 1, then the decimal. 0.6.5 read the float as equal to the decimal and below the integer, so it kept the decimal first.
+PP2|cypher 0197c21812 A parenthesised property reference is a valid SET target (openCypher); 0.6.5 rejected the parentheses with a syntax error.
+PP3|cypher e7968f221b The parenthesised SET of PP2 took effect, so the name reads back as the new value.
+PP4|cypher 0197c21812 As PP2 for REMOVE of a parenthesised property.
+PP5|cypher 59c802c280 The parenthesised REMOVE of PP4 took effect, so the property reads back as null.

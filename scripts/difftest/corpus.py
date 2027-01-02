@@ -453,6 +453,33 @@ def rdf_complex_paths(grafeo):
     return db
 
 
+def rdf_classes(grafeo):
+    """A type assertion and a subclass chain, for a SPARQL path that starts with `a`."""
+    db = grafeo.GrafeoDB()
+    db.execute_sparql(
+        "PREFIX ex: <http://ex.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> "
+        "INSERT DATA { ex:rex a ex:Dog . ex:Dog rdfs:subClassOf ex:Animal . "
+        "ex:Animal rdfs:subClassOf ex:Thing }"
+    )
+    return db
+
+
+def rdf_blank(grafeo):
+    """Subjects linked by IRIs to a `:q` node and (for the first) a `:r`/`:s` node, so a
+    blank-node bracket in a WHERE and in an OPTIONAL is tested by the pattern alone;
+    0.6.5 gave the two brackets one variable, so the OPTIONAL matched nothing."""
+    db = grafeo.GrafeoDB()
+    db.execute_sparql(
+        "PREFIX : <urn:> INSERT DATA { :a :p :n1 ; :r :n2 . :n1 :q 1 . :n2 :s 2 . :b :p :n3 . :n3 :q 3 }"
+    )
+    return db
+
+
+def rdf_blank_writes(grafeo):
+    """An empty RDF database for the blank-node SPARQL write cases (section NW, corpus order)."""
+    return grafeo.GrafeoDB()
+
+
 WRITE_FIXTURES = {
     "rdf_graphs_writes": {"DZ"},
     "writes": {
@@ -506,6 +533,8 @@ WRITE_FIXTURES = {
     "graph_replace": {"EQ"},
     # Writes of a node, an edge or a path to a property (0.6.3 stored ids)
     "element_writes": {"FS"},
+    # Blank-node brackets in SPARQL writes, deletes refused now (corpus order)
+    "rdf_blank_writes": {"NW"},
     # Writes that break or follow a changed graph type
     "altered_type": {"HT"},
 }
@@ -873,6 +902,9 @@ FIXTURES = {
     "string_id_square": string_id_square,
     "graph_replace": empty,
     "element_writes": social,
+    "rdf_classes": rdf_classes,
+    "rdf_blank": rdf_blank,
+    "rdf_blank_writes": rdf_blank_writes,
 }
 
 CASES: list[Case] = []
@@ -5347,5 +5379,72 @@ for number, languages in (("1", GQL), ("2", CYPHER)):
     case(f"IA8{number}", f"CREATE INDEX note{number} FOR (n:Note{number}) ON (n.body) USING TEXT", GQL, "writes")
     case(f"IA9{number}", f"MATCH (n:Note{number}) SET n.score = text_score(n.body, 'lisbon'), n.body = 'porto'", languages, "writes")
     case(f"IA10{number}", f"MATCH (n:Note{number}) RETURN count(DISTINCT n.score) AS scores", languages, "writes")
+
+# NV: numbers compare by value across kinds (#907). A whole float from 2^53 up takes its exact
+#     value, so it is not equal to a decimal that only looks near it. On 0.6.5 Decimal::cmp_f64 read
+#     the float by its shortest text (here 1152921504606847000) and compared that with the decimal,
+#     so NV1 was true (the texts agree) and NV4's toDecimal gave that text, not 2^60. NV5 and NV6
+#     are right on 0.6.5 (int neighbour, a tenth)
+case("NV1", "RETURN 1.152921504606846976e18 = 1152921504606847000M AS eq", GQL, "empty")
+case("NV2", "RETURN 1.152921504606846976e18 < 1152921504606847000M AS lt", GQL, "empty")
+case("NV3", "RETURN 1152921504606847000M = 1.152921504606846976e18 AS eq", GQL, "empty")
+case("NV4", "RETURN toDecimal(1.152921504606846976e18) = 1152921504606846976M AS eq", GQL, "empty")
+case("NV5", "RETURN 1.152921504606846976e18 = 1152921504606846977 AS eq", GQL, "empty")
+case("NV6", "RETURN 0.1e0 = 0.1 AS eq", GQL, "empty")
+
+# KA: the abbreviated any-direction edge (a)-(b), a dash with no bracket, is the same as (a)-[]-(b)
+#     (GQL 16.7); 0.6.5 had a syntax error. KA3 is the SQL/PGQ form inside GRAPH_TABLE
+case("KA1", "MATCH (a:Person)-(b:Person) RETURN count(*) AS n", GQL)
+case("KA2", "MATCH (a:Person)-(b) RETURN count(*) AS n", GQL)
+case("KA3", "SELECT COUNT(*) AS n FROM GRAPH_TABLE (MATCH (a:Person)-(b:Person) COLUMNS (1 AS one))", SQL)
+
+# PP: SET and REMOVE of a parenthesised property (n).name is the same as the bare form (#800);
+#     0.6.5 rejected the parenthesis. On nodes of their own, in order on the writes fixture
+case("PP1", "CREATE (:Par {name: 'old', keep: 42})", CYPHER, "writes")
+case("PP2", "MATCH (n:Par) SET (n).name = 'new'", CYPHER, "writes")
+case("PP3", "MATCH (n:Par) RETURN n.name AS name, n.keep AS keep", CYPHER, "writes")
+case("PP4", "MATCH (n:Par) REMOVE (n).name", CYPHER, "writes")
+case("PP5", "MATCH (n:Par) RETURN n.name AS name, n.keep AS keep", CYPHER, "writes")
+
+# KB: the smallest hexadecimal and octal integer literals (#800); 0.6.5 had a syntax error at the
+#     64-bit minimum
+case("KB1", "RETURN -0x8000000000000000 AS n", CYPHER, "empty")
+case("KB2", "RETURN -0o1000000000000000000000 AS n", CYPHER, "empty")
+
+# KC: DETACH DELETE of an expression that yields a node, not only a bare variable (#797); 0.6.5
+#     rejected it. On nodes of their own, in order on the writes fixture
+case("KC1", "CREATE (:Del {k: 1}), (:Del {k: 2}), (:Del {k: 3})", CYPHER, "writes")
+case("KC2", "MATCH (n:Del) WITH collect(n) AS ns DETACH DELETE ns[0]", CYPHER, "writes")
+case("KC3", "MATCH (n:Del) RETURN count(n) AS c", CYPHER, "writes")
+
+# KD: normalized betweenness is divided by (n-1)(n-2) (networkx directed), so 0.6.5's scores were
+#     twice too high. KD2 is the control: the unnormalized scores do not change
+ordered("KD1", "CALL grafeo.betweenness_centrality(true) YIELD node_id, centrality MATCH (p:Person) WHERE id(p) = node_id RETURN p.name AS n, centrality AS c ORDER BY n")
+ordered("KD2", "CALL grafeo.betweenness_centrality(false) YIELD node_id, centrality MATCH (p:Person) WHERE id(p) = node_id RETURN p.name AS n, centrality AS c ORDER BY n")
+
+# NT: a SPARQL path may start with `a` (rdf:type), and a blank-node bracket [] may stand
+#     in a WHERE and in an OPTIONAL; 0.6.5 refused the leading `a` with a syntax error and
+#     missed the OPTIONAL bracket row.
+ordered("NT1", "PREFIX ex: <http://ex.org/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> SELECT ?c WHERE { ex:rex a/rdfs:subClassOf* ?c } ORDER BY str(?c)", SPARQL, "rdf_classes")
+ordered("NT2", "PREFIX : <urn:> SELECT ?o ?x WHERE { ?s :p [ :q ?o ] OPTIONAL { ?s :r [ :s ?x ] } } ORDER BY ?o", SPARQL, "rdf_blank")
+
+# NW: blank-node brackets in SPARQL writes (corpus order on rdf_blank_writes). INSERT DATA with
+#     two brackets makes two nodes (0.6.5 made one); a DELETE whose pattern has a bracket is
+#     refused now (42001, use a variable), where 0.6.5 either deleted nothing for an object
+#     bracket or every match for a subject bracket; the reads after show the data.
+case("NW1", "PREFIX : <urn:> INSERT DATA { :a :p [ :name \"A\" ] . :b :p [ :name \"B\" ] }", SPARQL, "rdf_blank_writes")
+ordered("NW2", "PREFIX : <urn:> SELECT ?n WHERE { ?s :p ?o . ?o :name ?n } ORDER BY ?n", SPARQL, "rdf_blank_writes")
+case("NW3", "PREFIX : <urn:> INSERT DATA { :x :p [ :q 1 ] . :y :p [ :q 2 ] . :z :p [ :q 3 ] }", SPARQL, "rdf_blank_writes")
+case("NW4", "PREFIX : <urn:> DELETE WHERE { ?s :p [] }", SPARQL, "rdf_blank_writes")
+case("NW5", "PREFIX : <urn:> SELECT (count(*) AS ?c) WHERE { ?s :p ?o }", SPARQL, "rdf_blank_writes")
+case("NW6", "PREFIX : <urn:> DELETE WHERE { [ ] :p ?o }", SPARQL, "rdf_blank_writes")
+case("NW7", "PREFIX : <urn:> SELECT (count(*) AS ?c) WHERE { ?s :p ?o }", SPARQL, "rdf_blank_writes")
+case("NW8", "PREFIX : <urn:> DELETE WHERE { ?s :p [ :q \"x\" ] }", SPARQL, "rdf_blank_writes")
+
+# NX: Gremlin values('name','age') over several vertices yields each vertex's properties in turn,
+#     and ORDER BY over a 2^60 float beside the decimal and an integer neighbour sorts by exact
+#     value (#907); with the decimal first, as 0.6.5 sorts three of the six orders right.
+ordered("NX1", "g.V().hasLabel('Person').order().by('name').values('name', 'age')", GREMLIN)
+ordered("NX2", "UNWIND [1152921504606847000M, 1.152921504606846976e18, 1152921504606846977] AS x RETURN x ORDER BY x", GQL)
 
 # fmt: on

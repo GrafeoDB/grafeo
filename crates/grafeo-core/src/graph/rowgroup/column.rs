@@ -1044,7 +1044,7 @@ impl ColdChunk {
 
 /// Whether a value of a chunk with the zone map `zone` may meet `value` by
 /// `op`. A zone map leaves NaN out and so bounds no `<>`.
-fn zone_might_match(zone: &ZoneMap, op: CompareOp, value: &Value) -> bool {
+pub(super) fn zone_might_match(zone: &ZoneMap, op: CompareOp, value: &Value) -> bool {
     match zone {
         _ if op == CompareOp::Ne => true,
         ZoneMap::Values(min, max) => {
@@ -1388,6 +1388,11 @@ impl ColdRows {
             RowsBody::Loaded { bytes, .. } => read_zone_map(bytes, self.codec, self.row_count),
             RowsBody::OnFile { bounds, .. } => Ok(bounds.zone_map(self.codec)),
         }
+    }
+
+    /// Whether its codec says what type its values are.
+    pub(super) fn is_of_one_type(&self) -> bool {
+        self.codec != crate::codec::column_chunk::ChunkCodec::Values.to_byte()
     }
 
     /// Its bytes; [`OnFile`] when only the file holds them.

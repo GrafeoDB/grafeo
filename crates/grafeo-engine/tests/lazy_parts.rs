@@ -1223,7 +1223,7 @@ fn explain_of_an_equality_on_a_waiting_index_fetches_nothing() {
 fn explain_of_an_indexed_equality_fetches_nothing() {
     xfail(
         "lazy parts: EXPLAIN of an indexed equality fetches nothing",
-        "fix in 0.6.6",
+        "fix in 0.6.7",
         || {
             let explain = format!("EXPLAIN {INDEXED_EQUALITY}");
             assert_explains_fetch_nothing_and_plan_as_warm(

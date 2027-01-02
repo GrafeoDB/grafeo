@@ -442,7 +442,7 @@ tests:
   - name: exists_as_the_value_of_a_set
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     statements:
       - "MATCH (p:Person) SET p.seen = EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }"
       - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
@@ -457,7 +457,7 @@ tests:
   - name: exists_in_the_property_map_of_a_new_node
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     statements:
       - "MATCH (p:Person) CREATE (:Note {of: p.name, n: EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
       - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
@@ -472,7 +472,7 @@ tests:
   - name: exists_in_the_property_map_of_a_merge
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     statements:
       - "MATCH (p:Person) MERGE (:Note {n: EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
       - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
@@ -484,7 +484,7 @@ tests:
   - name: not_exists_as_the_value_of_a_set
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     statements:
       - "MATCH (p:Person) SET p.seen = NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }"
       - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
@@ -499,7 +499,7 @@ tests:
   - name: not_exists_in_the_property_map_of_a_new_node
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     statements:
       - "MATCH (p:Person) CREATE (:Note {of: p.name, n: NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
       - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
@@ -514,7 +514,7 @@ tests:
   - name: not_exists_in_the_property_map_of_a_merge
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     statements:
       - "MATCH (p:Person) MERGE (:Note {n: NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
       - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
@@ -526,7 +526,7 @@ tests:
   - name: count_as_the_value_of_a_set
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     statements:
       - "MATCH (p:Person) SET p.seen = COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }"
       - "MATCH (n:Person) RETURN n.name AS name, n.seen AS seen"
@@ -541,7 +541,7 @@ tests:
   - name: count_in_the_property_map_of_a_new_node
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     statements:
       - "MATCH (p:Person) CREATE (:Note {of: p.name, n: COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
       - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"
@@ -556,7 +556,7 @@ tests:
   - name: count_in_the_property_map_of_a_merge
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     statements:
       - "MATCH (p:Person) MERGE (:Note {n: COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }})"
       - "MATCH (n:Note) RETURN n.of AS of, n.n AS n"

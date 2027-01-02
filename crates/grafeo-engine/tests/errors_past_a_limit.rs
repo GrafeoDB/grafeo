@@ -153,7 +153,7 @@ fn a_limit_filled_before_the_failing_row_ends_without_its_error() {
     let (raises, in_its_chunk) = raised_past_the_limit(&db(), &PROJECTED, DIVISION_BY_ZERO);
     xfail(
         "#435: a LIMIT filled before the row a projection fails on ends the query without its error",
-        "fix in 0.6.6",
+        "fix in 0.6.7",
         raises,
         vec![],
         in_its_chunk,
@@ -166,7 +166,7 @@ fn a_limit_filled_before_the_row_a_filter_fails_on_ends_without_its_error() {
     let (raises, in_its_chunk) = raised_past_the_limit(&db(), &FILTERED, DIVISION_BY_ZERO);
     xfail(
         "#435: a LIMIT filled before the row a filter fails on ends the query without its error",
-        "fix in 0.6.6",
+        "fix in 0.6.7",
         raises,
         vec![],
         in_its_chunk,
@@ -192,7 +192,7 @@ fn a_filter_between_the_failing_row_and_the_limit_counts_what_it_keeps() {
             if shares_a_chunk(size, FAILING, FAILING) {
                 xfail(
                     "#435: a LIMIT above a filter counts the rows the filter keeps, not the failing row it drops",
-                    "fix in 0.6.6",
+                    "fix in 0.6.7",
                     run(kept_before),
                     kept,
                     Err(DIVISION_BY_ZERO.to_string()),
@@ -277,7 +277,7 @@ fn the_failing_row_first_or_last_in_the_input() {
             for shape in PROJECTED {
                 xfail(
                     "#435: a LIMIT filled by the rows before the last, which a projection fails on, answers",
-                    "fix in 0.6.6",
+                    "fix in 0.6.7",
                     at(&last, shape, ROWS - 1),
                     before.clone(),
                     fails.clone(),
@@ -286,7 +286,7 @@ fn the_failing_row_first_or_last_in_the_input() {
             for shape in FILTERED {
                 xfail(
                     "#435: a LIMIT filled by the rows before the last, which a filter fails on, answers",
-                    "fix in 0.6.6",
+                    "fix in 0.6.7",
                     at(&last, shape, ROWS - 1),
                     before.clone(),
                     fails.clone(),
@@ -356,7 +356,7 @@ fn limit_zero_reads_nothing() {
             } else {
                 xfail(
                     "#435: LIMIT 0 reads no row, whatever is below it",
-                    "fix in 0.6.6",
+                    "fix in 0.6.7",
                     result.rows_scanned(),
                     Some(0),
                     Some(today),
@@ -458,7 +458,7 @@ fn a_value_used_as_a_node_is_refused_in_row_order() {
     let (raises, in_its_chunk) = raised_past_the_limit(&db_with_self_edges(), &shapes, "22G12");
     xfail(
         "#435: a LIMIT filled before the row with a value used as a node ends the query without its error",
-        "fix in 0.6.6",
+        "fix in 0.6.7",
         raises,
         vec![],
         in_its_chunk,
@@ -509,7 +509,7 @@ fn the_lowest_wrong_row_sets_the_refusal() {
         }
         xfail(
             "#435: the lowest offending row sets a multi-column refusal, not the first node column of the chunk",
-            "fix in 0.6.6",
+            "fix in 0.6.7",
             named(&refusal(None)),
             "edge",
             "node",

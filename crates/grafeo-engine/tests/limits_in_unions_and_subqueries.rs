@@ -89,14 +89,14 @@ fn a_limit_above_a_union_filled_by_the_first_branch_reads_nothing_of_the_second(
         let needed = scanned("MATCH (a:A) RETURN a.i AS i LIMIT 5");
         xfail(
             "#435: a CALL subquery under a filled LIMIT reads no further",
-            "fix in 0.6.6",
+            "fix in 0.6.7",
             scanned("CALL { MATCH (a:A) RETURN a.i AS i } RETURN i LIMIT 5"),
             needed,
             Some(BRANCH.unsigned_abs()),
         );
         xfail(
             "#435: a CALL subquery under a LIMIT its first union branch fills reads nothing of the second",
-            "fix in 0.6.6",
+            "fix in 0.6.7",
             scanned(&query),
             needed,
             Some(2 * BRANCH.unsigned_abs()),
@@ -165,7 +165,7 @@ fn a_subquery_limit_filled_before_the_failing_row_ends_without_its_error() {
             if shares_a_chunk(size, 3, 2) {
                 xfail(
                     "#435: a subquery's LIMIT filled before the failing row ends without its error",
-                    "fix in 0.6.6",
+                    "fix in 0.6.7",
                     answer,
                     right.clone(),
                     Err("GRAFEO-Q006: division by zero: 10 / 0".to_string()),

@@ -148,7 +148,7 @@ s3_standalone_call_to_procedure_with_implicit_arguments = { reason = "out-of-sco
 s13_fail_when_creating_a_node_that_is_already_bound = { issue = "fix in 0.7.0", note = "an invalid query is accepted, as in 0.6.3" }
 
 [Create5]
-s5_create_a_pattern_with_multiple_hops_and_varying_directions_control = { issue = "fix in 0.6.6", note = "Cypher column names are not the source text, or RETURN * is not by name" }
+s5_create_a_pattern_with_multiple_hops_and_varying_directions_control = { issue = "fix in 0.6.7", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
 [Delete3]
 s1_detach_deleting_paths = { issue = "#797", note = "syntax not supported yet" }
@@ -163,13 +163,13 @@ s6_delete_relationships_from_nested_map_list = { issue = "#797", note = "syntax 
 s7_delete_paths_from_nested_map_list = { issue = "#797", note = "syntax not supported yet" }
 
 [ExistentialSubquery2]
-s1_full_existential_subquery = { issue = "fix in 0.6.6", note = "syntax not supported yet" }
-s2_full_existential_subquery_with_aggregation = { issue = "fix in 0.6.6", note = "syntax not supported yet" }
+s1_full_existential_subquery = { issue = "fix in 0.6.7", note = "syntax not supported yet" }
+s2_full_existential_subquery_with_aggregation = { issue = "fix in 0.6.7", note = "syntax not supported yet" }
 
 [ExistentialSubquery3]
-s1_nested_simple_existential_subquery = { issue = "fix in 0.6.6", note = "syntax not supported yet" }
-s2_nested_full_existential_subquery = { issue = "fix in 0.6.6", note = "syntax not supported yet" }
-s3_nested_full_existential_subquery_with_pattern_predicate = { issue = "fix in 0.6.6", note = "syntax not supported yet" }
+s1_nested_simple_existential_subquery = { issue = "fix in 0.6.7", note = "syntax not supported yet" }
+s2_nested_full_existential_subquery = { issue = "fix in 0.6.7", note = "syntax not supported yet" }
+s3_nested_full_existential_subquery_with_pattern_predicate = { issue = "fix in 0.6.7", note = "syntax not supported yet" }
 
 [Graph3]
 
@@ -337,24 +337,24 @@ s8_use_a_pattern_comprehension_in_with = { issue = "#800", note = "syntax not su
 s9_use_a_variable_length_pattern_comprehension_in_with = { issue = "#800", note = "syntax not supported yet" }
 
 [Quantifier1]
-s15_fail_none_quantifier_on_type_mismatch_between_list_elements_and_predicate_1 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
-s15_fail_none_quantifier_on_type_mismatch_between_list_elements_and_predicate_2 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
-s15_fail_none_quantifier_on_type_mismatch_between_list_elements_and_predicate_3 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
+s15_fail_none_quantifier_on_type_mismatch_between_list_elements_and_predicate_1 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
+s15_fail_none_quantifier_on_type_mismatch_between_list_elements_and_predicate_2 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
+s15_fail_none_quantifier_on_type_mismatch_between_list_elements_and_predicate_3 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
 
 [Quantifier2]
-s16_fail_single_quantifier_on_type_mismatch_between_list_elements_and_predicate_1 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
-s16_fail_single_quantifier_on_type_mismatch_between_list_elements_and_predicate_2 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
-s16_fail_single_quantifier_on_type_mismatch_between_list_elements_and_predicate_3 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
+s16_fail_single_quantifier_on_type_mismatch_between_list_elements_and_predicate_1 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
+s16_fail_single_quantifier_on_type_mismatch_between_list_elements_and_predicate_2 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
+s16_fail_single_quantifier_on_type_mismatch_between_list_elements_and_predicate_3 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
 
 [Quantifier3]
-s15_fail_any_quantifier_on_type_mismatch_between_list_elements_and_predicate_1 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
-s15_fail_any_quantifier_on_type_mismatch_between_list_elements_and_predicate_2 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
-s15_fail_any_quantifier_on_type_mismatch_between_list_elements_and_predicate_3 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
+s15_fail_any_quantifier_on_type_mismatch_between_list_elements_and_predicate_1 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
+s15_fail_any_quantifier_on_type_mismatch_between_list_elements_and_predicate_2 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
+s15_fail_any_quantifier_on_type_mismatch_between_list_elements_and_predicate_3 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
 
 [Quantifier4]
-s15_fail_all_quantifier_on_type_mismatch_between_list_elements_and_predicate_1 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
-s15_fail_all_quantifier_on_type_mismatch_between_list_elements_and_predicate_2 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
-s15_fail_all_quantifier_on_type_mismatch_between_list_elements_and_predicate_3 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
+s15_fail_all_quantifier_on_type_mismatch_between_list_elements_and_predicate_1 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
+s15_fail_all_quantifier_on_type_mismatch_between_list_elements_and_predicate_2 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
+s15_fail_all_quantifier_on_type_mismatch_between_list_elements_and_predicate_3 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
 
 [Return2]
 s14_do_not_fail_when_returning_type_of_deleted_relationships = { issue = "#797", note = "a node or relationship comes back as its id" }
@@ -365,7 +365,7 @@ s8_returning_label_predicate_expression = { issue = "#800", note = "Cypher colum
 
 [Return4]
 s4_keeping_used_expression_1 = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
-s5_keeping_used_expression_2 = { issue = "fix in 0.6.6", note = "Cypher column names are not the source text, or RETURN * is not by name" }
+s5_keeping_used_expression_2 = { issue = "fix in 0.6.7", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 s6_keeping_used_expression_3 = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 s7_keeping_used_expression_4 = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
@@ -389,7 +389,7 @@ s3_skip_with_an_expression_that_does_not_depend_on_variables = { issue = "#797",
 s6_negative_parameter_for_skip_should_fail = { gql_class = "22", note = "GQL checks a SKIP or LIMIT value by a General Rule (22G02, 22G03)" }
 s7_negative_skip_should_fail = { gql_class = "22", note = "GQL checks a SKIP or LIMIT value by a General Rule (22G02, 22G03)" }
 s8_floating_point_parameter_for_skip_should_fail = { gql_class = "22", note = "GQL checks a SKIP or LIMIT value by a General Rule (22G02, 22G03)" }
-s9_floating_point_skip_should_fail = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
+s9_floating_point_skip_should_fail = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
 
 [ReturnSkipLimit2]
 s10_negative_parameter_for_limit_should_fail = { gql_class = "22", note = "GQL checks a SKIP or LIMIT value by a General Rule (22G02, 22G03)" }
@@ -398,8 +398,8 @@ s12_fail_when_using_negative_value_in_limit_1 = { gql_class = "22", note = "GQL 
 s13_fail_when_using_negative_value_in_limit_2 = { gql_class = "22", note = "GQL checks a SKIP or LIMIT value by a General Rule (22G02, 22G03)" }
 s14_floating_point_parameter_for_limit_should_fail = { gql_class = "22", note = "GQL checks a SKIP or LIMIT value by a General Rule (22G02, 22G03)" }
 s15_floating_point_parameter_for_limit_with_order_by_should_fail = { gql_class = "22", note = "GQL checks a SKIP or LIMIT value by a General Rule (22G02, 22G03)" }
-s16_fail_when_using_floating_point_in_limit_1 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
-s17_fail_when_using_floating_point_in_limit_2 = { issue = "fix in 0.6.6", note = "a static type error is raised at run time (class 22)" }
+s16_fail_when_using_floating_point_in_limit_1 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
+s17_fail_when_using_floating_point_in_limit_2 = { issue = "fix in 0.6.7", note = "a static type error is raised at run time (class 22)" }
 s6_limit_with_an_expression_that_does_not_depend_on_variables = { issue = "#797", note = "syntax not supported yet" }
 
 [Set1]
@@ -644,10 +644,10 @@ s10_fail_tostring_on_invalid_types_example_list_1 = { issue = "fix in 0.7.0", no
 s10_fail_tostring_on_invalid_types_example_map_2 = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
 
 [Unwind1]
-s13_multiple_unwinds_after_each_other = { issue = "fix in 0.6.6", note = "Cypher column names are not the source text, or RETURN * is not by name" }
+s13_multiple_unwinds_after_each_other = { issue = "fix in 0.6.7", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
 [With1]
-s2_forwarind_a_node_variable_2 = { issue = "fix in 0.6.6", note = "Cypher column names are not the source text, or RETURN * is not by name" }
+s2_forwarind_a_node_variable_2 = { issue = "fix in 0.6.7", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 
 [With6]
 s9_fail_if_more_complex_expression_even_if_projected_are_used_inside_expression_which_contains_an_aggregation_expression = { issue = "fix in 0.7.0", note = "an invalid query is accepted" }
@@ -681,4 +681,4 @@ s20_sort_by_a_date_time_expression_in_descending_order_1 = { issue = "#801", not
 s20_sort_by_a_date_time_expression_in_descending_order_2 = { issue = "#801", note = "temporal functions and values" }
 
 [WithSkipLimit2]
-s3_connected_components_succeeding_with_with_limit = { issue = "fix in 0.6.6", note = "Cypher column names are not the source text, or RETURN * is not by name" }
+s3_connected_components_succeeding_with_with_limit = { issue = "fix in 0.6.7", note = "Cypher column names are not the source text, or RETURN * is not by name" }

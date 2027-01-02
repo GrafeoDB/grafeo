@@ -159,7 +159,7 @@ tests:
   - name: exists_in_an_unwound_list
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     variants:
       gql: "MATCH (p:Person) FOR v IN [EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] RETURN p.name AS name, v"
       cypher: "MATCH (p:Person) UNWIND [EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] AS v RETURN p.name AS name, v"
@@ -394,7 +394,7 @@ tests:
   - name: not_exists_in_an_unwound_list
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     variants:
       gql: "MATCH (p:Person) FOR v IN [NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] RETURN p.name AS name, v"
       cypher: "MATCH (p:Person) UNWIND [NOT EXISTS { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] AS v RETURN p.name AS name, v"
@@ -634,7 +634,7 @@ tests:
   - name: count_in_an_unwound_list
     xfail:
       spec: "openCypher 9, expressions: a subquery may stand wherever an expression may"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     variants:
       gql: "MATCH (p:Person) FOR v IN [COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] RETURN p.name AS name, v"
       cypher: "MATCH (p:Person) UNWIND [COUNT { MATCH (p)-[:KNOWS]->(q) WHERE q.age < p.age }] AS v RETURN p.name AS name, v"

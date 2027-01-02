@@ -268,12 +268,19 @@ fi
 # A build no size limit applies to (the rdf spec job in CI): its size is
 # reported above, for the record.
 if [[ "${SIZE_GATE:-yes}" == "no" ]]; then
-    echo "  No size gate: ${GZ_SIZE} bytes gzipped"
+    VERDICT="No size gate: ${GZ_SIZE} bytes gzipped"
 elif [[ "$GZ_SIZE" -gt "$FAIL_THRESHOLD" ]]; then
-    echo "  ERROR: ${GZ_SIZE} bytes gzipped exceeds $(( FAIL_THRESHOLD / 1024 )) KB limit (${LABEL})"
-    exit 1
+    VERDICT="ERROR: ${GZ_SIZE} bytes gzipped exceeds $(( FAIL_THRESHOLD / 1024 )) KB limit (${LABEL})"
 elif [[ "$GZ_SIZE" -gt "$WARN_THRESHOLD" ]]; then
-    echo "  WARNING: ${GZ_SIZE} bytes gzipped exceeds $(( WARN_THRESHOLD / 1024 )) KB threshold (${LABEL})"
+    VERDICT="WARNING: ${GZ_SIZE} bytes gzipped exceeds $(( WARN_THRESHOLD / 1024 )) KB threshold (${LABEL})"
 else
-    echo "  OK: ${GZ_SIZE} bytes gzipped (under $(( WARN_THRESHOLD / 1024 )) KB threshold, ${LABEL})"
+    VERDICT="OK: ${GZ_SIZE} bytes gzipped (under $(( WARN_THRESHOLD / 1024 )) KB threshold, ${LABEL})"
+fi
+echo "  $VERDICT"
+# In CI the size also shows in the job summary (#583).
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    echo "- WASM package (${FEATURES:-default features}): $VERDICT" >> "$GITHUB_STEP_SUMMARY"
+fi
+if [[ "$VERDICT" == ERROR* ]]; then
+    exit 1
 fi

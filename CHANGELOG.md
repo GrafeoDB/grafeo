@@ -4,15 +4,20 @@ All notable changes to Grafeo, for future reference (and enjoyment).
 
 ## [0.6.6] - Unreleased
 
-Speed release, built around a new query engine. The file format is that of 0.6.5.
+Fix release: after a file was opened, a lookup could miss a number in a property that holds both whole numbers and fractions. Updating from 0.6.4 or 0.6.5 is recommended; the file format is that of 0.6.5.
 
 ### Added
 
 - **RDF quads go in with one call from Rust** ([#855](https://github.com/GrafeoDB/grafeo/pull/855)): `Session::insert_rdf_quads` adds triples to the default graph and named graphs as one statement, in the session's transaction when one is open. `Session::contains_rdf_quad` tells whether a graph holds a triple, as that session sees it; both are experimental.
-- **PageRank from chosen nodes** ([#889](https://github.com/GrafeoDB/grafeo/issues/889)): `CALL grafeo.pagerank({sources: [12, 40]})` and Python's `db.algorithms.pagerank(sources=[12, 40])` rank from the given nodes, a personalized PageRank; with Python's `key=` the sources are values of the key. An empty list is an error, and so is a source that is not a node of the graph or the projection being ranked.
+- **PageRank from chosen nodes** ([#889](https://github.com/GrafeoDB/grafeo/issues/889)): `CALL grafeo.pagerank({sources: [12, 40]})` and Python's `db.algorithms.pagerank(sources=[12, 40])` rank from the given nodes, a personalized PageRank; with Python's `key=` the sources are values of the key. An empty list is an error, and so is a source that matches no node of the graph or the projection being ranked.
+
+### Fixed
+
+- **A number is found after a reopen in a property of mixed numbers**: in 0.6.4 and 0.6.5 a lookup with `=` or `IN` could miss a decimal or float between whole numbers, such as `MATCH (i:Item {price: 5.5})` beside prices 1 and 9, so a `SET` or `DELETE` through it changed nothing. The stored data, `MERGE` and `UNIQUE` rules were right, and no file needs a rewrite.
 
 ### Contributors
 
+- Thanks to [Threadwise](https://github.com/Threadwise) for adding PageRank from chosen nodes ([#905](https://github.com/GrafeoDB/grafeo/pull/905)).
 - Thanks to [temporaryfix](https://github.com/temporaryfix) for adding RDF quads and looking one up from Rust ([#855](https://github.com/GrafeoDB/grafeo/pull/855)).
 
 ## [0.6.5] - 2027-01-01

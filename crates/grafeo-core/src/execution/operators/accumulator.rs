@@ -566,7 +566,7 @@ fn representative_float(float: f64) -> Value {
 
 /// A decimal's representative, as `=` compares it with the other numbers:
 /// the integer it equals when it is whole and fits an `i64` (`3.0` is `3`),
-/// the float whose shortest text it is (`1.5` is the float `1.5`), else the
+/// the float whose decimal it is (`1.5` is the float `1.5`), else the
 /// decimal with trailing fractional zeros removed, so scale aliases also
 /// serialize to the same identity bytes.
 fn representative_decimal(decimal: grafeo_common::types::Decimal) -> Value {

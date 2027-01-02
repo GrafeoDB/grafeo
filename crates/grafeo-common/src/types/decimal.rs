@@ -562,12 +562,14 @@ impl Decimal {
         })
     }
 
-    /// Compares with a float by the float's shortest round-trip text (the
-    /// float `1.5` equals `1.5`). NaN is greater than every decimal; the
-    /// infinities and floats past 38 digits order by their sign. A float
-    /// whose text has more than 38 digits after the point (`1e-300`) equals
-    /// no decimal: it orders next to the decimal it rounds to, on its own
-    /// side of it.
+    /// Compares with a float by the float's decimal (see [`from_f64`]: the
+    /// float `0.1` equals `0.1`, and a whole float its own value). NaN is
+    /// greater than every decimal; the infinities and floats past 38 digits
+    /// order by their sign. A float whose text has more than 38 digits after
+    /// the point (`1e-300`) equals no decimal: it orders next to the decimal
+    /// it rounds to, on its own side of it.
+    ///
+    /// [`from_f64`]: Self::from_f64
     #[must_use]
     pub fn cmp_f64(&self, value: f64) -> Ordering {
         if value.is_nan() {
@@ -594,8 +596,10 @@ impl Decimal {
         }
     }
 
-    /// The decimal a float prints as (its shortest round-trip form), with at
-    /// most 38 digits after the point (rounded half away from zero).
+    /// The decimal a float stands for: a whole float its value, any other the
+    /// decimal it prints as (its shortest round-trip form), with at most 38
+    /// digits after the point (rounded half away from zero). From 2^53 on
+    /// every float is whole, and its shortest form is another number.
     ///
     /// # Errors
     ///
@@ -604,6 +608,15 @@ impl Decimal {
     pub fn from_f64(value: f64) -> Result<Self, DecimalError> {
         if !value.is_finite() {
             return Err(DecimalError::Invalid);
+        }
+        if value.fract() == 0.0 {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a whole float in the range of an i128 is cast exactly, and one beyond \
+                          it to an end of the range, which has 39 digits"
+            )]
+            let integer = value as i128;
+            return Self::new(integer, 0);
         }
         Self::parse_digits(&value.to_string(), true)
     }
@@ -1463,6 +1476,20 @@ mod tests {
             Decimal::from_f64(1e20).unwrap().to_string(),
             "100000000000000000000"
         );
+        // A whole float is its value, which from 2^53 on is not always what
+        // it prints as: `1e23` is the float below 10^23.
+        for (float, decimal) in [
+            (3.0, "3"),
+            (-0.0, "0"),
+            (9_007_199_254_740_991.0, "9007199254740991"),
+            (2f64.powi(60), "1152921504606846976"),
+            (-(2f64.powi(60)), "-1152921504606846976"),
+            (1e23, "99999999999999991611392"),
+        ] {
+            let converted = Decimal::from_f64(float).unwrap();
+            assert_eq!(converted.to_string(), decimal, "{float}");
+            assert_eq!(converted.to_f64(), float, "{float}");
+        }
         assert_eq!(
             Decimal::from_f64(f64::NAN).unwrap_err(),
             DecimalError::Invalid
@@ -1506,14 +1533,25 @@ mod tests {
         }
     }
 
-    /// A float compares by its shortest round-trip text, so `1.5` equals the
-    /// float `1.5`; NaN comes after every decimal, and the infinities and
-    /// floats past 38 digits order by their sign.
+    /// A float with a fraction compares by its shortest round-trip text, so
+    /// `0.1` equals the float `0.1`, and a whole one by its value; NaN comes
+    /// after every decimal, and the infinities and floats past 38 digits order
+    /// by their sign.
     #[test]
     fn decimals_compare_with_floats() {
         assert_eq!(d("1.5").cmp_f64(1.5), Ordering::Equal);
         assert_eq!(d("0.1").cmp_f64(0.1), Ordering::Equal);
         assert_eq!(d("1.49").cmp_f64(1.5), Ordering::Less);
+        // The float 2^60 prints as 1152921504606847000.
+        let float = 2f64.powi(60);
+        for (text, order) in [
+            ("1152921504606846975", Ordering::Less),
+            ("1152921504606846976", Ordering::Equal),
+            ("1152921504606846977", Ordering::Greater),
+            ("1152921504606847000", Ordering::Greater),
+        ] {
+            assert_eq!(d(text).cmp_f64(float), order, "{text}");
+        }
         assert_eq!(d("-1").cmp_f64(-1.5), Ordering::Greater);
         assert_eq!(
             d("99999999999999999999999999999999999999").cmp_f64(1e40),

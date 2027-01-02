@@ -242,7 +242,7 @@ impl PropertyDataType {
     /// - a decimal to `FLOAT64`, as the nearest float: ISO/IEC 39075 assigns an
     ///   exact number to an approximate type that way (`1.5` is stored as the
     ///   float `1.5`);
-    /// - an integer, a float (by its shortest text) or a decimal to `DECIMAL`,
+    /// - an integer, a float (see [`Decimal::from_f64`]) or a decimal to `DECIMAL`,
     ///   and to `DECIMAL(p, s)` rounded to `s` digits after the point, half
     ///   away from zero, as SQL's store assignment rounds; not one with more
     ///   than `p - s` digits before it, nor a NaN or an infinity;

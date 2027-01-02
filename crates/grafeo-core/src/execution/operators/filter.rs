@@ -2872,7 +2872,7 @@ impl ExpressionPredicate {
     /// A duration times (`*`) or divided by (`/`) a number, each component
     /// scaled with its fraction carried down (see
     /// [`Duration::checked_mul_decimal`](grafeo_common::types::Duration::checked_mul_decimal));
-    /// a float reads as the decimal it prints as. A result that does not fit
+    /// a float reads as its decimal. A result that does not fit
     /// and a float that is not finite fail the query as out of range (22003),
     /// a division by zero as one (22012). Null for anything but a number.
     fn scale_duration(
@@ -5522,9 +5522,9 @@ fn every_pair<T: Copy>(elements: &[T], test: impl Fn(T, T) -> bool) -> bool {
 }
 
 /// The decimal `toDecimal` and a cast to `DECIMAL` make of `value`: an
-/// integer or a decimal exactly, a float by its shortest text, a string that
+/// integer or a decimal exactly, a float as [`Decimal::from_f64`] has it, a string that
 /// spells a decimal as it is written and one that spells another number
-/// (`'1e3'`) as that float. `None` for a NaN or infinite float, any other
+/// (`'1e3'`) as that float's text. `None` for a NaN or infinite float, any other
 /// string or value, and a number past 38 digits.
 fn to_decimal(value: &Value) -> Option<Decimal> {
     match value {
@@ -5532,9 +5532,13 @@ fn to_decimal(value: &Value) -> Option<Decimal> {
         Value::Int64(i) => Some(Decimal::from_i64(*i)),
         Value::Float64(f) => Decimal::from_f64(*f).ok(),
         Value::String(s) => Decimal::parse(s).ok().or_else(|| {
-            s.parse::<f64>()
-                .ok()
-                .and_then(|f| Decimal::from_f64(f).ok())
+            let float: f64 = s.parse().ok()?;
+            if float.fract() == 0.0 {
+                // `'1e23'` is 10^23, which no float is: the digits it is written with.
+                Decimal::parse(&float.to_string()).ok()
+            } else {
+                Decimal::from_f64(float).ok()
+            }
         }),
         _ => None,
     }

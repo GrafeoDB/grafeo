@@ -338,9 +338,10 @@ fn gql_number_literals_are_exact_or_approximate_as_written() {
     assert!(error.to_string().contains("38 digits"), "{error}");
 }
 
-/// `toDecimal(x)` makes a decimal of a number or a numeric string, a float by
-/// its shortest text; `toDecimal(x, precision, scale)` rounds it to the scale
-/// and gives null when it has more integer digits than the type holds.
+/// `toDecimal(x)` makes a decimal of a number or a numeric string, a whole
+/// float by its value and any other by its shortest text; `toDecimal(x,
+/// precision, scale)` rounds it to the scale and gives null when it has more
+/// integer digits than the type holds.
 #[test]
 fn to_decimal_makes_decimals() {
     let db = GrafeoDB::new_in_memory();
@@ -351,6 +352,15 @@ fn to_decimal_makes_decimals() {
             ("RETURN toDecimal($a) AS x", "Decimal(1.50)"),
             ("RETURN toDecimal('2.50') AS x", "Decimal(2.50)"),
             ("RETURN toDecimal('1e3') AS x", "Decimal(1000)"),
+            // The float below 10^23, and the text that spells 10^23.
+            (
+                "RETURN toDecimal(1e23) AS x",
+                "Decimal(99999999999999991611392)",
+            ),
+            (
+                "RETURN toDecimal('1e23') AS x",
+                "Decimal(100000000000000000000000)",
+            ),
             (
                 "RETURN toDecimal(0.1e0 + 0.2e0) AS x",
                 "Decimal(0.30000000000000004)",

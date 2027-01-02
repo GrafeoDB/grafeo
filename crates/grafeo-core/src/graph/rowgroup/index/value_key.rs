@@ -6,8 +6,8 @@ use grafeo_common::types::{HashableValue, TemporalComparison, Value};
 
 /// A value as a property index files it: lists, maps, paths and vectors that `=` finds equal have
 /// one key, a list of numbers that of its vector. Every other value has a key of its own, a number
-/// too: `=` does not carry over from one number to the next (a float can equal an integer and a
-/// decimal that differ), so a lookup asks for each form of a number instead.
+/// too (an integer, a float and a decimal of one value have three), so a lookup asks for each form
+/// of a number.
 ///
 /// The key holds a value as it was written; an entry of an index keeps the smallest one until no
 /// node holds a value of that key. Lists whose numbers are the same in 32 bits share a key, as

@@ -1054,13 +1054,39 @@ pub(super) fn zone_might_match(zone: &ZoneMap, op: CompareOp, value: &Value) -> 
                 max: Some(1),
             }
             .might_match(op, |witness| {
-                super::read::compare_for_range(value, extremes[witness])
+                let extreme = extremes[witness];
+                if share_a_large_float(value, extreme) {
+                    return None;
+                }
+                super::read::compare_for_range(value, extreme)
             })
         }
         // A value of another kind does not order against strings.
         ZoneMap::Strings(zone) => value
             .as_str()
             .is_none_or(|string| strings_might_match(zone, op, string.as_bytes())),
+    }
+}
+
+/// Whether `a` and `b` are numbers from 2^53 on with the same nearest float. Files written up to
+/// 0.6.5 order such a number and the float by another value of the float, so a bound there may
+/// leave one of them out.
+fn share_a_large_float(a: &Value, b: &Value) -> bool {
+    large_float(a).is_some_and(|float| large_float(b) == Some(float))
+}
+
+/// The nearest float of a number from 2^53 on, `None` for any other value.
+fn large_float(value: &Value) -> Option<f64> {
+    const LARGE: u64 = 1 << 53;
+    match value {
+        Value::Int64(int) => (int.unsigned_abs() >= LARGE).then_some(*int as f64),
+        Value::Float64(float) => (float.abs() >= LARGE as f64).then_some(*float),
+        // The size first: a decimal becomes a float through its text.
+        Value::Decimal(decimal) => decimal
+            .trunc_to_i64()
+            .is_none_or(|whole| whole.unsigned_abs() >= LARGE)
+            .then(|| decimal.to_f64()),
+        _ => None,
     }
 }
 
@@ -3933,6 +3959,52 @@ mod tests {
     use crate::codec::column_chunk::{
         LazyPointView, decode_column_chunk_bytes, encode_column_chunk,
     };
+
+    /// A file of 0.6.5 may bound a chunk of a float and decimals from 2^53 on by another value of
+    /// the float (#907): no such number near a bound is ruled out, every other still is.
+    #[test]
+    fn a_bound_from_2_to_the_53_on_rules_out_no_number_of_its_float() {
+        use grafeo_common::types::Decimal;
+
+        use crate::codec::column_chunk::ZoneMap;
+        use crate::graph::lpg::CompareOp;
+
+        // The float 2^60 is below the decimal 2^60 + 1, and 0.6.5 wrote the decimal as the least
+        // value of the two.
+        let whole = 1i64 << 60;
+        let float = Value::Float64(2f64.powi(60));
+        let decimal = Value::Decimal(Decimal::from_i64(whole + 1));
+        let zone = ZoneMap::Values(decimal.clone(), float.clone());
+        for value in [float, decimal, Value::Int64(whole), Value::Int64(whole + 1)] {
+            for op in [
+                CompareOp::Eq,
+                CompareOp::Lt,
+                CompareOp::Le,
+                CompareOp::Gt,
+                CompareOp::Ge,
+            ] {
+                assert!(
+                    super::zone_might_match(&zone, op, &value),
+                    "{op:?} {value:?}"
+                );
+            }
+        }
+        // The next float is 256 further, and below 2^53 the bounds are exact.
+        for (zone, outside) in [
+            (zone, whole + 256),
+            (ZoneMap::Values(Value::Int64(3), Value::Int64(19)), 20),
+        ] {
+            for outside in [
+                Value::Int64(outside),
+                Value::Decimal(Decimal::from_i64(outside)),
+            ] {
+                assert!(
+                    !super::zone_might_match(&zone, CompareOp::Eq, &outside),
+                    "{outside:?}"
+                );
+            }
+        }
+    }
 
     /// A hot column with a value at a row holds it in memory: a parked row
     /// whose column thawed keeps its bit when its group's other parts go

@@ -168,7 +168,7 @@ INSERT (:TestNode {index: i, value: rand()})
 |----------|-------------|
 | `toInteger(expr)` / `toInt(expr)` | Convert to integer: text is trimmed and read as a number, truncated toward zero; text that spells no number and NaN give `NULL`; a float outside the 64-bit range or an infinity fails with `22003` |
 | `toFloat(expr)` | Convert to float: text is trimmed and read as a number; text that spells no number gives `NULL` |
-| `toDecimal(expr)` | Convert to an exact decimal: an integer or decimal exactly, a float by its shortest text, a numeric string as written |
+| `toDecimal(expr)` | Convert to an exact decimal: an integer or decimal exactly, a whole float by its value, any other float by its shortest text, a numeric string as written |
 | `toDecimal(expr, precision, scale)` | The same, rounded to `scale` digits after the point; fails with `22003` when it has more than `precision - scale` digits before it |
 | `toString(expr)` | Convert to string |
 | `toBoolean(expr)` | Convert to boolean |

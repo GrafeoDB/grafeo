@@ -307,9 +307,9 @@ impl Value {
     }
 
     /// The order of two numbers when at least one is a decimal: decimals
-    /// exactly, an integer as a decimal, a float by its shortest round-trip
-    /// text (see [`Decimal::cmp_f64`]). `None` when neither is a decimal, the
-    /// other is not a number, or the other is a NaN float.
+    /// exactly, an integer as a decimal, a float by its decimal (see
+    /// [`Decimal::cmp_f64`]). `None` when neither is a decimal, the other is
+    /// not a number, or the other is a NaN float.
     #[must_use]
     pub fn compare_decimal(&self, other: &Value) -> Option<std::cmp::Ordering> {
         match (self, other) {

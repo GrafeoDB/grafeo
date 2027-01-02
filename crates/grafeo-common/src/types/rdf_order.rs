@@ -30,8 +30,8 @@ pub(crate) const XSD_INTEGER_TYPES: [&str; 13] = [
 /// nodes, then IRIs, then literals.
 ///
 /// Literals fall in four groups, in this order: numbers (every XSD numeric
-/// type, by value: integers and decimals exactly, a double by the decimal it
-/// prints as), `xsd:dateTime` values with a time zone (by instant),
+/// type, by value: integers and decimals exactly, a double by its decimal, see
+/// [`Decimal::from_f64`]), `xsd:dateTime` values with a time zone (by instant),
 /// `xsd:date` values (by day), then every other literal. A literal whose text
 /// does not parse as its type (`"abc"^^xsd:integer`) is in the last group.
 /// Within a group, equal values order by lexical form, then datatype IRI,

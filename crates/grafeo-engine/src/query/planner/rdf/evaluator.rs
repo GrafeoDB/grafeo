@@ -1095,7 +1095,7 @@ fn cast_source(value: &Value) -> Option<Value> {
 /// The XPath cast of `value` to the XSD type `name` (in capitals): `DECIMAL`,
 /// `DOUBLE`, `FLOAT`, `INTEGER` (and `INT`, `LONG`), `STRING`, `BOOLEAN`,
 /// `DATE`, `TIME` or `DATETIME`.
-/// A number casts to a number (a double by its shortest text to a decimal, a
+/// A number casts to a number (a double to a decimal as [`Decimal::from_f64`] has it, a
 /// decimal or a double to an integer by truncation); a string casts as the
 /// lexical form of the type; only `xsd:string` takes an IRI. `None` for
 /// another type, a value that does not cast, NaN or an infinity to a decimal

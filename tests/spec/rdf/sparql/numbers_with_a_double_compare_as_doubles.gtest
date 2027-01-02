@@ -1,0 +1,56 @@
+# SPARQL promotes to double when one side of a comparison is a double
+# (SPARQL 1.1 17.3; XPath numeric type promotion), unlike GQL, which compares
+# by exact value. So an integer that is not representable as a double compares
+# equal to the double it rounds to: 2^53+1 and 2^53e0 are the same double, as
+# are 2^60+1 and 2^60e0. Published 0.6.5 compares an integer against a double
+# exactly, so these are false today; a decimal against a double already
+# promotes, and pairs without a double compare exactly, so those hold.
+#
+# Part of #907 (reported by Threadwise). ORDER BY keeps its own total order and
+# is not covered here.
+
+meta:
+  language: sparql
+  model: rdf
+  title: A SPARQL comparison with a double promotes both sides to double
+
+tests:
+
+  - name: an_integer_that_rounds_to_a_double_is_equal
+    query: "ASK { FILTER(9007199254740993 = 9007199254740992e0) }"
+    expect:
+      rows:
+        - [true]
+
+  - name: a_large_integer_rounds_to_the_double_it_equals
+    query: "ASK { FILTER(1152921504606846977 = 1.152921504606846976e18) }"
+    expect:
+      rows:
+        - [true]
+
+  # Controls, right on 0.6.5. An integer already equal to the double, a decimal
+  # that promotes to the same double, an exact pair with no double, and an
+  # integer against itself all keep their answers.
+  - name: an_integer_equal_to_the_double_stays_equal
+    query: "ASK { FILTER(9007199254740992 = 9007199254740992e0) }"
+    expect:
+      rows:
+        - [true]
+
+  - name: a_decimal_promotes_to_the_double_it_matches
+    query: "ASK { FILTER(1152921504606847000.0 = 1.152921504606846976e18) }"
+    expect:
+      rows:
+        - [true]
+
+  - name: two_exact_numbers_without_a_double_compare_exactly
+    query: "ASK { FILTER(1152921504606847000.0 = 1152921504606846976) }"
+    expect:
+      rows:
+        - [false]
+
+  - name: an_integer_equals_itself
+    query: "ASK { FILTER(9007199254740993 = 9007199254740993) }"
+    expect:
+      rows:
+        - [true]

@@ -509,6 +509,8 @@ WRITE_FIXTURES = {
         "HY",
         "HZ",
         "IA",
+        "KC",
+        "PP",
     },
     "rdf_writes": {"DD"},
     "merges": {"CC"},

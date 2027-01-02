@@ -197,6 +197,8 @@ WHERE {
 }
 ```
 
+In a `DELETE`, write a variable for such a node, in the `DELETE` and in the `WHERE`: a blank node names no stored node.
+
 ## Named Graph Management
 
 SPARQL supports operations on named graphs:

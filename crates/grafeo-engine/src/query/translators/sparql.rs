@@ -284,13 +284,7 @@ fn select_holds(select: &ast::SelectQuery, found: &mut dyn FnMut(Met<'_>) -> boo
 
 /// [`pattern_holds`] of a triple's subject or object.
 fn term_holds(term: &ast::TripleTerm, found: &mut dyn FnMut(Met<'_>) -> bool) -> bool {
-    match term {
-        ast::TripleTerm::Variable(name) => found(Met::Variable(name)),
-        ast::TripleTerm::BlankNode(ast::BlankNode::Anonymous(properties)) => properties
-            .iter()
-            .any(|(path, object)| path_holds(path, found) || term_holds(object, found)),
-        _ => false,
-    }
+    matches!(term, ast::TripleTerm::Variable(name) if found(Met::Variable(name)))
 }
 
 /// [`pattern_holds`] of a triple's predicate.
@@ -1005,24 +999,36 @@ impl SparqlTranslator {
     /// because data operations have no WHERE clause to bind variables against.
     fn translate_data_term(&mut self, term: &ast::TripleTerm) -> Result<TripleComponent> {
         match term {
-            ast::TripleTerm::BlankNode(bnode) => {
+            ast::TripleTerm::BlankNode(label) => {
                 // New nodes for each request (SPARQL 1.1 Update, 3.1.1), also in another
-                // process: a label never starts with `-`, so `[]` is no `_:label`.
+                // process.
                 let prefix = self
                     .data_blank_prefix
-                    .get_or_insert_with(grafeo_common::types::rdf::BlankNode::fresh_label)
-                    .clone();
-                let label = match bnode {
-                    ast::BlankNode::Labeled(label) => format!("{prefix}_{label}"),
-                    ast::BlankNode::Anonymous(_) => {
-                        let anon = self.next_anon();
-                        format!("{prefix}-{anon}")
-                    }
-                };
-                Ok(TripleComponent::BlankNode(label))
+                    .get_or_insert_with(grafeo_common::types::rdf::BlankNode::fresh_label);
+                Ok(TripleComponent::BlankNode(format!("{prefix}_{label}")))
             }
             // Non-blank-node terms use the standard translation
             other => self.translate_triple_term(other),
+        }
+    }
+
+    /// The subject or object of a triple to delete. A blank node there names no stored node
+    /// (SPARQL 1.1, 19.8, note 9): one whose label starts with `refused` is a syntax error,
+    /// another is the variable that the WHERE binds.
+    fn translate_deleted_term(
+        &mut self,
+        term: &ast::TripleTerm,
+        refused: &str,
+    ) -> Result<TripleComponent> {
+        match term {
+            ast::TripleTerm::BlankNode(label) if label.starts_with(refused) => {
+                Err(Error::from(QueryError::new(
+                    QueryErrorKind::Syntax,
+                    "a DELETE takes no blank node here: use a variable, such as ?x, in the DELETE \
+                     and in the WHERE",
+                )))
+            }
+            _ => self.translate_triple_term(term),
         }
     }
 
@@ -1030,9 +1036,9 @@ impl SparqlTranslator {
         // Build a sequence of DeleteTriple operators
         let mut ops = Vec::new();
         for quad in data {
-            let subject = self.translate_triple_term(&quad.triple.subject)?;
+            let subject = self.translate_deleted_term(&quad.triple.subject, "")?;
             let predicate = self.translate_property_path(&quad.triple.predicate)?;
-            let object = self.translate_triple_term(&quad.triple.object)?;
+            let object = self.translate_deleted_term(&quad.triple.object, "")?;
             let graph = quad.graph.as_ref().map(|g| self.resolve_variable_or_iri(g));
 
             ops.push(LogicalOperator::DeleteTriple(DeleteTripleOp {
@@ -1066,9 +1072,9 @@ impl SparqlTranslator {
 
         let mut delete_templates = Vec::new();
         for (triple, graph) in &Self::extract_triples_from_pattern(pattern) {
-            let subject = self.translate_triple_term(&triple.subject)?;
+            let subject = self.translate_deleted_term(&triple.subject, ast::EMPTY_BRACKET)?;
             let predicate = self.translate_property_path(&triple.predicate)?;
-            let object = self.translate_triple_term(&triple.object)?;
+            let object = self.translate_deleted_term(&triple.object, ast::EMPTY_BRACKET)?;
             // `GRAPH ?g` resolves to a "?"-prefixed name, which the executor rejects.
             let graph = graph.as_ref().map(|g| self.resolve_variable_or_iri(g));
             delete_templates.push(TripleTemplate {
@@ -1156,9 +1162,9 @@ impl SparqlTranslator {
         let mut delete_templates = Vec::new();
         if let Some(delete_quads) = delete_template {
             for quad in delete_quads {
-                let subject = self.translate_triple_term(&quad.triple.subject)?;
+                let subject = self.translate_deleted_term(&quad.triple.subject, "-")?;
                 let predicate = self.translate_property_path(&quad.triple.predicate)?;
-                let object = self.translate_triple_term(&quad.triple.object)?;
+                let object = self.translate_deleted_term(&quad.triple.object, "-")?;
                 let graph = quad
                     .graph
                     .as_ref()
@@ -1943,20 +1949,11 @@ impl SparqlTranslator {
             ast::TripleTerm::Variable(name) => Ok(TripleComponent::Variable(name.clone())),
             ast::TripleTerm::Iri(iri) => Ok(TripleComponent::Iri(iri.as_str().to_string())),
             ast::TripleTerm::Literal(lit) => Ok(TripleComponent::Literal(self.literal_value(lit))),
-            ast::TripleTerm::BlankNode(bnode) => {
-                // Treat blank nodes as variables, scoped by query_id
-                match bnode {
-                    ast::BlankNode::Labeled(label) => Ok(TripleComponent::Variable(format!(
-                        "_:q{}_{label}",
-                        self.query_id
-                    ))),
-                    ast::BlankNode::Anonymous(_) => {
-                        let anon = self.next_anon();
-                        let var = format!("_:q{}_anon{anon}", self.query_id);
-                        Ok(TripleComponent::Variable(var))
-                    }
-                }
-            }
+            // Treat blank nodes as variables, scoped by query_id
+            ast::TripleTerm::BlankNode(label) => Ok(TripleComponent::Variable(format!(
+                "_:q{}_{label}",
+                self.query_id
+            ))),
         }
     }
 
@@ -1989,9 +1986,7 @@ impl SparqlTranslator {
                     language: literal.language().map(str::to_string),
                 }),
                 Term::Iri(iri) => ast::TripleTerm::Iri(ast::Iri(iri.as_str().to_string())),
-                Term::BlankNode(node) => {
-                    ast::TripleTerm::BlankNode(ast::BlankNode::Labeled(node.id().to_string()))
-                }
+                Term::BlankNode(node) => ast::TripleTerm::BlankNode(node.id().to_string()),
                 other => {
                     return Err(grafeo_common::types::rdf::UnsupportedTermKind::of(other).into());
                 }
@@ -2008,9 +2003,7 @@ impl SparqlTranslator {
                     language: Some(lang.clone()),
                 })
             }
-            TripleComponent::BlankNode(label) => {
-                ast::TripleTerm::BlankNode(ast::BlankNode::Labeled(label.clone()))
-            }
+            TripleComponent::BlankNode(label) => ast::TripleTerm::BlankNode(label.clone()),
         })
     }
 

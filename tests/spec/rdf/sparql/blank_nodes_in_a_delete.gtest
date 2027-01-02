@@ -1,0 +1,419 @@
+# SPARQL: blank nodes in the three forms of DELETE
+#
+# A blank node in a DELETE names nothing that is stored: the SPARQL 1.1 grammar
+# (19.8, note 9) allows none in DELETE DATA, DELETE WHERE and the template of a
+# DELETE. Here a `[ ]` and a list in a template, a `[]` among the triples that a
+# DELETE WHERE deletes, and any blank node in DELETE DATA are syntax errors that
+# name the way out, a variable. Three forms have a clear meaning and run: a
+# `_:x` of the WHERE, `[ :p ?x ]` and a list in a DELETE WHERE, and any blank
+# node where it only chooses rows. Each of those gives what the same statement
+# with variables gives, which is the case after it.
+
+meta:
+  language: sparql
+  model: rdf
+  section: "19.8"
+  title: Blank nodes in a DELETE
+  dataset: empty
+  requires: [sparql, rdf]
+
+tests:
+
+  # ---------------------------------------------------------------------------
+  # The template of a DELETE
+  # ---------------------------------------------------------------------------
+
+  - name: a_template_refuses_a_bracket
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE { ?s :knows [ :name ?n ] } WHERE { ?s :knows ?x . ?x :name ?n }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: a_template_refuses_an_empty_bracket
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE { ?s :knows [] } WHERE { ?s :knows ?x }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: a_template_refuses_a_bracket_as_the_subject
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE { [ :name ?n ] :age ?a } WHERE { ?x :name ?n ; :age ?a }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: a_template_refuses_a_list
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE { ?s :likes ( 1 2 ) } WHERE { ?s :likes ?x }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: a_template_refuses_a_bracket_in_a_graph
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE { GRAPH :work { ?s :knows [ :name ?n ] } } WHERE { GRAPH :work { ?s :knows ?x . ?x :name ?n } }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: a_template_refuses_a_bracket_after_with
+    query: |
+      PREFIX : <http://ex.org/>
+      WITH :work DELETE { ?s :knows [ :name ?n ] } INSERT { ?s :met ?n } WHERE { ?s :knows ?x . ?x :name ?n }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: a_template_refuses_a_bracket_that_the_where_has_too
+    # The two brackets are two nodes, so the template's is bound by nothing.
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE { ?s :knows [ :name ?n ] } WHERE { ?s :knows [ :name ?n ] }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: a_template_with_variables_is_the_way_out
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :knows :gus , :jules . :gus :name "Gus" . :mia :age 28 }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE { ?s :knows ?x . ?x :name ?n } INSERT { ?s :met ?n } WHERE { ?s :knows ?x . ?x :name ?n }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/alix", "http://ex.org/knows", "http://ex.org/jules"]
+        - ["http://ex.org/alix", "http://ex.org/met", Gus]
+        - ["http://ex.org/mia", "http://ex.org/age", 28]
+
+  - name: a_template_reads_a_label_of_the_where
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :name "Alix" ; :age 31 . :gus :name "Gus" }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE { _:x :name ?n } WHERE { _:x :name ?n ; :age ?a }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/alix", "http://ex.org/age", 31]
+        - ["http://ex.org/gus", "http://ex.org/name", Gus]
+
+  - name: an_insert_template_beside_it_takes_a_bracket
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :city "Berlin" }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE { ?s :city ?c } INSERT { ?s :address [ :city ?c ] } WHERE { ?s :city ?c }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s ?c (isBLANK(?x) AS ?blank) WHERE { ?s :address ?x . ?x :city ?c }
+    expect:
+      rows:
+        - ["http://ex.org/alix", Berlin, true]
+
+  # ---------------------------------------------------------------------------
+  # DELETE WHERE
+  # ---------------------------------------------------------------------------
+
+  - name: delete_where_refuses_an_empty_bracket_as_an_object
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE WHERE { ?s :knows [] }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_where_refuses_an_empty_bracket_as_the_subject
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE WHERE { [] :name ?n }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_where_refuses_an_empty_bracket_with_a_space
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE WHERE { [ ] :name ?n }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_where_refuses_an_empty_bracket_in_a_bracket
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE WHERE { ?s :address [ :city [] ] }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_where_refuses_an_empty_bracket_in_a_list
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE WHERE { ?s :likes ( 1 [] ) }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_where_refuses_an_empty_bracket_in_a_graph
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE WHERE { ?s :name ?n . GRAPH :work { ?s :knows [] } }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_where_reads_a_bracket_in_a_bracket
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA {
+          :alix :address :a . :a :city :paris . :paris :name "Paris" .
+          :mia :address :b . :b :city :rome . :rome :name "Rome"
+        }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE WHERE { ?s :address [ :city [ :name "Paris" ] ] }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/mia", "http://ex.org/address", "http://ex.org/b"]
+        - ["http://ex.org/b", "http://ex.org/city", "http://ex.org/rome"]
+        - ["http://ex.org/rome", "http://ex.org/name", Rome]
+
+  - name: delete_where_with_variables_for_the_brackets
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA {
+          :alix :address :a . :a :city :paris . :paris :name "Paris" .
+          :mia :address :b . :b :city :rome . :rome :name "Rome"
+        }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE WHERE { ?s :address ?a . ?a :city ?c . ?c :name "Paris" }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/mia", "http://ex.org/address", "http://ex.org/b"]
+        - ["http://ex.org/b", "http://ex.org/city", "http://ex.org/rome"]
+        - ["http://ex.org/rome", "http://ex.org/name", Rome]
+
+  - name: delete_where_reads_two_brackets_as_two_nodes
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :knows :gus , :jules . :mia :knows :gus . :gus :name "Gus" . :jules :name "Jules" }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE WHERE { ?s :knows [ :name "Gus" ] , [ :name "Jules" ] }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/mia", "http://ex.org/knows", "http://ex.org/gus"]
+
+  - name: delete_where_reads_a_label
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :address :a . :a :city "Berlin" . :mia :address :b }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE WHERE { ?s :address _:x . _:x :city ?c }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/mia", "http://ex.org/address", "http://ex.org/b"]
+
+  - name: delete_where_reads_a_list
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :likes ( 1 2 ) . :mia :likes ( 1 3 ) }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE WHERE { ?s :likes ( 1 2 ) }
+    # The five triples of the other list stay.
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?who ?a ?b (COUNT(*) AS ?triples) WHERE { ?who :likes ( ?a ?b ) . ?s ?p ?o } GROUP BY ?who ?a ?b
+    expect:
+      rows:
+        - ["http://ex.org/mia", 1, 3, 5]
+
+  # ---------------------------------------------------------------------------
+  # Where a blank node only chooses rows
+  # ---------------------------------------------------------------------------
+
+  - name: delete_where_reads_an_empty_bracket_in_a_not_exists
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :name "Alix" ; :knows :gus . :mia :name "Mia" }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE WHERE { ?s :name ?n FILTER NOT EXISTS { ?s :knows [] } }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/alix", "http://ex.org/name", Alix]
+        - ["http://ex.org/alix", "http://ex.org/knows", "http://ex.org/gus"]
+
+  - name: delete_where_reads_a_variable_in_a_not_exists
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :name "Alix" ; :knows :gus . :mia :name "Mia" }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE WHERE { ?s :name ?n FILTER NOT EXISTS { ?s :knows ?x } }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/alix", "http://ex.org/name", Alix]
+        - ["http://ex.org/alix", "http://ex.org/knows", "http://ex.org/gus"]
+
+  - name: delete_where_reads_an_empty_bracket_in_an_optional
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :name "Alix" ; :knows :gus . :mia :name "Mia" }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE WHERE { ?s :name ?n OPTIONAL { ?s :knows [] } }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/alix", "http://ex.org/knows", "http://ex.org/gus"]
+
+  - name: delete_where_reads_a_variable_in_an_optional
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :name "Alix" ; :knows :gus . :mia :name "Mia" }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE WHERE { ?s :name ?n OPTIONAL { ?s :knows ?x } }
+    query: "SELECT ?s ?p ?o WHERE { ?s ?p ?o }"
+    expect:
+      rows:
+        - ["http://ex.org/alix", "http://ex.org/knows", "http://ex.org/gus"]
+
+  - name: the_where_of_a_delete_reads_brackets
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA {
+          :alix :age 31 ; :address :a . :a :city :paris . :paris :name "Paris" .
+          :mia :age 28 ; :address :b . :b :city :rome
+        }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE { ?s :age ?a } WHERE { ?s :age ?a ; :address [ :city [ :name [] ] ] }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s ?a WHERE { ?s :age ?a }
+    expect:
+      rows:
+        - ["http://ex.org/mia", 28]
+
+  - name: a_bracket_in_a_bracket_under_not_exists_chooses_the_rows
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA {
+          :alix :address :a . :a :city :paris . :paris :name "Paris" .
+          :mia :address :b . :b :city :rome . :rome :name "Rome"
+        }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE { ?s :address ?a } WHERE { ?s :address ?a FILTER NOT EXISTS { ?s :address [ :city [ :name "Paris" ] ] } }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s ?a WHERE { ?s :address ?a }
+    expect:
+      rows:
+        - ["http://ex.org/alix", "http://ex.org/a"]
+
+  - name: variables_under_not_exists_choose_the_same_rows
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA {
+          :alix :address :a . :a :city :paris . :paris :name "Paris" .
+          :mia :address :b . :b :city :rome . :rome :name "Rome"
+        }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE { ?s :address ?a } WHERE { ?s :address ?a FILTER NOT EXISTS { ?s :address ?x . ?x :city ?y . ?y :name "Paris" } }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s ?a WHERE { ?s :address ?a }
+    expect:
+      rows:
+        - ["http://ex.org/alix", "http://ex.org/a"]
+
+  # ---------------------------------------------------------------------------
+  # DELETE DATA
+  # ---------------------------------------------------------------------------
+
+  - name: delete_data_refuses_a_label
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE DATA { _:x :name "Alix" }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_data_refuses_an_empty_bracket
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE DATA { :alix :knows [] }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_data_refuses_a_bracket_in_a_graph
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE DATA { :alix :age 31 . GRAPH :work { :alix :knows [ :name "Gus" ] } }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_data_refuses_a_list
+    query: |
+      PREFIX : <http://ex.org/>
+      DELETE DATA { :alix :likes ( 1 2 ) }
+    expect:
+      error: "use a variable, such as ?x"
+      gql_status: "42001"
+
+  - name: delete_data_reads_the_empty_list
+    # `()` is the IRI rdf:nil, no blank node.
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :likes () . :mia :likes () }
+      - |
+        PREFIX : <http://ex.org/>
+        DELETE DATA { :alix :likes () }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s WHERE { ?s :likes () }
+    expect:
+      rows:
+        - ["http://ex.org/mia"]

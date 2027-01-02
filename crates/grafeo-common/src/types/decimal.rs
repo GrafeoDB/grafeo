@@ -572,10 +572,27 @@ impl Decimal {
     /// [`from_f64`]: Self::from_f64
     #[must_use]
     pub fn cmp_f64(&self, value: f64) -> Ordering {
+        self.cmp_float(value, Self::from_f64)
+    }
+
+    /// [`cmp_f64`](Self::cmp_f64) with a whole float by its shortest text too: how the bounds in
+    /// a file order the two, which is part of its format.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn cmp_f64_by_text(&self, value: f64) -> Ordering {
+        self.cmp_float(value, |value| Self::parse_digits(&value.to_string(), true))
+    }
+
+    /// Compares with a float by the decimal `decimal_of` makes of it.
+    fn cmp_float(
+        &self,
+        value: f64,
+        decimal_of: impl Fn(f64) -> Result<Self, DecimalError>,
+    ) -> Ordering {
         if value.is_nan() {
             return Ordering::Less;
         }
-        match Self::from_f64(value) {
+        match decimal_of(value) {
             Ok(other) => match self.cmp(&other) {
                 Ordering::Equal if other.to_f64() < value => Ordering::Less,
                 Ordering::Equal if other.to_f64() > value => Ordering::Greater,

@@ -20,8 +20,8 @@
 //!
 //! A zone map is the bytes in the chunk's own header. A chunk of any values
 //! has none there: here it has the zone map of its least and greatest value
-//! when its values order against each other and the two fit, and its kinds
-//! otherwise.
+//! when its values order against each other ([`order_in_file`]) and the two
+//! fit, and its kinds otherwise.
 //!
 //! An entry beside the wrong chunk would leave out rows with no error, so
 //! each names its chunk, and a reader compares them with the directory: each
@@ -29,6 +29,7 @@
 //! another. A stream that does not read, or names other chunks, makes the
 //! open read the graph whole.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
@@ -42,6 +43,7 @@ use crate::codec::column_chunk::{
 };
 use crate::execution::operators::value_utils::ValueKinds;
 use crate::graph::rowgroup::{Bound, ROWS_PER_GROUP, RangeWalk, column, locate};
+use crate::graph::traits::compare_for_range;
 
 /// The stream of a graph's zones.
 pub(super) const ZONES_STREAM: u32 = 2;
@@ -56,6 +58,20 @@ const NO_BOUNDS: u8 = 0;
 /// length is far below it.
 const KINDS: u8 = 0xFF;
 
+/// How `a` orders against `b` in the bounds of a file: as a range read orders them, but a whole
+/// float against a decimal by its shortest text. That is the order of every release with this
+/// layout, and a reader works the bounds out again and refuses others, so it changes with the
+/// layout only.
+fn order_in_file(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Decimal(a), Value::Float64(b)) if !b.is_nan() => Some(a.cmp_f64_by_text(*b)),
+        (Value::Float64(a), Value::Decimal(b)) if !a.is_nan() => {
+            Some(b.cmp_f64_by_text(*a).reverse())
+        }
+        _ => compare_for_range(a, b),
+    }
+}
+
 /// What is known of a chunk's values with the chunk on file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::graph::rowgroup) enum Bounds {
@@ -68,12 +84,12 @@ pub(in crate::graph::rowgroup) enum Bounds {
 }
 
 impl Bounds {
-    /// The bounds of a chunk of any `values`: the zone map of the range its
-    /// point view proves, when they order and the two fit, else their kinds.
+    /// The bounds of a chunk of any `values`: the zone map of their range,
+    /// when they order and the two fit, else their kinds.
     pub(in crate::graph::rowgroup) fn of_any_values(values: &[(u32, Value)]) -> Self {
         let mut walk = RangeWalk::default();
         for (index, (_, value)) in values.iter().enumerate() {
-            walk.take(index, value.clone());
+            walk.take(index, value.clone(), order_in_file);
             if walk.bound() == Bound::Any {
                 break;
             }
@@ -460,6 +476,180 @@ mod tests {
 
         let none = Zones::default();
         assert_eq!(read(&none, &[]).unwrap(), none);
+    }
+
+    /// The bounds of large numbers of several kinds are the bytes that 0.6.5 wrote for the same
+    /// rows, taken from its files: a reader works them out again and refuses any others. Each case
+    /// is an order of the rows, and which of the values are then the least and the greatest.
+    #[test]
+    fn the_bounds_of_large_numbers_are_those_of_0_6_5() {
+        fn check(values: &[(Value, &[u8])], cases: &[(&[usize], [usize; 2])]) {
+            for (order, [min, max]) in cases {
+                let rows: Vec<(u32, Value)> = (0..)
+                    .zip(order.iter().map(|&at| values[at].0.clone()))
+                    .collect();
+                let expected = [values[*min].1, values[*max].1].concat();
+                assert_eq!(
+                    Bounds::of_any_values(&rows),
+                    Bounds::ZoneMap(expected.into()),
+                    "{rows:?}"
+                );
+            }
+        }
+        let decimal =
+            |mantissa| Value::Decimal(grafeo_common::types::Decimal::new(mantissa, 0).unwrap());
+        check(
+            &[
+                (
+                    Value::Float64(1_152_921_504_606_846_976.0),
+                    b"\x03\x00\x00\x00\x00\x00\x00\xb0\x43",
+                ),
+                (
+                    Value::Int64(1_152_921_504_606_846_977),
+                    b"\x02\x01\x00\x00\x00\x00\x00\x00\x10",
+                ),
+                (
+                    decimal(1_152_921_504_606_847_000),
+                    b"\x11\x00\x18\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00",
+                ),
+            ],
+            &[
+                (&[0, 1, 2], [0, 2]),
+                (&[0, 2, 1], [0, 1]),
+                (&[1, 0, 2], [0, 2]),
+                (&[1, 2, 0], [0, 2]),
+                (&[2, 0, 1], [1, 2]),
+                (&[2, 1, 0], [0, 2]),
+            ],
+        );
+        check(
+            &[
+                (
+                    Value::Float64(1e23),
+                    b"\x03\xf6\x4a\xe1\xc7\x02\x2d\xb5\x44",
+                ),
+                (
+                    decimal(99_999_999_999_999_991_611_392),
+                    b"\x11\x00\x00\x00\x00\xf6\x4a\xe1\xc7\x02\x2d\x15\x00\x00\x00\x00\x00\x00",
+                ),
+                (
+                    decimal(99_999_999_999_999_995_000_000),
+                    b"\x11\x00\xc0\xb4\x33\xf6\x4a\xe1\xc7\x02\x2d\x15\x00\x00\x00\x00\x00\x00",
+                ),
+                (
+                    decimal(100_000_000_000_000_000_000_000),
+                    b"\x11\x00\x00\x00\x80\xf6\x4a\xe1\xc7\x02\x2d\x15\x00\x00\x00\x00\x00\x00",
+                ),
+            ],
+            &[
+                (&[0, 1], [1, 0]),
+                (&[0, 2], [2, 0]),
+                (&[0, 3], [0, 0]),
+                (&[1, 0], [1, 0]),
+                (&[2, 0], [2, 0]),
+                (&[3, 0], [3, 3]),
+            ],
+        );
+        check(
+            &[
+                (
+                    Value::Float64(1e38),
+                    b"\x03\xb1\xa1\x16\x2a\xd3\xce\xd2\x47",
+                ),
+                (
+                    decimal(99_999_999_999_999_997_748_809_823_456_034_029_568),
+                    b"\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc4\x86\x5a\xa8\x4c\x3b\x4b",
+                ),
+                (
+                    decimal(99_999_999_999_999_999_999_999_999_999_999_999_999),
+                    b"\x11\x00\xff\xff\xff\xff\x3f\x22\x8a\x09\x7a\xc4\x86\x5a\xa8\x4c\x3b\x4b",
+                ),
+            ],
+            &[
+                (&[0, 1, 2], [1, 0]),
+                (&[0, 2, 1], [1, 0]),
+                (&[1, 0, 2], [1, 0]),
+                (&[1, 2, 0], [1, 0]),
+                (&[2, 0, 1], [1, 0]),
+                (&[2, 1, 0], [1, 0]),
+            ],
+        );
+        check(
+            &[
+                (
+                    Value::Float64(-1_152_921_504_606_846_976.0),
+                    b"\x03\x00\x00\x00\x00\x00\x00\xb0\xc3",
+                ),
+                (
+                    Value::Int64(-1_152_921_504_606_846_977),
+                    b"\x02\xff\xff\xff\xff\xff\xff\xff\xef",
+                ),
+                (
+                    decimal(-1_152_921_504_606_847_000),
+                    b"\x11\x00\xe8\xff\xff\xff\xff\xff\xff\xef\xff\xff\xff\xff\xff\xff\xff\xff",
+                ),
+            ],
+            &[
+                (&[0, 1, 2], [2, 0]),
+                (&[0, 2, 1], [1, 0]),
+                (&[1, 0, 2], [2, 0]),
+                (&[1, 2, 0], [2, 0]),
+                (&[2, 0, 1], [2, 1]),
+                (&[2, 1, 0], [2, 0]),
+            ],
+        );
+        check(
+            &[
+                (
+                    Value::Float64(-1e23),
+                    b"\x03\xf6\x4a\xe1\xc7\x02\x2d\xb5\xc4",
+                ),
+                (
+                    decimal(-99_999_999_999_999_991_611_392),
+                    b"\x11\x00\x00\x00\x00\x0a\xb5\x1e\x38\xfd\xd2\xea\xff\xff\xff\xff\xff\xff",
+                ),
+                (
+                    decimal(-99_999_999_999_999_995_000_000),
+                    b"\x11\x00\x40\x4b\xcc\x09\xb5\x1e\x38\xfd\xd2\xea\xff\xff\xff\xff\xff\xff",
+                ),
+                (
+                    decimal(-100_000_000_000_000_000_000_000),
+                    b"\x11\x00\x00\x00\x80\x09\xb5\x1e\x38\xfd\xd2\xea\xff\xff\xff\xff\xff\xff",
+                ),
+            ],
+            &[
+                (&[0, 1], [0, 1]),
+                (&[0, 2], [0, 2]),
+                (&[0, 3], [0, 0]),
+                (&[1, 0], [0, 1]),
+                (&[2, 0], [0, 2]),
+                (&[3, 0], [3, 3]),
+            ],
+        );
+        check(
+            &[
+                (
+                    Value::Float64(-1e38),
+                    b"\x03\xb1\xa1\x16\x2a\xd3\xce\xd2\xc7",
+                ),
+                (
+                    decimal(-99_999_999_999_999_997_748_809_823_456_034_029_568),
+                    b"\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3c\x79\xa5\x57\xb3\xc4\xb4",
+                ),
+                (
+                    decimal(-99_999_999_999_999_999_999_999_999_999_999_999_999),
+                    b"\x11\x00\x01\x00\x00\x00\xc0\xdd\x75\xf6\x85\x3b\x79\xa5\x57\xb3\xc4\xb4",
+                ),
+            ],
+            &[
+                (&[0, 1, 2], [0, 1]),
+                (&[0, 2, 1], [0, 1]),
+                (&[1, 0, 2], [0, 1]),
+                (&[1, 2, 0], [0, 1]),
+                (&[2, 0, 1], [0, 1]),
+                (&[2, 1, 0], [0, 1]),
+            ],
+        );
     }
 
     /// What a zone says is what its chunk holds: its zone map, the least and

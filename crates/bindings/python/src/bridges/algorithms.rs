@@ -777,11 +777,11 @@ impl PyAlgorithms {
     ///         random jump and the score of a node with no way out go back
     ///         to them, in equal parts. What is near them scores higher. A
     ///         node they cannot reach scores 0, and so can a node farther
-    ///         away than the walk gets before it settles: a smaller
-    ///         ``tolerance`` reaches farther. The order of the list and
-    ///         repeats in it change nothing. An empty list, and a node the
-    ///         graph or the projection does not hold, raise GrafeoError.
-    ///         Cannot be given with ``key`` yet.
+    ///         away than the walk gets before it stops: a smaller
+    ///         ``tolerance`` and a larger ``max_iterations`` reach farther.
+    ///         The order of the list and repeats in it change nothing. An
+    ///         empty list, and a node the graph or the projection does not
+    ///         hold, raise GrafeoError. Cannot be given with ``key`` yet.
     ///     key: A node property every node in scope holds, each with its own
     ///         value (an id from outside the database). The result is keyed by
     ///         it instead of the node id, in key order, and the algorithm runs

@@ -197,8 +197,8 @@ pub fn pagerank(
 /// [`pagerank`] from chosen nodes (personalized PageRank): the walk starts at `sources`, and
 /// both its random jump and the score of a node with no way out go back to them, in equal
 /// parts. No node is left out, but what is near the sources scores higher. A node the sources
-/// cannot reach scores 0, and so can a node farther away than the walk gets before it settles:
-/// a smaller `tolerance` reaches farther.
+/// cannot reach scores 0, and so can a node farther away than the walk gets before it stops: a
+/// smaller `tolerance` and a larger `max_iterations` reach farther.
 ///
 /// `sources` is a list of node ids, and the order of the list and repeats in it change nothing.
 /// With every node of the graph in it, the scores are [`pagerank`]'s to the last bit.

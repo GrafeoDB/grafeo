@@ -61,6 +61,8 @@ pub struct Parser<'a> {
     double_quoted: std::cell::Cell<NameLimit>,
     /// The variables read so far that are called `inf`, `infinity` or `nan`.
     float_words: FloatWords,
+    /// Whether the pattern being read is one to insert, which has no dash alone for an edge (16.5).
+    inserting: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -84,6 +86,7 @@ impl<'a> Parser<'a> {
             name_quote: '`',
             double_quoted: std::cell::Cell::new(NameLimit::new(max)),
             float_words: FloatWords::default(),
+            inserting: false,
         }
     }
 
@@ -116,6 +119,7 @@ impl<'a> Parser<'a> {
             name_quote: '"',
             double_quoted: std::cell::Cell::new(names.cleared()),
             float_words: FloatWords::default(),
+            inserting: false,
         };
         let clause = parser.parse_match_clause();
         *nesting = parser.nesting;
@@ -2636,7 +2640,7 @@ impl<'a> Parser<'a> {
     fn parse_edge_pattern(&mut self) -> Result<EdgePattern> {
         // Handle both styles:
         // 1. `-[...]->` or `-[:TYPE]->` or `-[:TYPE*1..3]->` (direction determined by trailing arrow)
-        // 2. `->` or `<-` or `--` (direction determined by leading arrow)
+        // 2. `->`, `<-`, `-` or `--` (direction determined by leading arrow)
 
         let mut edge_where_clause = None;
         let (variable, types, mut min_hops, mut max_hops, properties, direction) =
@@ -2649,6 +2653,7 @@ impl<'a> Parser<'a> {
                     return self.parse_simplified_edge(false);
                 }
 
+                let bracketed = self.current.kind == TokenKind::LBracket;
                 // Parse [variable:TYPE*min..max {props}]
                 let (var, edge_types, min_h, max_h, props) =
                     if self.current.kind == TokenKind::LBracket {
@@ -2712,8 +2717,15 @@ impl<'a> Parser<'a> {
                 } else if self.current.kind == TokenKind::Minus {
                     self.advance();
                     EdgeDirection::Undirected
-                } else {
+                } else if bracketed {
                     return Err(self.error("Expected -> or - after edge pattern"));
+                } else if self.inserting {
+                    return Err(
+                        self.error("A new edge needs a direction and a type: (a)-[:TYPE]->(b)")
+                    );
+                } else {
+                    // A dash alone, `(a)-(b)`: an edge in any direction (16.7)
+                    EdgeDirection::Undirected
                 };
 
                 (var, edge_types, min_h, max_h, props, dir)
@@ -5339,6 +5351,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_property_map(&mut self) -> Result<Vec<(String, Expression)>> {
+        // A subquery in a value matches its patterns.
+        let inserting = std::mem::take(&mut self.inserting);
         self.expect(TokenKind::LBrace)?;
 
         let mut properties = Vec::new();
@@ -5364,6 +5378,7 @@ impl<'a> Parser<'a> {
         }
 
         self.expect(TokenKind::RBrace)?;
+        self.inserting = inserting;
         Ok(properties)
     }
 
@@ -5376,6 +5391,7 @@ impl<'a> Parser<'a> {
         };
         self.advance();
 
+        self.inserting = true;
         let mut patterns = Vec::new();
         patterns.push(self.parse_pattern()?);
 
@@ -5383,6 +5399,7 @@ impl<'a> Parser<'a> {
             self.advance();
             patterns.push(self.parse_pattern()?);
         }
+        self.inserting = false;
         for pattern in &patterns {
             self.check_one_type_each(keyword, pattern)?;
         }
@@ -10437,6 +10454,57 @@ mod tests {
         assert_eq!(edges[0].direction, EdgeDirection::Undirected);
         assert!(edges[0].variable.is_none());
         assert!(edges[0].types.is_empty(), "expected empty");
+    }
+
+    /// A dash alone is an edge in any direction (16.7), which takes a quantifier like any other;
+    /// after a bracket the closing dash stays needed, and between values it stays a minus.
+    #[test]
+    fn a_dash_alone_is_an_edge_in_any_direction() {
+        for (query, hops) in [
+            ("MATCH (a)-(b) RETURN a", (None, None)),
+            ("MATCH (a)-{1,3}(b) RETURN a", (Some(1), Some(3))),
+            ("MATCH TRAIL (a)-+(b) RETURN a", (Some(1), None)),
+        ] {
+            let result = Parser::new(query).parse().expect(query);
+            let edges = get_first_path_edges(&result);
+            assert_eq!(edges.len(), 1, "{query}");
+            assert_eq!(edges[0].direction, EdgeDirection::Undirected, "{query}");
+            assert_eq!((edges[0].min_hops, edges[0].max_hops), hops, "{query}");
+        }
+        let result = Parser::new("MATCH (a)-(b)-(c) RETURN a").parse().unwrap();
+        assert_eq!(get_first_path_edges(&result).len(), 2);
+        assert!(Parser::new("MATCH (a)-[r](b) RETURN a").parse().is_err());
+        assert!(
+            Parser::new("MATCH (a), (b) RETURN (a.v)-(b.v) AS d")
+                .parse()
+                .is_ok()
+        );
+    }
+
+    /// An inserted edge is no dash alone (16.5), which a subquery in an inserted property still
+    /// reads.
+    #[test]
+    fn a_dash_alone_is_no_edge_to_insert() {
+        for query in [
+            "INSERT (:A)-(:B)",
+            "CREATE (:A)-(:B)",
+            "MATCH (a), (b) INSERT (a)-(b)",
+            "INSERT (:A)-[:R]->(:B)-(:C)",
+            "INSERT (:A), (:B)-(:C)",
+            "INSERT (:A {n: COUNT { MATCH (a)-(b) }})-(:B)",
+        ] {
+            let error = Parser::new(query).parse().expect_err(query).to_string();
+            assert!(error.contains("a direction and a type"), "{query}: {error}");
+        }
+        for query in [
+            "INSERT (:A)->(:B)",
+            "INSERT (:A)~(:B)",
+            "INSERT (:A)-[]-(:B)",
+            "INSERT (:A {n: COUNT { MATCH (a)-(b) }})-[:R {m: EXISTS { (a)-(b) }}]->(:B)",
+            "INSERT (:A) NEXT MATCH (a)-(b) RETURN a",
+        ] {
+            assert!(Parser::new(query).parse().is_ok(), "{query}");
+        }
     }
 
     #[test]

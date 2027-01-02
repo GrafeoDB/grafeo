@@ -2300,7 +2300,7 @@ mod tests {
     fn test_error_edge_missing_bracket() {
         parse_err(
             "SELECT * FROM GRAPH_TABLE (
-                MATCH (a:Person)-(b:Person)
+                MATCH (a:Person)-[(b:Person)
                 COLUMNS (a.name AS name)
             )",
         );

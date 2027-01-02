@@ -17,6 +17,7 @@ Fix release: after a file was opened, a lookup could miss a number in a property
 - **Large floats compare with decimals by their value** ([#907](https://github.com/GrafeoDB/grafeo/issues/907)): `ORDER BY` over integers, decimals and floats past 2^53 no longer depends on the order they were stored in, and SPARQL compares a number with an `xsd:double` as two doubles. `toDecimal`, `CAST` and a `DECIMAL` property take the exact value of such a float too (`toDecimal(1e23)` is `99999999999999991611392`), so a `DECIMAL` that 0.6.5 stored from one is no longer equal to that float.
 - **A SPARQL property path can start with `a`**: `?x a/rdfs:subClassOf* ex:Animal`, `a|ex:kind` and `a+` were syntax errors unless the path stood in parentheses.
 - **Normalized betweenness centrality is no longer twice too high**: a score is the share of ordered pairs of other nodes, at most 1, as in NetworkX. Normalized is the default, so a threshold on these scores has to be halved; the ranking and `normalized: false` are unchanged.
+- **`(a)-(b)` matches an edge in either direction** in GQL and SQL/PGQ ([#575](https://github.com/GrafeoDB/grafeo/issues/575)), like `(a)-[]-(b)`; it was a syntax error.
 
 ### Contributors
 

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use grafeo_adapters::plugins::algorithms::{
     label_propagation, label_propagation_in_order, louvain, louvain_in_order, order_by_key,
-    pagerank, pagerank_in_order,
+    pagerank, pagerank_in_order, personalized_pagerank, personalized_pagerank_in_order,
 };
 use grafeo_common::types::{NodeId, PropertyKey, Value};
 use grafeo_core::graph::GraphStore as _;
@@ -154,6 +154,58 @@ fn pagerank_bits(store: &RowGroupStore, keyed: bool, directed: bool) -> BTreeMap
     )
 }
 
+/// PageRank from the nodes of the abstract graph in `sources`, each found by its key: in
+/// key order, or in the order of the node ids.
+fn personalized_bits(
+    store: &RowGroupStore,
+    sources: &[usize],
+    keyed: bool,
+    directed: bool,
+) -> BTreeMap<String, u64> {
+    let ordered = order_by_key(store, ReadView::latest(), "key").unwrap();
+    let nodes: Vec<NodeId> = ordered.iter().map(|(node, _)| *node).collect();
+    let sources: Vec<NodeId> = sources
+        .iter()
+        .map(|&i| {
+            let wanted = Value::from(key(i));
+            let found = ordered.iter().find(|(_, value)| *value == wanted);
+            found
+                .unwrap_or_else(|| panic!("no node has the key {wanted}"))
+                .0
+        })
+        .collect();
+    let scores = if keyed {
+        personalized_pagerank_in_order(
+            store,
+            ReadView::latest(),
+            &nodes,
+            &sources,
+            0.85,
+            100,
+            1e-12,
+            directed,
+        )
+        .unwrap()
+    } else {
+        personalized_pagerank(
+            store,
+            ReadView::latest(),
+            &sources,
+            0.85,
+            100,
+            1e-12,
+            directed,
+        )
+        .unwrap()
+    };
+    by_key(
+        store,
+        scores
+            .into_iter()
+            .map(|(node, score)| (node, score.to_bits())),
+    )
+}
+
 /// Louvain's communities by key, with the modularity's bits.
 fn louvain_by_key(store: &RowGroupStore, keyed: bool) -> (BTreeMap<String, u64>, u64) {
     let result = if keyed {
@@ -208,6 +260,35 @@ fn results_in_key_order_do_not_depend_on_the_insertion_order() {
         label_propagation_by_key(&forward, true),
         label_propagation_by_key(&backward, true)
     );
+}
+
+/// From chosen nodes too: in key order, PageRank from the same keys returns the same bits
+/// for the graph loaded forward and reversed, whatever order the sources are given in.
+/// Without a key the scores differ between the two loads, so the test is not vacuous.
+#[test]
+fn pagerank_from_sources_in_key_order_does_not_depend_on_the_insertion_order() {
+    let (nodes, edges) = code_graph(MODULES);
+    let forward = load(nodes, &edges, false);
+    let backward = load(nodes, &edges, true);
+    // The root, the first module and the last function.
+    let last = nodes - 1;
+
+    for directed in [true, false] {
+        let scores = personalized_bits(&forward, &[0, 1, last], true, directed);
+        assert_eq!(
+            scores,
+            personalized_bits(&backward, &[last, 0, 1, 0], true, directed),
+            "directed {directed}"
+        );
+        // The sources are ranked from, and not every node.
+        assert_ne!(scores[&key(0)], 0.0_f64.to_bits());
+        assert_ne!(scores, pagerank_bits(&forward, true, directed));
+        assert_ne!(
+            personalized_bits(&forward, &[0, 1, last], false, directed),
+            personalized_bits(&backward, &[0, 1, last], false, directed),
+            "without a key the insertion order shows, directed {directed}"
+        );
+    }
 }
 
 /// With keys that sort like the node ids, the key order is the id order, and

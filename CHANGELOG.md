@@ -20,6 +20,7 @@ Fix release: after a file was opened, a lookup could miss a number in a property
 - **`(a)-(b)` matches an edge in either direction** in GQL and SQL/PGQ ([#575](https://github.com/GrafeoDB/grafeo/issues/575)), like `(a)-[]-(b)`; it was a syntax error.
 - **Cypher's `SET` and `REMOVE` take a variable in parentheses** ([#800](https://github.com/GrafeoDB/grafeo/issues/800)): `SET (n).name = 'Gus'` and `REMOVE (n).name` were syntax errors.
 - **Cypher reads the smallest integer in hexadecimal and octal** ([#800](https://github.com/GrafeoDB/grafeo/issues/800)): `-0x8000000000000000` and `-0o1000000000000000000000` were errors, while `-9223372036854775808` was read.
+- **Cypher's `DELETE` takes an expression** ([#797](https://github.com/GrafeoDB/grafeo/issues/797)): `DETACH DELETE ns[0]` and `DELETE m.key` delete the node or edge the expression gives, as in GQL; only a variable was accepted.
 
 ### Contributors
 

@@ -154,12 +154,6 @@ s5_create_a_pattern_with_multiple_hops_and_varying_directions_control = { issue 
 s1_detach_deleting_paths = { issue = "#797", note = "syntax not supported yet" }
 
 [Delete5]
-s1_delete_node_from_a_list = { issue = "#797", note = "syntax not supported yet" }
-s2_delete_relationship_from_a_list = { issue = "#797", note = "syntax not supported yet" }
-s3_delete_nodes_from_a_map = { issue = "#797", note = "syntax not supported yet" }
-s4_delete_relationships_from_a_map = { issue = "#797", note = "syntax not supported yet" }
-s5_detach_delete_nodes_from_nested_map_list = { issue = "#797", note = "syntax not supported yet" }
-s6_delete_relationships_from_nested_map_list = { issue = "#797", note = "syntax not supported yet" }
 s7_delete_paths_from_nested_map_list = { issue = "#797", note = "syntax not supported yet" }
 
 [ExistentialSubquery2]

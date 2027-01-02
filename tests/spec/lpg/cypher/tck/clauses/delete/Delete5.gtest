@@ -43,9 +43,6 @@ tests:
 
   # [1] Delete node from a list
   - name: s1_delete_node_from_a_list
-    xfail:
-      spec: "openCypher TCK 2024.3 Delete5: [1] Delete node from a list"
-      issue: "#797"
     setup:
       - |
         CREATE (u:User)
@@ -67,9 +64,6 @@ tests:
 
   # [2] Delete relationship from a list
   - name: s2_delete_relationship_from_a_list
-    xfail:
-      spec: "openCypher TCK 2024.3 Delete5: [2] Delete relationship from a list"
-      issue: "#797"
     setup:
       - |
         CREATE (u:User)
@@ -90,9 +84,6 @@ tests:
 
   # [3] Delete nodes from a map
   - name: s3_delete_nodes_from_a_map
-    xfail:
-      spec: "openCypher TCK 2024.3 Delete5: [3] Delete nodes from a map"
-      issue: "#797"
     setup:
       - |
         CREATE (:User), (:User)
@@ -108,9 +99,6 @@ tests:
 
   # [4] Delete relationships from a map
   - name: s4_delete_relationships_from_a_map
-    xfail:
-      spec: "openCypher TCK 2024.3 Delete5: [4] Delete relationships from a map"
-      issue: "#797"
     setup:
       - |
         CREATE (a:User), (b:User)
@@ -127,9 +115,6 @@ tests:
 
   # [5] Detach delete nodes from nested map/list
   - name: s5_detach_delete_nodes_from_nested_map_list
-    xfail:
-      spec: "openCypher TCK 2024.3 Delete5: [5] Detach delete nodes from nested map/list"
-      issue: "#797"
     setup:
       - |
         CREATE (a:User), (b:User)
@@ -147,9 +132,6 @@ tests:
 
   # [6] Delete relationships from nested map/list
   - name: s6_delete_relationships_from_nested_map_list
-    xfail:
-      spec: "openCypher TCK 2024.3 Delete5: [6] Delete relationships from nested map/list"
-      issue: "#797"
     setup:
       - |
         CREATE (a:User), (b:User)

@@ -23,7 +23,7 @@ use crate::query::plan::{
     CountExpr, FilterOp, LimitOp, LogicalExpression, LogicalOperator, SkipOp, SortKey, SortOp,
 };
 #[cfg(any(feature = "gql", feature = "cypher"))]
-use crate::query::plan::{CreateElement, CreateOp, PatternElements};
+use crate::query::plan::{CreateElement, CreateOp, DeleteOp, PatternElements};
 #[cfg(any(feature = "gql", feature = "cypher", feature = "sparql", test))]
 use crate::query::plan::{DistinctColumns, DistinctOp};
 #[cfg(any(
@@ -1241,6 +1241,46 @@ pub(crate) fn project_columns(input: LogicalOperator, columns: Vec<String>) -> L
         input: Box::new(input),
         pass_through_input: false,
         group_variables: Vec::new(),
+    })
+}
+
+/// A `DELETE` of `items` on the rows of `input`. The items that are not
+/// variables are projected below it into generated names, so each is evaluated
+/// before anything is deleted.
+#[cfg(any(feature = "gql", feature = "cypher"))]
+pub(crate) fn delete_items(
+    items: Vec<LogicalExpression>,
+    detach: bool,
+    mut input: LogicalOperator,
+) -> LogicalOperator {
+    let mut projections = Vec::new();
+    let variables = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| match item {
+            LogicalExpression::Variable(name) => name,
+            expression => {
+                let name = format!("__delete_expr_{i}");
+                projections.push(Projection {
+                    expression,
+                    alias: Some(name.clone()),
+                });
+                name
+            }
+        })
+        .collect();
+    if !projections.is_empty() {
+        input = LogicalOperator::Project(ProjectOp {
+            projections,
+            input: Box::new(input),
+            pass_through_input: true,
+            group_variables: Vec::new(),
+        });
+    }
+    LogicalOperator::Delete(DeleteOp {
+        variables,
+        detach,
+        input: Box::new(input),
     })
 }
 

@@ -80,6 +80,9 @@ algs = db.algorithms
 scores = algs.betweenness_centrality()
 ```
 
+By default a score is the share of the ordered pairs of other nodes whose shortest
+paths pass through the node, at most 1; `normalized=False` gives the plain sum.
+
 ### Use Cases
 
 - Identifying bridges/brokers

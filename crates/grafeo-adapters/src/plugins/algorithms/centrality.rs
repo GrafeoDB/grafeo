@@ -568,7 +568,8 @@ fn out_neighbors(
 /// # Arguments
 ///
 /// * `store` - The graph store
-/// * `normalized` - Whether to normalize by 2/((n-1)(n-2)) for directed graphs
+/// * `normalized` - Whether to divide by (n-1)(n-2), the number of ordered pairs
+///   of other nodes, so that a score is at most 1
 ///
 /// # Returns
 ///
@@ -690,7 +691,7 @@ pub(crate) fn betweenness_centrality_on(
 
     // Normalize if requested
     if normalized && n > 2 {
-        let norm = 2.0 / ((n - 1) * (n - 2)) as f64;
+        let norm = 1.0 / ((n - 1) * (n - 2)) as f64;
         for (_, v) in &mut centrality {
             *v *= norm;
         }
@@ -1195,12 +1196,32 @@ mod tests {
 
     #[test]
     fn test_betweenness_centrality_normalized() {
-        let store = create_test_graph();
-        let scores = betweenness_centrality(&store, ReadView::latest(), true).unwrap();
+        let scores = |size: u64, edges: &[(u64, u64)]| {
+            let store = RowGroupStore::new();
+            let nodes: Vec<NodeId> = (0..size).map(|_| store.create_node(&["Node"])).collect();
+            for &(from, to) in edges {
+                store.create_edge(NodeId::new(from), NodeId::new(to), "EDGE");
+            }
+            let scores = betweenness_centrality(&store, ReadView::latest(), true).unwrap();
+            nodes.iter().map(|node| scores[node]).collect::<Vec<_>>()
+        };
 
-        // Normalized scores should be between 0 and 1
-        for (_, &score) in &scores {
-            assert!(score >= 0.0);
+        // The scores networkx gives for the same directed graphs: a path, a
+        // star with edges both ways, and a cycle.
+        let third = 1.0 / 3.0;
+        for (size, edges, expected) in [
+            (4, &[(0, 1), (1, 2), (2, 3)][..], [0.0, third, third, 0.0]),
+            (
+                4,
+                &[(0, 1), (1, 0), (0, 2), (2, 0), (0, 3), (3, 0)],
+                [1.0, 0.0, 0.0, 0.0],
+            ),
+            (4, &[(0, 1), (1, 2), (2, 3), (3, 0)], [0.5; 4]),
+        ] {
+            let found = scores(size, edges);
+            for (score, expected) in found.iter().zip(expected) {
+                assert!((score - expected).abs() < 1e-12, "{edges:?}: {found:?}");
+            }
         }
     }
 

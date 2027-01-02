@@ -239,7 +239,8 @@ const GOLDEN: &[(&str, u64)] = &[
     ("ktruss", 0xa60d0757ba8bd32a),
     // 0.6.0: the same edge order sums the shortest-path shares in another
     // order (the last bits of some scores).
-    ("betweenness_centrality", 0xdc8c2d83222ad65d),
+    // 0.6.6: a normalized score is the share of ordered pairs, half of before.
+    ("betweenness_centrality", 0x492e003c4baf0b25),
     ("closeness_centrality", 0x6474cd4c532e5eac),
 ];
 

@@ -1,0 +1,68 @@
+# SPARQL CONSTRUCT WHERE short form (SPARQL 1.1 sec 16.2.4)
+#
+# `CONSTRUCT WHERE { pattern }` is the short form of
+# `CONSTRUCT { pattern } WHERE { pattern }`: the triple template is the WHERE
+# pattern itself. It is allowed only for a triples template (a basic graph
+# pattern). The long form is the control and the oracle.
+
+meta:
+  language: sparql
+  model: rdf
+  section: "16.2.4"
+  title: CONSTRUCT WHERE short form
+  dataset: empty
+  requires: [sparql, rdf]
+
+tests:
+
+  - name: construct_where_short_form_builds_the_matched_triples
+    xfail:
+      spec: "SPARQL 1.1 16.2.4: CONSTRUCT WHERE { pattern } uses the WHERE pattern as the template"
+      issue: "fix in 0.6.7"
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/a> <http://ex.org/knows> <http://ex.org/b> .
+          <http://ex.org/b> <http://ex.org/knows> <http://ex.org/c> .
+          <http://ex.org/a> <http://ex.org/age> 30 .
+        }
+    query: "CONSTRUCT WHERE { ?s <http://ex.org/knows> ?o }"
+    expect:
+      columns: [subject, predicate, object]
+      terms:
+        - ['<http://ex.org/a>', '<http://ex.org/knows>', '<http://ex.org/b>']
+        - ['<http://ex.org/b>', '<http://ex.org/knows>', '<http://ex.org/c>']
+
+  - name: construct_where_short_form_with_a_two_triple_pattern
+    xfail:
+      spec: "SPARQL 1.1 16.2.4: the template is the whole basic graph pattern of the WHERE"
+      issue: "fix in 0.6.7"
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/a> <http://ex.org/knows> <http://ex.org/b> .
+          <http://ex.org/b> <http://ex.org/knows> <http://ex.org/c> .
+        }
+    query: "CONSTRUCT WHERE { ?s <http://ex.org/knows> ?o . ?o <http://ex.org/knows> ?z }"
+    expect:
+      columns: [subject, predicate, object]
+      terms:
+        - ['<http://ex.org/a>', '<http://ex.org/knows>', '<http://ex.org/b>']
+        - ['<http://ex.org/b>', '<http://ex.org/knows>', '<http://ex.org/c>']
+
+  - name: the_long_form_builds_the_same_triples
+    # Control: the explicit template form the short form stands in
+    # for returns the same two triples.
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/a> <http://ex.org/knows> <http://ex.org/b> .
+          <http://ex.org/b> <http://ex.org/knows> <http://ex.org/c> .
+          <http://ex.org/a> <http://ex.org/age> 30 .
+        }
+    query: "CONSTRUCT { ?s <http://ex.org/knows> ?o } WHERE { ?s <http://ex.org/knows> ?o }"
+    expect:
+      columns: [subject, predicate, object]
+      terms:
+        - ['<http://ex.org/a>', '<http://ex.org/knows>', '<http://ex.org/b>']
+        - ['<http://ex.org/b>', '<http://ex.org/knows>', '<http://ex.org/c>']

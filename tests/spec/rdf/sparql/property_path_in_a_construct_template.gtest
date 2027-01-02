@@ -1,0 +1,45 @@
+# A property path in a SPARQL CONSTRUCT template is rejected
+#
+# SPARQL 1.1 grammar [73] ConstructTemplate holds [74] ConstructTriples, built
+# from [75] TriplesSameSubject whose predicate is [78] Verb (a VarOrIri), not a
+# property path: a path ([88] Path) is only in the WHERE pattern via [83]
+# PropertyListPathNotEmpty. So `?x ex:p/ex:q ?y` in a template has no grammar and
+# must be rejected, as the INSERT template does, which is the control.
+
+meta:
+  language: sparql
+  model: rdf
+  section: "16.2"
+  title: a property path in a CONSTRUCT template is rejected
+  dataset: empty
+  requires: [sparql, rdf]
+
+tests:
+
+  - name: a_path_beside_a_plain_triple_in_a_construct_template_is_rejected
+    xfail:
+      spec: "SPARQL 1.1 grammar [73] ConstructTemplate, [74] ConstructTriples, [78] Verb: a template predicate is a VarOrIri, not a property path"
+      issue: "fix in 0.6.7"
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/r> <http://ex.org/b> }"
+    query: "CONSTRUCT { ?x <http://ex.org/p>/<http://ex.org/q> ?y . ?x <http://ex.org/r> ?y } WHERE { ?x <http://ex.org/r> ?y }"
+    expect:
+      error: "property path"
+
+  - name: a_path_alone_in_a_construct_template_is_rejected
+    xfail:
+      spec: "SPARQL 1.1 grammar [73] ConstructTemplate, [74] ConstructTriples, [78] Verb: a template predicate is a VarOrIri, not a property path"
+      issue: "fix in 0.6.7"
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/r> <http://ex.org/b> }"
+    query: "CONSTRUCT { ?x <http://ex.org/p>/<http://ex.org/q> ?y } WHERE { ?x <http://ex.org/r> ?y }"
+    expect:
+      error: "property path"
+
+  - name: a_path_in_an_insert_template_is_rejected
+    # Control: the INSERT template rejects a property path.
+    setup:
+      - "INSERT DATA { <http://ex.org/a> <http://ex.org/r> <http://ex.org/b> }"
+    query: "INSERT { ?x <http://ex.org/p>/<http://ex.org/q> ?y } WHERE { ?x <http://ex.org/r> ?y }"
+    expect:
+      error: "property path"

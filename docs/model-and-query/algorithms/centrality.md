@@ -26,6 +26,37 @@ for node_id, score in scores.items():
     print(f"Node {node_id}: {score:.4f}")
 ```
 
+### From Chosen Nodes
+
+`sources` ranks from the given nodes instead of from every node (a
+personalized PageRank). The walk starts at them, and both its random jump and
+the score of a node with no way out go back to them, in equal parts. What is
+near them scores higher. A node they cannot reach scores 0, and so can a node
+farther away than the walk gets before it settles: a smaller `tolerance`
+reaches farther.
+
+```python
+home = db.create_node(["Page"], {"name": "home"})
+about = db.create_node(["Page"], {"name": "about"})
+db.create_edge(home.id, about.id, "LINKS", {})
+
+scores = db.algorithms.pagerank(sources=[home.id])
+```
+
+```sql
+CALL grafeo.pagerank({sources: [12, 40]}) YIELD node_id, score
+```
+
+`sources` is a list of node ids, and the order of the list and repeats in it
+change nothing. An empty list is an error, and so is a source that is not a
+node of the graph, or of the projection, being ranked. A procedure argument is
+a constant, so ids from an earlier query go in as a parameter:
+`CALL grafeo.pagerank({sources: $ids})`.
+
+With `damping` at 1 there is no random jump, so the sources only set where the
+walk starts and where the score of a dead end returns; on a graph that cycles
+the scores may never settle, and `CALL` warns when they have not.
+
 ### Use Cases
 
 - Search engine ranking

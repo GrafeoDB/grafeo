@@ -80,7 +80,7 @@ pub use shortest_path::{
 // Centrality algorithms
 pub use centrality::{
     DegreeCentralityResult, betweenness_centrality, closeness_centrality, degree_centrality,
-    degree_centrality_normalized, pagerank, pagerank_in_order,
+    degree_centrality_normalized, pagerank, pagerank_in_order, personalized_pagerank,
 };
 
 // Node order by a key (#566 `key=`)

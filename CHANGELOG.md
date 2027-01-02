@@ -9,6 +9,7 @@ Speed release, built around a new query engine. The file format is that of 0.6.5
 ### Added
 
 - **RDF quads go in with one call from Rust** ([#855](https://github.com/GrafeoDB/grafeo/pull/855)): `Session::insert_rdf_quads` adds triples to the default graph and named graphs as one statement, in the session's transaction when one is open. `Session::contains_rdf_quad` tells whether a graph holds a triple, as that session sees it; both are experimental.
+- **PageRank from chosen nodes** ([#889](https://github.com/GrafeoDB/grafeo/issues/889)): `CALL grafeo.pagerank({sources: [12, 40]})` and Python's `db.algorithms.pagerank(sources=[12, 40])` rank from the given nodes, a personalized PageRank. The walk starts at them and returns to them, so what is near them scores higher and a node they cannot reach scores 0; with every node as a source the scores are exactly those of a plain PageRank, which is unchanged. An empty list, and a source id that names no node of the graph or the projection being ranked, fail with `GRAFEO-Q006` (a negative id with `GRAFEO-V001` in `CALL`, as for other node-id arguments). From Rust it is `grafeo_adapters::plugins::algorithms::personalized_pagerank`. With Python's `key=`, `sources` is refused for now.
 
 ### Contributors
 

@@ -36,6 +36,15 @@ fn key_error(message: String) -> PyGrafeoError {
     )))
 }
 
+/// The error of `sources=` given with `key=`: whether a source is then a key or a node id is
+/// not settled (#889), so the two are not taken together yet.
+fn sources_with_key() -> Error {
+    Error::from(QueryError::new(
+        QueryErrorKind::InvalidParameterValue,
+        "pagerank: 'sources' cannot be given with 'key' yet".to_string(),
+    ))
+}
+
 /// The nodes of `store` in the order of `key` with their values, or `None`
 /// without a key. Raised before the algorithm runs: a node without the key
 /// and two with equal values. A value that cannot be read raises the read's
@@ -763,6 +772,16 @@ impl PyAlgorithms {
     ///         simple undirected graph: each pair of connected nodes once, in
     ///         both directions, whatever the edge types or count; self-loops
     ///         are ignored.
+    ///     sources: A list of node IDs to rank from (default: every node), for
+    ///         a personalized PageRank: the walk starts at them, and both its
+    ///         random jump and the score of a node with no way out go back
+    ///         to them, in equal parts. What is near them scores higher. A
+    ///         node they cannot reach scores 0, and so can a node farther
+    ///         away than the walk gets before it settles: a smaller
+    ///         ``tolerance`` reaches farther. The order of the list and
+    ///         repeats in it change nothing. An empty list, and a node the
+    ///         graph or the projection does not hold, raise GrafeoError.
+    ///         Cannot be given with ``key`` yet.
     ///     key: A node property every node in scope holds, each with its own
     ///         value (an id from outside the database). The result is keyed by
     ///         it instead of the node id, in key order, and the algorithm runs
@@ -772,15 +791,21 @@ impl PyAlgorithms {
     ///
     /// Returns:
     ///     Dict mapping node ID (or key) to PageRank score
-    #[pyo3(signature = (damping=None, max_iterations=None, tolerance=None, directed=None, *, projection=None, key=None))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each Python keyword argument is a parameter"
+    )]
+    #[pyo3(signature = (damping=None, max_iterations=None, tolerance=None, directed=None, *, sources=None, projection=None, key=None))]
     fn pagerank(
         &self,
         damping: Option<f64>,
         max_iterations: Option<i64>,
         tolerance: Option<f64>,
         directed: Option<bool>,
+        sources: Option<Vec<u64>>,
         projection: Option<&str>,
         key: Option<&str>,
+        py: Python<'_>,
     ) -> PyResult<Py<PyAny>> {
         let params = checked(&algorithms::PageRankAlgorithm, |params| {
             if let Some(damping) = damping {
@@ -808,31 +833,41 @@ impl PyAlgorithms {
         let directed = params
             .required_bool("directed")
             .map_err(PyGrafeoError::from)?;
-        // The GIL is held: `attach` hands out its token without an eighth
-        // argument.
-        Python::attach(|py| {
-            let (result, order) =
-                self.compute_keyed(py, projection, key, |store, view, nodes| match nodes {
-                    Some(nodes) => algorithms::pagerank_in_order(
-                        store,
-                        view,
-                        nodes,
-                        damping,
-                        max_iterations,
-                        tolerance,
-                        directed,
-                    ),
-                    None => algorithms::pagerank(
-                        store,
-                        view,
-                        damping,
-                        max_iterations,
-                        tolerance,
-                        directed,
-                    ),
-                })?;
-            node_dict(py, result, order.as_ref())
-        })
+        // Refused before the key order is read; the match below refuses the pair as well.
+        if sources.is_some() && key.is_some() {
+            return Err(PyGrafeoError::from(sources_with_key()).into());
+        }
+        let sources: Option<Vec<NodeId>> =
+            sources.map(|ids| ids.into_iter().map(NodeId::new).collect());
+        let sources = sources.as_deref();
+        let (result, order) = self.compute_keyed(py, projection, key, |store, view, nodes| {
+            match (nodes, sources) {
+                (Some(nodes), None) => algorithms::pagerank_in_order(
+                    store,
+                    view,
+                    nodes,
+                    damping,
+                    max_iterations,
+                    tolerance,
+                    directed,
+                ),
+                // Refused above too, so lifting that refusal alone cannot drop the sources.
+                (Some(_), Some(_)) => Err(sources_with_key()),
+                (None, Some(sources)) => algorithms::personalized_pagerank(
+                    store,
+                    view,
+                    sources,
+                    damping,
+                    max_iterations,
+                    tolerance,
+                    directed,
+                ),
+                (None, None) => {
+                    algorithms::pagerank(store, view, damping, max_iterations, tolerance, directed)
+                }
+            }
+        })?;
+        node_dict(py, result, order.as_ref())
     }
 
     /// Compute betweenness centrality using Brandes' algorithm.

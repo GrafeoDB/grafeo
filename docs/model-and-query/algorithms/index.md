@@ -167,6 +167,9 @@ CALL grafeo.pagerank({directed: false})
 -- Run on a projection only (CREATE PROJECTION or create_projection())
 CALL grafeo.pagerank({projection: 'people'})
 
+-- Rank from chosen nodes (a personalized PageRank)
+CALL grafeo.pagerank({sources: [12, 40]})
+
 -- List all available procedures
 CALL grafeo.procedures()
 ```

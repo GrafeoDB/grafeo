@@ -10,7 +10,7 @@ use crate::graph::rdf::{GraphAt, Literal, Term, TriplePattern};
 
 use super::path::evaluate_path;
 use super::report::ValidationResult;
-use super::shape::{Constraint, NodeKindValue, PropertyPath, SH, Shape};
+use super::shape::{Constraint, NodeKindValue, PropertyPath, RDF, SH, SUB_CLASS_OF, Shape};
 
 /// Context for constraint evaluation.
 pub struct EvalContext<'a> {
@@ -134,7 +134,7 @@ fn result(
 // =========================================================================
 
 fn eval_class(class: &Term, value_nodes: &[Term], ctx: &EvalContext<'_>) -> Vec<ValidationResult> {
-    let rdf_type = Term::iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let rdf_type = Term::iri(RDF::TYPE);
     let mut results = Vec::new();
     for vn in value_nodes {
         let has_type = !ctx
@@ -145,7 +145,7 @@ fn eval_class(class: &Term, value_nodes: &[Term], ctx: &EvalContext<'_>) -> Vec<
                 object: Some(class.clone()),
             })
             .is_empty();
-        if !has_type {
+        if !has_type && !has_subclass_type(vn, class, ctx.data_graph) {
             results.push(result(
                 ctx,
                 "Class",
@@ -155,6 +155,29 @@ fn eval_class(class: &Term, value_nodes: &[Term], ctx: &EvalContext<'_>) -> Vec<
         }
     }
     results
+}
+
+/// Whether a type of the node is a subclass of the class, at any depth in the
+/// data graph.
+fn has_subclass_type(node: &Term, class: &Term, data_graph: GraphAt<'_>) -> bool {
+    let objects = |subject: &Term, predicate: &str| {
+        data_graph.find(&TriplePattern {
+            subject: Some(subject.clone()),
+            predicate: Some(Term::iri(predicate)),
+            object: None,
+        })
+    };
+    let mut seen = HashSet::new();
+    let mut classes = objects(node, RDF::TYPE);
+    while let Some(triple) = classes.pop() {
+        if triple.object() == class {
+            return true;
+        }
+        if seen.insert(triple.object().clone()) {
+            classes.extend(objects(triple.object(), SUB_CLASS_OF));
+        }
+    }
+    false
 }
 
 fn eval_datatype(dt: &Term, value_nodes: &[Term], ctx: &EvalContext<'_>) -> Vec<ValidationResult> {
@@ -958,6 +981,41 @@ mod tests {
             &ctx,
         );
         assert_eq!(results.len(), 1);
+    }
+
+    #[test]
+    fn class_takes_an_instance_of_a_subclass() {
+        let ex = |name: &str| Term::iri(format!("http://ex.org/{name}"));
+        let store = data_store();
+        // Person, two ways up to Thing, and a cycle.
+        for (sub, class) in [
+            ("Person", "Agent"),
+            ("Person", "Mammal"),
+            ("Person", "Person"),
+            ("Agent", "Thing"),
+            ("Mammal", "Thing"),
+            ("Thing", "Person"),
+            ("Student", "Person"),
+        ] {
+            store.insert(Triple::new(ex(sub), Term::iri(SUB_CLASS_OF), ex(class)));
+        }
+        let shape = dummy_shape();
+        let alix = ex("alix");
+        let failing = |class: &str, value: Term| {
+            let mut visited = HashSet::new();
+            let ctx = make_ctx(&alix, &shape, &store, &mut visited);
+            eval_class(&ex(class), &[value], &ctx).len()
+        };
+        assert_eq!(failing("Agent", alix.clone()), 0);
+        assert_eq!(failing("Thing", alix.clone()), 0);
+        assert_eq!(
+            failing("Student", alix.clone()),
+            1,
+            "a subclass of its type"
+        );
+        assert_eq!(failing("City", alix.clone()), 1);
+        assert_eq!(failing("Thing", ex("nobody")), 1, "no type");
+        assert_eq!(failing("Thing", Term::literal("Alix")), 1, "a literal");
     }
 
     #[test]

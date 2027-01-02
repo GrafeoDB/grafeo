@@ -140,6 +140,9 @@ impl RDF {
     pub const NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 }
 
+/// The predicate between a class and its superclass.
+pub(super) const SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+
 // =========================================================================
 // Shape types
 // =========================================================================

@@ -91,7 +91,7 @@ Grafeo supports all SHACL Core constraint types, listed below by category.
 
 | Constraint | SHACL Property | Description |
 |-----------|---------------|-------------|
-| Class | `sh:class` | Value nodes must be instances of the given class |
+| Class | `sh:class` | Value nodes must be instances of the given class or of a subclass of it |
 | Datatype | `sh:datatype` | Value nodes must have the given datatype |
 | Node Kind | `sh:nodeKind` | Value nodes must be an IRI, literal, or blank node |
 
@@ -268,7 +268,9 @@ Shapes use targets to specify which nodes to validate:
 
 | Target | SHACL Property | Description |
 |--------|---------------|-------------|
-| Target Class | `sh:targetClass` | All instances of the given class (via `rdf:type`) |
+| Target Class | `sh:targetClass` | All instances of the given class (via `rdf:type`) and of its subclasses |
 | Target Node | `sh:targetNode` | A specific node |
 | Target Subjects Of | `sh:targetSubjectsOf` | All subjects of triples with the given predicate |
 | Target Objects Of | `sh:targetObjectsOf` | All objects of triples with the given predicate |
+
+Subclasses, here and for `sh:class`, come from the `rdfs:subClassOf` triples of the data graph, at any depth. Such a triple in the shapes graph alone does not count.

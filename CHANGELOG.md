@@ -24,6 +24,7 @@ Fix release: after a file was opened, a lookup could miss a number in a property
 - **Gremlin `.values` with several names runs its input once**: `addV(...).values('a', 'b')` stored the node once per name. The values now come element by element, no longer name by name.
 - **Each `[ ]` in a SPARQL statement is a node of its own**: two of them could be the same node, so `INSERT DATA { :alix :knows [ :name "Gus" ] . :mia :knows [ :name "Jules" ] }` wrote one node with both names, and a pattern with one in an `OPTIONAL` or `FILTER EXISTS` missed rows. Nodes that were written as one stay one until they are written again; Turtle and N-Triples files were read right.
 - **A SPARQL `DELETE` refuses a blank node that names nothing**: a `[ ]` or list in the template of a `DELETE`, a `[]` in what a `DELETE WHERE` deletes and any blank node in `DELETE DATA` are syntax errors; use a variable in the `DELETE` and in the `WHERE`. In 0.6.5 a `DELETE` with a `[ ]` inside another could delete too little, or too much when they stood under `FILTER NOT EXISTS`.
+- **SHACL follows `rdfs:subClassOf`**: `sh:targetClass` also checks the instances of subclasses, at any depth, and `sh:class` accepts them, as SHACL 1.0 defines it. Reports can change both ways: nodes that were skipped are checked now, and a value typed with a subclass no longer fails.
 
 ### Contributors
 

@@ -1,0 +1,56 @@
+# Cypher: SET and REMOVE reach a property through a parenthesised node, (n).name
+#
+# A property lookup applies to any atom, and a parenthesised expression is an
+# atom (openCypher PropertyExpression over a parenthesised Atom), so (n).name is
+# the same property reference as n.name. Published 0.6.5 rejects the
+# parenthesised form in SET and REMOVE with "Expected identifier". The bare form
+# n.name already works and is the oracle. Reported by 1pxone (#800).
+
+meta:
+  language: cypher
+  model: lpg
+  section: syntax
+  title: SET and REMOVE through a parenthesised node property
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: set_through_a_parenthesised_node_sets_the_property
+    setup:
+      - "CREATE (:P {name: 'vincent'})"
+    query: "MATCH (n:P) SET (n).name = 'jules' RETURN n.name AS nm"
+    expect:
+      columns: [nm]
+      rows:
+        - [jules]
+
+  - name: set_through_the_bare_form_sets_the_property
+    # Control: the bare n.name is the oracle the parenthesised
+    # form must equal.
+    setup:
+      - "CREATE (:P {name: 'vincent'})"
+    query: "MATCH (n:P) SET n.name = 'jules' RETURN n.name AS nm"
+    expect:
+      columns: [nm]
+      rows:
+        - [jules]
+
+  - name: remove_through_a_parenthesised_node_removes_the_property
+    setup:
+      - "CREATE (:P {name: 'vincent', age: 42})"
+    query: "MATCH (n:P) REMOVE (n).name RETURN n.name IS NULL AS gone, n.age AS a"
+    expect:
+      columns: [gone, a]
+      rows:
+        - [true, 42]
+
+  - name: remove_through_the_bare_form_removes_the_property
+    # Control.
+    setup:
+      - "CREATE (:P {name: 'vincent', age: 42})"
+    query: "MATCH (n:P) REMOVE n.name RETURN n.name IS NULL AS gone, n.age AS a"
+    expect:
+      columns: [gone, a]
+      rows:
+        - [true, 42]

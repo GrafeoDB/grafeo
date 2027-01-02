@@ -404,8 +404,6 @@ s6_limit_with_an_expression_that_does_not_depend_on_variables = { issue = "#797"
 
 [Set1]
 s10_failing_when_setting_a_list_of_maps_as_a_property = { issue = "#796", note = "a run-time type or range error is not raised" }
-s3_set_a_property_by_selecting_the_node_using_a_simple_expression = { issue = "#800", note = "syntax not supported yet" }
-s4_set_a_property_by_selecting_the_relationship_using_a_simple_expression = { issue = "#800", note = "syntax not supported yet" }
 
 [Temporal1]
 s10_should_construct_date_time_with_named_time_zone_1 = { issue = "#801", note = "temporal functions and values; needs a named time zone and nanoseconds in datetimes (#806)" }

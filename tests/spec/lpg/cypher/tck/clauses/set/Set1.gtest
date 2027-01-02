@@ -80,9 +80,6 @@ tests:
   # [3] Set a property by selecting the node using a simple expression
   # a product name in the TCK's data is replaced by 'Grafeo'
   - name: s3_set_a_property_by_selecting_the_node_using_a_simple_expression
-    xfail:
-      spec: "openCypher TCK 2024.3 Set1: [3] Set a property by selecting the node using a simple expression"
-      issue: "#800"
     setup:
       - |
         CREATE (:A)
@@ -100,9 +97,6 @@ tests:
   # [4] Set a property by selecting the relationship using a simple expression
   # a product name in the TCK's data is replaced by 'Grafeo'
   - name: s4_set_a_property_by_selecting_the_relationship_using_a_simple_expression
-    xfail:
-      spec: "openCypher TCK 2024.3 Set1: [4] Set a property by selecting the relationship using a simple expression"
-      issue: "#800"
     setup:
       - |
         CREATE ()-[:REL]->()

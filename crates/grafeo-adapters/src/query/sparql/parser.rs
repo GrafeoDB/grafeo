@@ -18,10 +18,8 @@ pub struct Parser<'a> {
     current: Token,
     /// Source string for error reporting.
     source: &'a str,
-    /// Counter for generating unique blank node labels (used by RDF collections).
-    collection_counter: u32,
-    /// Counter for generating unique anonymous blank node labels.
-    anon_blank_counter: u32,
+    /// The number of blank nodes made so far ([`Self::new_blank`]).
+    blank_counter: u32,
     /// How deep the query parsed so far nests (see
     /// [`MAX_NESTING_DEPTH`](crate::query::limits::MAX_NESTING_DEPTH)).
     nesting: Nesting,
@@ -93,8 +91,7 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             source,
-            collection_counter: 0,
-            anon_blank_counter: 0,
+            blank_counter: 0,
             nesting: Nesting::default(),
             prefixes: PREDEFINED_PREFIXES
                 .iter()
@@ -104,18 +101,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Generates a unique blank node label for anonymous blank nodes (`[]`).
-    fn next_anon_blank(&mut self) -> String {
-        let id = self.anon_blank_counter;
-        self.anon_blank_counter += 1;
-        format!("_anon{id}")
-    }
-
-    /// Generates a unique blank node label for RDF collection desugaring.
-    fn next_collection_blank(&mut self) -> String {
-        let id = self.collection_counter;
-        self.collection_counter += 1;
-        format!("_coll{id}")
+    /// A new blank node, for brackets or a node of a list: `-` or [`EMPTY_BRACKET`] and a
+    /// number. A written label never starts with `-`, so it is none of the statement's own.
+    fn new_blank(&mut self, start: &str) -> TripleTerm {
+        let id = self.blank_counter;
+        self.blank_counter += 1;
+        TripleTerm::BlankNode(format!("{start}{id}"))
     }
 
     /// Parses the entire query.
@@ -1123,7 +1114,7 @@ impl<'a> Parser<'a> {
             self.parse_property_list_not_empty(&subject, triples)?;
         } else if self.current.kind == TokenKind::LeftBracket {
             // Anonymous blank node in subject position: [ pred obj ; ... ] pred obj .
-            let subject = self.parse_blank_node_subject(triples)?;
+            let subject = self.parse_blank_node(triples)?;
             if self.is_verb() {
                 self.parse_property_list_not_empty(&subject, triples)?;
             }
@@ -1134,20 +1125,18 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parses `[ predicate-object-list ]` in subject position.
-    fn parse_blank_node_subject(&mut self, triples: &mut Vec<TriplePattern>) -> Result<TripleTerm> {
+    /// Parses `[ predicate-object-list ]`, or `[]` with a space inside.
+    fn parse_blank_node(&mut self, triples: &mut Vec<TriplePattern>) -> Result<TripleTerm> {
         self.expect(TokenKind::LeftBracket)?;
-
-        let label = self.next_anon_blank();
-        let subject = TripleTerm::BlankNode(BlankNode::Labeled(label));
 
         if self.current.kind == TokenKind::RightBracket {
             // Empty anonymous blank node: []
             self.advance();
-            return Ok(subject);
+            return Ok(self.new_blank(EMPTY_BRACKET));
         }
 
         // Parse internal property-object pairs
+        let subject = self.new_blank("-");
         self.parse_property_list_not_empty(&subject, triples)?;
         self.expect(TokenKind::RightBracket)?;
 
@@ -1190,10 +1179,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_verb(&mut self) -> Result<PropertyPath> {
-        if self.current.kind == TokenKind::A {
-            self.advance();
-            Ok(PropertyPath::RdfType)
-        } else if self.current.kind == TokenKind::Variable {
+        if self.current.kind == TokenKind::Variable {
             let name = self.expect_variable_name()?;
             Ok(PropertyPath::Variable(name))
         } else {
@@ -1226,21 +1212,7 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self, triples: &mut Vec<TriplePattern>) -> Result<TripleTerm> {
         if self.current.kind == TokenKind::LeftBracket {
-            // Blank node with property list
-            self.advance();
-
-            if self.current.kind == TokenKind::RightBracket {
-                self.advance();
-                return Ok(TripleTerm::BlankNode(BlankNode::Anonymous(vec![])));
-            }
-
-            // Create an anonymous blank node as subject
-            let blank_subject =
-                TripleTerm::BlankNode(BlankNode::Labeled(format!("_:b{}", triples.len())));
-            self.parse_property_list_not_empty(&blank_subject, triples)?;
-            self.expect(TokenKind::RightBracket)?;
-
-            Ok(blank_subject)
+            self.parse_blank_node(triples)
         } else if self.current.kind == TokenKind::LeftParen {
             // RDF collection in object position: subj pred (item1 item2) .
             self.parse_collection(triples)
@@ -1271,9 +1243,8 @@ impl<'a> Parser<'a> {
             PropertyPath::Predicate(Iri::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#rest"));
         let rdf_nil = TripleTerm::Iri(Iri::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#nil"));
 
-        let head_label = self.next_collection_blank();
-        let head = TripleTerm::BlankNode(BlankNode::Labeled(head_label.clone()));
-        let mut current_node = head_label;
+        let head = self.new_blank("-");
+        let mut current_node = head.clone();
 
         loop {
             // Parse the item (which may itself be a collection or blank node)
@@ -1287,7 +1258,7 @@ impl<'a> Parser<'a> {
 
             // _:bN rdf:first item
             triples.push(TriplePattern {
-                subject: TripleTerm::BlankNode(BlankNode::Labeled(current_node.clone())),
+                subject: current_node.clone(),
                 predicate: rdf_first.clone(),
                 object: item,
             });
@@ -1296,7 +1267,7 @@ impl<'a> Parser<'a> {
             if self.current.kind == TokenKind::RightParen {
                 // Last item: _:bN rdf:rest rdf:nil
                 triples.push(TriplePattern {
-                    subject: TripleTerm::BlankNode(BlankNode::Labeled(current_node)),
+                    subject: current_node,
                     predicate: rdf_rest.clone(),
                     object: rdf_nil,
                 });
@@ -1304,13 +1275,13 @@ impl<'a> Parser<'a> {
             }
 
             // More items: _:bN rdf:rest _:bN+1
-            let next_label = self.next_collection_blank();
+            let next_node = self.new_blank("-");
             triples.push(TriplePattern {
-                subject: TripleTerm::BlankNode(BlankNode::Labeled(current_node)),
+                subject: current_node,
                 predicate: rdf_rest.clone(),
-                object: TripleTerm::BlankNode(BlankNode::Labeled(next_label.clone())),
+                object: next_node.clone(),
             });
-            current_node = next_label;
+            current_node = next_node;
         }
 
         self.expect(TokenKind::RightParen)?;
@@ -1334,34 +1305,12 @@ impl<'a> Parser<'a> {
             TokenKind::BlankNodeLabel => {
                 let label = self.current.text[2..].to_string(); // Remove _: prefix
                 self.advance();
-                Ok(TripleTerm::BlankNode(BlankNode::Labeled(label)))
+                Ok(TripleTerm::BlankNode(label))
             }
             // `[]` with no space inside is one token (ANON).
             TokenKind::AnonymousBlank => {
                 self.advance();
-                Ok(TripleTerm::BlankNode(BlankNode::Anonymous(vec![])))
-            }
-            TokenKind::LeftBracket => {
-                self.advance();
-                if self.current.kind == TokenKind::RightBracket {
-                    self.advance();
-                    Ok(TripleTerm::BlankNode(BlankNode::Anonymous(vec![])))
-                } else {
-                    // Property list - simplified handling
-                    let mut props = Vec::new();
-                    while self.current.kind != TokenKind::RightBracket {
-                        let pred = self.parse_verb()?;
-                        let obj = self.parse_var_or_term()?;
-                        props.push((pred, obj));
-                        if self.current.kind == TokenKind::Semicolon {
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    self.expect(TokenKind::RightBracket)?;
-                    Ok(TripleTerm::BlankNode(BlankNode::Anonymous(props)))
-                }
+                Ok(self.new_blank(EMPTY_BRACKET))
             }
             TokenKind::String | TokenKind::LongString => {
                 let literal = self.parse_literal()?;
@@ -2922,10 +2871,7 @@ mod tests {
             the_pattern("PREFIX ex: <urn:ex:> SELECT ?s WHERE { ?s <urn:p> ex:a-1 }");
         assert_eq!(term, TripleTerm::Iri(Iri::new("urn:ex:a-1")));
         let (subject, _, _) = the_pattern("SELECT ?o WHERE { _:b-1 <urn:p> ?o }");
-        assert_eq!(
-            subject,
-            TripleTerm::BlankNode(BlankNode::Labeled("b-1".to_string()))
-        );
+        assert_eq!(subject, TripleTerm::BlankNode("b-1".to_string()));
     }
 
     /// An IRI in angle brackets is that IRI, also where its scheme is a prefix too, and a

@@ -143,6 +143,8 @@ The profile names are consistent across every project. The table below shows whi
 
 The bindings use the same profile names, with a few differences from the facade:
 
+- **Python**: `full`, the published build, has no SHACL validation.
+- **Node.js**: no call for SHACL validation, in any profile.
 - **C** (and C#, Dart, Go): `rdf` has no SHACL validation.
 - **WASM**: `lpg` and `rdf` have no storage, `rdf` has no SHACL and uses the lightweight regex engine, `ai` has no change data capture, and `analytics` is `ai` plus `algos` (no bulk import).
 

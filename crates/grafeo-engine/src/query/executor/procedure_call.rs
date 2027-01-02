@@ -56,6 +56,8 @@ pub struct ProcedureCallOperator {
     /// order, and rows of their width: a procedure registered on the
     /// database's configuration, whose result is checked rather than trusted.
     checks_shape: bool,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 /// Number of rows per DataChunk.
@@ -85,6 +87,7 @@ impl ProcedureCallOperator {
             column_indices: Vec::new(),
             memory: grafeo_core::execution::memory::capture(),
             checks_shape: false,
+            chunk_rows: grafeo_common::testing::execution_chunk::chunk_rows(CHUNK_SIZE),
         }
     }
 
@@ -198,7 +201,7 @@ impl Operator for ProcedureCallOperator {
         }
 
         let remaining = result.rows.len() - self.row_index;
-        let chunk_rows = remaining.min(CHUNK_SIZE);
+        let chunk_rows = remaining.min(self.chunk_rows);
 
         // Build column types from first row
         let col_types: Vec<LogicalType> = if !result.rows.is_empty() {

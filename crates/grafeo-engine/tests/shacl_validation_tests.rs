@@ -54,6 +54,92 @@ fn class_valid() {
     assert!(report.conforms, "All known persons are Person: {report}");
 }
 
+/// Employees are checked as persons, and count as persons for `sh:class`, when
+/// the data graph says that the class is a subclass.
+#[test]
+fn an_instance_of_a_subclass_is_an_instance_of_the_class() {
+    const SUBCLASS: &str = "<http://ex.org/Employee> \
+        <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/Person> .";
+    let results = |data: &str, shapes: &str| {
+        let db = setup_validation(
+            &format!(
+                r#"INSERT DATA {{ {data}
+            <http://ex.org/gus> a <http://ex.org/Employee> .
+            <http://ex.org/acme> a <http://ex.org/Company> ;
+                <http://ex.org/head> <http://ex.org/gus> .
+        }}"#
+            ),
+            &format!(
+                r#"INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{ {shapes}
+            <http://ex.org/Named> a <http://www.w3.org/ns/shacl#NodeShape> ;
+                <http://www.w3.org/ns/shacl#targetClass> <http://ex.org/Person> ;
+                <http://www.w3.org/ns/shacl#property> _:name .
+            _:name <http://www.w3.org/ns/shacl#path> <http://ex.org/name> ;
+                <http://www.w3.org/ns/shacl#minCount> 1 .
+            <http://ex.org/Headed> a <http://www.w3.org/ns/shacl#NodeShape> ;
+                <http://www.w3.org/ns/shacl#targetClass> <http://ex.org/Company> ;
+                <http://www.w3.org/ns/shacl#property> _:head .
+            _:head <http://www.w3.org/ns/shacl#path> <http://ex.org/head> ;
+                <http://www.w3.org/ns/shacl#class> <http://ex.org/Person> .
+        }} }}"#
+            ),
+        );
+        let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+        let mut found: Vec<String> = report
+            .results
+            .iter()
+            .map(|r| {
+                let (_, component) = r.source_constraint_component.split_once('#').unwrap();
+                format!("{} {component}", r.focus_node)
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(
+        results(SUBCLASS, ""),
+        ["<http://ex.org/gus> MinCountConstraintComponent"]
+    );
+    assert_eq!(
+        results("", SUBCLASS),
+        ["<http://ex.org/acme> ClassConstraintComponent"],
+        "a subclass triple counts in the data graph only"
+    );
+}
+
+/// Classes are followed in a loop, to any depth.
+#[test]
+fn a_long_line_of_subclasses_is_followed_to_its_end() {
+    const LEVELS: usize = 100_000;
+    let db = setup_validation(
+        &format!(
+            r#"INSERT DATA {{ {}
+            <http://ex.org/gus> a <http://ex.org/c{LEVELS}> ; <http://ex.org/knows> <http://ex.org/gus> .
+        }}"#,
+            (0..LEVELS)
+                .map(|i| format!(
+                    "<http://ex.org/c{}> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/c{i}> .",
+                    i + 1
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        &format!(
+            r#"INSERT DATA {{ GRAPH <{SHAPES_GRAPH}> {{
+            <http://ex.org/S> a <http://www.w3.org/ns/shacl#NodeShape> ;
+                <http://www.w3.org/ns/shacl#targetClass> <http://ex.org/c0> ;
+                <http://www.w3.org/ns/shacl#property> [
+                    <http://www.w3.org/ns/shacl#path> <http://ex.org/knows> ;
+                    <http://www.w3.org/ns/shacl#class> <http://ex.org/c0> ;
+                    <http://www.w3.org/ns/shacl#minCount> 2
+                ] .
+        }} }}"#
+        ),
+    );
+    let report = db.session().validate_shacl(SHAPES_GRAPH).unwrap();
+    assert_eq!(report.results.len(), 1, "only the count fails: {report}");
+}
+
 #[test]
 fn class_invalid() {
     let db = setup_validation(

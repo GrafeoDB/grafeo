@@ -778,13 +778,13 @@
       "cypher": "datetime('1984-10-11T12:31:14.645876+01:00[Europe/Stockholm]')",
       "text": "1984-10-11T12:31:14.645876+01:00[Europe/Stockholm]",
       "runner_gaps": {
-        "rust": "fix in 0.6.9",
-        "python": "fix in 0.6.9",
-        "node": "fix in 0.6.9",
-        "wasm": "fix in 0.6.9",
-        "go": "fix in 0.6.9",
-        "csharp": "fix in 0.6.9",
-        "dart": "fix in 0.6.9"
+        "rust": "fix in 0.6.10",
+        "python": "fix in 0.6.10",
+        "node": "fix in 0.6.10",
+        "wasm": "fix in 0.6.10",
+        "go": "fix in 0.6.10",
+        "csharp": "fix in 0.6.10",
+        "dart": "fix in 0.6.10"
       }
     },
     {

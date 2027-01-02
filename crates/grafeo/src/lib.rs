@@ -149,8 +149,9 @@ pub use grafeo_common::types::{Crs, EdgeId, NodeId, Point, PointError, Value};
 // Re-export error types so users don't need to depend on grafeo-common directly
 pub use grafeo_common::utils::error::{Error, Result};
 
-/// RDF triples and their terms, as [`Session::insert_triples`] and
-/// [`Session::delete_triples`] take them.
+/// RDF triples and their terms, as [`Session::insert_triples`],
+/// [`Session::delete_triples`], [`Session::insert_rdf_quads`] and
+/// [`Session::contains_rdf_quad`] take them.
 ///
 /// ```
 /// use grafeo::{Config, GrafeoDB, GraphModel};

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use grafeo_common::types::{NodeId, Value};
-use grafeo_common::utils::error::Result;
+use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind, Result};
 use grafeo_common::utils::hash::{FxHashMap, FxHashSet};
 use grafeo_core::graph::Direction;
 use grafeo_core::graph::GraphStore;
@@ -16,7 +16,9 @@ use grafeo_core::graph::GraphStore;
 use grafeo_core::graph::rowgroup::RowGroupStore;
 
 use super::super::{AlgorithmResult, Domain, ParameterDef, ParameterType, Prepared};
-use super::traits::{GraphAlgorithm, NodeValueResultBuilder, Ticker, impl_algorithm, int_value};
+use super::traits::{
+    GraphAlgorithm, NodeValueResultBuilder, Ticker, impl_algorithm, int_value, node_id_from_param,
+};
 
 // ============================================================================
 // Degree Centrality
@@ -187,8 +189,43 @@ pub fn pagerank(
     directed: bool,
 ) -> grafeo_common::utils::error::Result<FxHashMap<NodeId, f64>> {
     let graph = super::traits::GraphView::new(store, view);
-    let found =
-        pagerank_on(&graph, damping, max_iterations, tolerance, directed).map(|found| found.scores);
+    let found = pagerank_on(&graph, None, damping, max_iterations, tolerance, directed)
+        .map(|found| found.scores);
+    graph.finish(found)?
+}
+
+/// [`pagerank`] from chosen nodes (personalized PageRank): the walk starts at `sources`, and
+/// both its random jump and the score of a node with no way out go back to them, in equal
+/// parts. No node is left out, but what is near the sources scores higher. A node the sources
+/// cannot reach scores 0, and so can a node farther away than the walk gets before it stops: a
+/// smaller `tolerance` and a larger `max_iterations` reach farther.
+///
+/// `sources` is a list of node ids, and the order of the list and repeats in it change nothing.
+/// With every node of the graph in it, the scores are [`pagerank`]'s to the last bit.
+///
+/// # Errors
+///
+/// An invalid parameter value if `sources` is empty or holds a node the graph does not
+/// hold, and the error of a read of the store that fails.
+pub fn personalized_pagerank(
+    store: &dyn GraphStore,
+    view: grafeo_common::types::ReadView,
+    sources: &[NodeId],
+    damping: f64,
+    max_iterations: usize,
+    tolerance: f64,
+    directed: bool,
+) -> grafeo_common::utils::error::Result<FxHashMap<NodeId, f64>> {
+    let graph = super::traits::GraphView::new(store, view);
+    let found = pagerank_on(
+        &graph,
+        Some(sources),
+        damping,
+        max_iterations,
+        tolerance,
+        directed,
+    )
+    .map(|found| found.scores);
     graph.finish(found)?
 }
 
@@ -199,9 +236,11 @@ pub(crate) struct Scores {
     pub(crate) converged: bool,
 }
 
-/// [`pagerank`] on the graph a [`GraphView`](super::traits::GraphView) reads.
+/// [`pagerank`], or with `sources` [`personalized_pagerank`], on the graph a
+/// [`GraphView`](super::traits::GraphView) reads.
 pub(crate) fn pagerank_on(
     store: &super::traits::GraphView<'_>,
+    sources: Option<&[NodeId]>,
     damping: f64,
     max_iterations: usize,
     tolerance: f64,
@@ -210,6 +249,7 @@ pub(crate) fn pagerank_on(
     pagerank_in_order_on(
         store,
         &store.node_ids(),
+        sources,
         damping,
         max_iterations,
         tolerance,
@@ -241,15 +281,67 @@ pub fn pagerank_in_order(
     directed: bool,
 ) -> grafeo_common::utils::error::Result<FxHashMap<NodeId, f64>> {
     let graph = super::traits::GraphView::new(store, view);
-    let found = pagerank_in_order_on(&graph, nodes, damping, max_iterations, tolerance, directed)
-        .map(|found| found.scores);
+    let found = pagerank_in_order_on(
+        &graph,
+        nodes,
+        None,
+        damping,
+        max_iterations,
+        tolerance,
+        directed,
+    )
+    .map(|found| found.scores);
     graph.finish(found)?
 }
 
-/// [`pagerank_in_order`] on the graph a [`GraphView`](super::traits::GraphView) reads.
+/// [`personalized_pagerank`] over `nodes`, in their order, as [`pagerank_in_order`] is
+/// [`pagerank`] in theirs: given the nodes in the order of a key ([`order_by_key`]), the
+/// scores are bit-identical whatever order the nodes and edges were inserted in.
+///
+/// `nodes` must be the nodes of `store`, each once, and each of `sources` one of them. The
+/// order of `sources` and repeats in it change nothing.
+///
+/// [`order_by_key`]: super::order_by_key
+///
+/// # Errors
+///
+/// An invalid parameter value if `sources` is empty or holds a node that is not one of
+/// `nodes`, and the error of a read of the store that fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments of pagerank_in_order, and the sources"
+)]
+pub fn personalized_pagerank_in_order(
+    store: &dyn GraphStore,
+    view: grafeo_common::types::ReadView,
+    nodes: &[NodeId],
+    sources: &[NodeId],
+    damping: f64,
+    max_iterations: usize,
+    tolerance: f64,
+    directed: bool,
+) -> grafeo_common::utils::error::Result<FxHashMap<NodeId, f64>> {
+    let graph = super::traits::GraphView::new(store, view);
+    let found = pagerank_in_order_on(
+        &graph,
+        nodes,
+        Some(sources),
+        damping,
+        max_iterations,
+        tolerance,
+        directed,
+    )
+    .map(|found| found.scores);
+    graph.finish(found)?
+}
+
+/// [`pagerank_in_order`] on the graph a [`GraphView`](super::traits::GraphView) reads. With
+/// `sources`, the walk starts at them and returns to them, as in [`personalized_pagerank`]:
+/// each must be one of `nodes`.
 pub(crate) fn pagerank_in_order_on(
     store: &super::traits::GraphView<'_>,
     nodes: &[NodeId],
+    sources: Option<&[NodeId]>,
     damping: f64,
     max_iterations: usize,
     tolerance: f64,
@@ -258,17 +350,34 @@ pub(crate) fn pagerank_in_order_on(
     let mut ticker = Ticker::new();
     let n = nodes.len();
 
+    // Build node index mapping for efficient access
+    let mut node_to_idx: FxHashMap<NodeId, usize> = FxHashMap::default();
+    for (idx, &node) in nodes.iter().enumerate() {
+        node_to_idx.insert(node, idx);
+    }
+
+    // Where the sources are among the nodes, in the order of the nodes, so the order they were
+    // given in and a source given twice change nothing.
+    let restarts: Option<Vec<usize>> = match sources {
+        None => None,
+        Some([]) => return Err(no_sources()),
+        Some(sources) => {
+            let mut is_source = vec![false; n];
+            for &source in sources {
+                let Some(&idx) = node_to_idx.get(&source) else {
+                    return Err(source_missing(source));
+                };
+                is_source[idx] = true;
+            }
+            Some((0..n).filter(|&idx| is_source[idx]).collect())
+        }
+    };
+
     if n == 0 {
         return Ok(Scores {
             scores: FxHashMap::default(),
             converged: true,
         });
-    }
-
-    // Build node index mapping for efficient access
-    let mut node_to_idx: FxHashMap<NodeId, usize> = FxHashMap::default();
-    for (idx, &node) in nodes.iter().enumerate() {
-        node_to_idx.insert(node, idx);
     }
 
     // The nodes each node passes its score to.
@@ -302,9 +411,22 @@ pub(crate) fn pagerank_in_order_on(
     }
     let out_degree: Vec<usize> = out_edges.iter().map(Vec::len).collect();
 
+    // The walk starts, jumps and leaves a node with no way out evenly over `spread` nodes: all
+    // of them, or the sources. With every node a source these are the same numbers.
+    let spread = restarts.as_ref().map_or(n, Vec::len) as f64;
+
     // Initialize PageRank scores
-    let initial_score = 1.0 / n as f64;
-    let mut scores = vec![initial_score; n];
+    let initial_score = 1.0 / spread;
+    let mut scores = match &restarts {
+        None => vec![initial_score; n],
+        Some(at) => {
+            let mut start = vec![0.0; n];
+            for &idx in at {
+                start[idx] = initial_score;
+            }
+            start
+        }
+    };
     let mut new_scores = vec![0.0; n];
 
     // Identify dangling nodes (no outgoing edges)
@@ -315,11 +437,19 @@ pub(crate) fn pagerank_in_order_on(
     for _ in 0..max_iterations {
         // Compute dangling contribution
         let dangling_sum: f64 = dangling.iter().map(|&i| scores[i]).sum();
-        let dangling_contrib = damping * dangling_sum / n as f64;
+        let dangling_contrib = damping * dangling_sum / spread;
 
         // Reset new scores with teleportation and dangling contribution
-        let teleport = (1.0 - damping) / n as f64;
-        new_scores.fill(teleport + dangling_contrib);
+        let teleport = (1.0 - damping) / spread;
+        match &restarts {
+            None => new_scores.fill(teleport + dangling_contrib),
+            Some(at) => {
+                new_scores.fill(0.0);
+                for &idx in at {
+                    new_scores[idx] = teleport + dangling_contrib;
+                }
+            }
+        }
 
         // Add contributions from incoming edges, a unit of work per node: the inner loop is the
         // hot one, and a node's edges are bounded by the graph's.
@@ -359,6 +489,48 @@ pub(crate) fn pagerank_in_order_on(
     })
 }
 
+/// The error of `sources` that is an empty list (an invalid parameter value, 22023): it names
+/// no node to start from, and ranking from every node instead would be hard to notice.
+#[cold]
+#[inline(never)]
+fn no_sources() -> Error {
+    Error::from(QueryError::new(
+        QueryErrorKind::InvalidParameterValue,
+        "pagerank: 'sources' is an empty list, so there is no node to start from; leave it out \
+         to rank from every node"
+            .to_string(),
+    ))
+}
+
+/// The error of a source the ranked graph does not hold (an invalid parameter value, 22023):
+/// never there, deleted, or outside the projection.
+#[cold]
+#[inline(never)]
+fn source_missing(source: NodeId) -> Error {
+    Error::from(QueryError::new(
+        QueryErrorKind::InvalidParameterValue,
+        format!(
+            "pagerank: source {} is not a node of the graph being ranked",
+            source.as_u64()
+        ),
+    ))
+}
+
+/// An item of the procedure's `sources` as a node id. An item of another type is an argument of
+/// the wrong type (22G03), worded as `CALL` words one.
+fn source_of(item: &Value) -> Result<NodeId> {
+    match item {
+        Value::Int64(id) => node_id_from_param(*id, "sources"),
+        other => Err(Error::from(QueryError::new(
+            QueryErrorKind::InvalidValueType,
+            format!(
+                "argument 'sources' of pagerank must be a list of node ids, got a {} value",
+                other.type_name()
+            ),
+        ))),
+    }
+}
+
 /// The visible out-neighbours of each of `nodes` among `nodes`, in adjacency
 /// order, read once for the algorithms that walk them from every node. A node
 /// committed after `nodes` was read is left out, so a walk never reaches a
@@ -396,7 +568,8 @@ fn out_neighbors(
 /// # Arguments
 ///
 /// * `store` - The graph store
-/// * `normalized` - Whether to normalize by 2/((n-1)(n-2)) for directed graphs
+/// * `normalized` - Whether to divide by (n-1)(n-2), the number of ordered pairs
+///   of other nodes, so that a score is at most 1
 ///
 /// # Returns
 ///
@@ -518,7 +691,7 @@ pub(crate) fn betweenness_centrality_on(
 
     // Normalize if requested
     if normalized && n > 2 {
-        let norm = 2.0 / ((n - 1) * (n - 2)) as f64;
+        let norm = 1.0 / ((n - 1) * (n - 2)) as f64;
         for (_, v) in &mut centrality {
             *v *= norm;
         }
@@ -673,6 +846,15 @@ fn pagerank_params() -> &'static [ParameterDef] {
                 default: Some("true".to_string()),
                 domain: Domain::OfType,
             },
+            ParameterDef {
+                name: "sources".to_string(),
+                description: "Node ids to rank from (default: every node): the walk starts at them and returns to them, in equal parts"
+                    .to_string(),
+                param_type: ParameterType::List,
+                required: false,
+                default: None,
+                domain: Domain::OfType,
+            },
         ]
     })
 }
@@ -691,8 +873,19 @@ impl_algorithm! {
         let max_iter = params.required_count("max_iterations")?;
         let tolerance = params.required_float("tolerance")?;
         let directed = params.required_bool("directed")?;
+        let sources = params
+            .get_list("sources")
+            .map(|items| items.iter().map(source_of).collect::<Result<Vec<NodeId>>>())
+            .transpose()?;
 
-        let found = pagerank_on(store, damping, max_iter, tolerance, directed)?;
+        let found = pagerank_on(
+            store,
+            sources.as_deref(),
+            damping,
+            max_iter,
+            tolerance,
+            directed,
+        )?;
 
         let mut builder = NodeValueResultBuilder::with_capacity("pagerank", found.scores.len());
         for (node, score) in found.scores {
@@ -1003,12 +1196,32 @@ mod tests {
 
     #[test]
     fn test_betweenness_centrality_normalized() {
-        let store = create_test_graph();
-        let scores = betweenness_centrality(&store, ReadView::latest(), true).unwrap();
+        let scores = |size: u64, edges: &[(u64, u64)]| {
+            let store = RowGroupStore::new();
+            let nodes: Vec<NodeId> = (0..size).map(|_| store.create_node(&["Node"])).collect();
+            for &(from, to) in edges {
+                store.create_edge(NodeId::new(from), NodeId::new(to), "EDGE");
+            }
+            let scores = betweenness_centrality(&store, ReadView::latest(), true).unwrap();
+            nodes.iter().map(|node| scores[node]).collect::<Vec<_>>()
+        };
 
-        // Normalized scores should be between 0 and 1
-        for (_, &score) in &scores {
-            assert!(score >= 0.0);
+        // The scores networkx gives for the same directed graphs: a path, a
+        // star with edges both ways, and a cycle.
+        let third = 1.0 / 3.0;
+        for (size, edges, expected) in [
+            (4, &[(0, 1), (1, 2), (2, 3)][..], [0.0, third, third, 0.0]),
+            (
+                4,
+                &[(0, 1), (1, 0), (0, 2), (2, 0), (0, 3), (3, 0)],
+                [1.0, 0.0, 0.0, 0.0],
+            ),
+            (4, &[(0, 1), (1, 2), (2, 3), (3, 0)], [0.5; 4]),
+        ] {
+            let found = scores(size, edges);
+            for (score, expected) in found.iter().zip(expected) {
+                assert!((score - expected).abs() < 1e-12, "{edges:?}: {found:?}");
+            }
         }
     }
 
@@ -1091,7 +1304,13 @@ mod tests {
         let names: Vec<&str> = algo.parameters().iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
-            ["damping", "max_iterations", "tolerance", "directed"]
+            [
+                "damping",
+                "max_iterations",
+                "tolerance",
+                "directed",
+                "sources"
+            ]
         );
 
         // Test execute with default params
@@ -1401,5 +1620,406 @@ mod tests {
             let node = NodeId::new(u64::try_from(*id).unwrap());
             assert_eq!(score.to_bits(), expected[&node].to_bits());
         }
+    }
+
+    /// The graph of #889: a -> b -> c, d -> b, and e alone.
+    fn sources_graph() -> (RowGroupStore, Vec<NodeId>) {
+        store_from_edges(5, &[(0, 1), (1, 2), (3, 1)])
+    }
+
+    fn from_sources(
+        store: &RowGroupStore,
+        sources: &[NodeId],
+        directed: bool,
+    ) -> FxHashMap<NodeId, f64> {
+        personalized_pagerank(
+            store,
+            ReadView::latest(),
+            sources,
+            0.85,
+            1000,
+            1e-12,
+            directed,
+        )
+        .unwrap()
+    }
+
+    fn is_zero(score: f64) -> bool {
+        score.to_bits() == 0.0_f64.to_bits()
+    }
+
+    #[test]
+    fn test_personalized_pagerank_ranks_from_its_source() {
+        // From a, the walk goes a -> b -> c and c, with no way out, sends it back to a:
+        // a = 0.15 + 0.85 c, b = 0.85 a, c = 0.85 b. networkx gives the same to four places
+        // (0.3887, 0.3304, 0.2809) with personalization={a: 1}. Nothing reaches d or e.
+        let (store, nodes) = sources_graph();
+        let scores = from_sources(&store, &nodes[..1], true);
+        let a = 0.15 / (1.0 - 0.85_f64.powi(3));
+        for (node, expected) in [(0, a), (1, 0.85 * a), (2, 0.85 * 0.85 * a)] {
+            assert!(
+                (scores[&nodes[node]] - expected).abs() < 1e-9,
+                "node {node}: {} for {expected}",
+                scores[&nodes[node]]
+            );
+        }
+        assert!((scores[&nodes[0]] - 0.3887).abs() < 5e-5);
+        assert!(is_zero(scores[&nodes[3]]) && is_zero(scores[&nodes[4]]));
+        assert!((scores.values().sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_personalized_pagerank_from_every_node_is_pagerank() {
+        // Every node a source: the same numbers to the last bit, directed or not. Node 5 has
+        // no edges and node 3 an edge to itself.
+        let (store, nodes) = store_from_edges(6, &[(0, 1), (1, 2), (2, 0), (3, 1), (3, 3), (4, 2)]);
+        for directed in [true, false] {
+            let plain = pagerank(&store, ReadView::latest(), 0.85, 100, 1e-9, directed).unwrap();
+            let from_all = personalized_pagerank(
+                &store,
+                ReadView::latest(),
+                &nodes,
+                0.85,
+                100,
+                1e-9,
+                directed,
+            )
+            .unwrap();
+            for node in &nodes {
+                assert_eq!(
+                    plain[node].to_bits(),
+                    from_all[node].to_bits(),
+                    "directed {directed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_personalized_pagerank_order_and_repeats_of_sources_change_nothing() {
+        let (store, nodes) = sources_graph();
+        let once = from_sources(&store, &[nodes[0], nodes[3]], true);
+        let again = from_sources(&store, &[nodes[3], nodes[0], nodes[3]], true);
+        for node in &nodes {
+            assert_eq!(once[node].to_bits(), again[node].to_bits());
+        }
+        // d is a source now and scores; nothing reaches e.
+        assert!(once[&nodes[3]] > 0.0);
+        assert!(is_zero(once[&nodes[4]]));
+        // Two sources share the start: each of them scores less than it does alone.
+        assert!(once[&nodes[0]] < from_sources(&store, &nodes[..1], true)[&nodes[0]]);
+    }
+
+    #[test]
+    fn test_personalized_pagerank_returns_to_a_source_with_no_way_out() {
+        // e has no edges: the whole walk stays on it.
+        let (store, nodes) = sources_graph();
+        let scores = from_sources(&store, &nodes[4..], true);
+        assert!((scores[&nodes[4]] - 1.0).abs() < 1e-12);
+        assert!(nodes[..4].iter().all(|node| is_zero(scores[node])));
+    }
+
+    #[test]
+    fn test_personalized_pagerank_undirected_walks_both_ways() {
+        // From c: a, b and d are all within reach once direction is ignored; e is not.
+        // Undirected, b has the three neighbours a, c and d, and each of them only b, so
+        // a = d = 0.85 b / 3, c = 0.15 + 0.85 b / 3 and b = 0.85 (a + c + d) = 0.85 (0.15 +
+        // 0.85 b), which gives b = 0.85 * 0.15 / (1 - 0.85^2) = 0.85 / 1.85.
+        let (store, nodes) = sources_graph();
+        let scores = from_sources(&store, &nodes[2..3], false);
+        let b = 0.85 / 1.85;
+        let a = 0.85 * b / 3.0;
+        for (node, expected) in [(0, a), (1, b), (2, 0.15 + a), (3, a)] {
+            assert!(
+                (scores[&nodes[node]] - expected).abs() < 1e-9,
+                "node {node}: {} for {expected}",
+                scores[&nodes[node]]
+            );
+        }
+        assert!(is_zero(scores[&nodes[4]]));
+        assert!((scores.values().sum::<f64>() - 1.0).abs() < 1e-9);
+        // Directed, nothing leaves c but the way back to itself.
+        let directed = from_sources(&store, &nodes[2..3], true);
+        assert!((directed[&nodes[2]] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_personalized_pagerank_refuses_a_source_that_is_not_there() {
+        let (store, nodes) = sources_graph();
+        let error = personalized_pagerank(
+            &store,
+            ReadView::latest(),
+            &[nodes[0], NodeId::new(999)],
+            0.85,
+            100,
+            1e-6,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("source 999 is not a node"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_personalized_pagerank_refuses_no_sources() {
+        let (store, _) = sources_graph();
+        let empty = RowGroupStore::new();
+        for store in [&store, &empty] {
+            let error =
+                personalized_pagerank(store, ReadView::latest(), &[], 0.85, 100, 1e-6, true)
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains("'sources' is an empty list"),
+                "{error}"
+            );
+        }
+        // In a graph with no nodes, a source is a node that is not there.
+        let error = personalized_pagerank(
+            &empty,
+            ReadView::latest(),
+            &[NodeId::new(0)],
+            0.85,
+            100,
+            1e-6,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("source 0 is not a node"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_personalized_pagerank_in_the_order_of_the_ids_is_personalized_pagerank() {
+        // Given the nodes in the order of their ids, every sum runs as it does without an
+        // order: the same numbers to the last bit, directed or not. Node 5 has no edges and
+        // node 3 an edge to itself.
+        let (store, nodes) = store_from_edges(6, &[(0, 1), (1, 2), (2, 0), (3, 1), (3, 3), (4, 2)]);
+        for directed in [true, false] {
+            let plain = personalized_pagerank(
+                &store,
+                ReadView::latest(),
+                &[nodes[0], nodes[3]],
+                0.85,
+                100,
+                1e-9,
+                directed,
+            )
+            .unwrap();
+            let in_order = personalized_pagerank_in_order(
+                &store,
+                ReadView::latest(),
+                &nodes,
+                &[nodes[3], nodes[0], nodes[3]],
+                0.85,
+                100,
+                1e-9,
+                directed,
+            )
+            .unwrap();
+            assert!(plain[&nodes[3]] > 0.0);
+            for node in &nodes {
+                assert_eq!(
+                    plain[node].to_bits(),
+                    in_order[node].to_bits(),
+                    "directed {directed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_personalized_pagerank_in_order_finds_its_sources_in_any_order_of_the_nodes() {
+        // The graph of #889 with its nodes given backwards, e first: a source is found by its
+        // id and not by its place among the nodes, and from a the scores are those worked
+        // out above.
+        let (store, nodes) = sources_graph();
+        let backwards: Vec<NodeId> = nodes.iter().rev().copied().collect();
+        let scores = personalized_pagerank_in_order(
+            &store,
+            ReadView::latest(),
+            &backwards,
+            &nodes[..1],
+            0.85,
+            1000,
+            1e-12,
+            true,
+        )
+        .unwrap();
+        let a = 0.15 / (1.0 - 0.85_f64.powi(3));
+        for (node, expected) in [(0, a), (1, 0.85 * a), (2, 0.85 * 0.85 * a)] {
+            assert!(
+                (scores[&nodes[node]] - expected).abs() < 1e-9,
+                "node {node}: {} for {expected}",
+                scores[&nodes[node]]
+            );
+        }
+        assert!(is_zero(scores[&nodes[3]]) && is_zero(scores[&nodes[4]]));
+    }
+
+    #[test]
+    fn test_personalized_pagerank_in_order_refuses_bad_sources() {
+        let (store, nodes) = sources_graph();
+        let from = |sources: &[NodeId]| {
+            personalized_pagerank_in_order(
+                &store,
+                ReadView::latest(),
+                &nodes,
+                sources,
+                0.85,
+                100,
+                1e-6,
+                true,
+            )
+        };
+        let error = from(&[nodes[0], NodeId::new(999)]).unwrap_err();
+        assert!(
+            error.to_string().contains("source 999 is not a node"),
+            "{error}"
+        );
+        let error = from(&[]).unwrap_err();
+        assert!(
+            error.to_string().contains("'sources' is an empty list"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_pagerank_procedure_takes_sources() {
+        use super::super::traits::GraphAlgorithm;
+
+        let (store, nodes) = sources_graph();
+        let id = |node: NodeId| int_value(node.as_u64()).unwrap();
+        let mut params = Parameters::new();
+        params.set_list("sources", vec![id(nodes[0])]);
+        let result = PageRankAlgorithm
+            .execute(&store, ReadView::latest(), &params)
+            .unwrap();
+        let expected = personalized_pagerank(
+            &store,
+            ReadView::latest(),
+            &nodes[..1],
+            0.85,
+            100,
+            1e-6,
+            true,
+        )
+        .unwrap();
+        assert_eq!(result.rows.len(), 5);
+        for row in &result.rows {
+            let (Value::Int64(id), Value::Float64(score)) = (&row[0], &row[1]) else {
+                panic!("unexpected row {row:?}");
+            };
+            let node = NodeId::new(u64::try_from(*id).unwrap());
+            assert_eq!(score.to_bits(), expected[&node].to_bits());
+        }
+
+        // An empty list, a node that is not there and an item that is no node id are refused.
+        for (items, says) in [
+            (vec![], "'sources' is an empty list"),
+            (vec![Value::Int64(999)], "source 999 is not a node"),
+            (
+                vec![Value::Float64(0.5)],
+                "argument 'sources' of pagerank must be a list of node ids, got a FLOAT64 value",
+            ),
+            (vec![Value::Int64(-1)], "must be non-negative"),
+        ] {
+            let mut params = Parameters::new();
+            params.set_list("sources", items);
+            let error = PageRankAlgorithm
+                .execute(&store, ReadView::latest(), &params)
+                .unwrap_err();
+            assert!(error.to_string().contains(says), "{error}");
+        }
+
+        // An item that is no node id is an argument of the wrong type, as CALL's own check
+        // of a type says it (22G03), not an operand of the wrong kind (22G12).
+        let mut params = Parameters::new();
+        params.set_list("sources", vec![id(nodes[0]), Value::Bool(true)]);
+        let error = PageRankAlgorithm
+            .execute(&store, ReadView::latest(), &params)
+            .unwrap_err();
+        assert_eq!(
+            grafeo_common::utils::GqlStatus::from(&error).as_str(),
+            "22G03",
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_personalized_pagerank_finds_a_source_by_its_id_not_its_position() {
+        // Node 0 is deleted first, so a .. e of the graph of #889 are ids 1 to 5 at positions
+        // 0 to 4: a source read as a position would start one node along, or past the end.
+        let (store, nodes) = store_from_edges(6, &[(1, 2), (2, 3), (4, 2)]);
+        assert!(store.delete_node(nodes[0]));
+        let scores = from_sources(&store, &nodes[1..2], true);
+        assert_eq!(scores.len(), 5);
+        let a = 0.15 / (1.0 - 0.85_f64.powi(3));
+        for (node, expected) in [(1, a), (2, 0.85 * a), (3, 0.85 * 0.85 * a)] {
+            assert!(
+                (scores[&nodes[node]] - expected).abs() < 1e-9,
+                "node {node}: {} for {expected}",
+                scores[&nodes[node]]
+            );
+        }
+        assert!(is_zero(scores[&nodes[4]]) && is_zero(scores[&nodes[5]]));
+        let scores = from_sources(&store, &nodes[5..], true);
+        assert!((scores[&nodes[5]] - 1.0).abs() < 1e-12);
+        assert!(nodes[1..5].iter().all(|node| is_zero(scores[node])));
+    }
+
+    #[test]
+    fn test_personalized_pagerank_starts_on_its_sources() {
+        let (store, nodes) = sources_graph();
+        let after = |sources: &[NodeId], iterations| {
+            personalized_pagerank(
+                &store,
+                ReadView::latest(),
+                sources,
+                0.85,
+                iterations,
+                1e-12,
+                true,
+            )
+            .unwrap()
+        };
+        // No step taken: the start, in equal parts on a and d.
+        let start = after(&[nodes[0], nodes[3]], 0);
+        for (node, expected) in nodes.iter().zip([0.5_f64, 0.0, 0.0, 0.5, 0.0]) {
+            assert_eq!(start[node].to_bits(), expected.to_bits(), "{node:?}");
+        }
+        // One step from a: the jump puts 0.15 back on a and the walk 0.85 on b. Nothing
+        // dangles yet, since c and e hold nothing.
+        let one = after(&nodes[..1], 1);
+        for (node, expected) in nodes.iter().zip([0.15, 0.85, 0.0, 0.0, 0.0]) {
+            assert!(
+                (one[node] - expected).abs() < 1e-12,
+                "{node:?}: {}",
+                one[node]
+            );
+        }
+    }
+
+    #[test]
+    fn test_personalized_pagerank_of_two_sources_on_a_cycle() {
+        // p -> q, q -> p, q -> r, t -> p; r has no way out. From p and r, with d = 0.85, each
+        // step puts (1 - d) / 2 + d r / 2 on each source, and the edges carry the rest:
+        // p = (1 - d) / 2 + d r / 2 + d q / 2 + d t, r = (1 - d) / 2 + d r / 2 + d q / 2,
+        // q = d p, t = 0 (nothing reaches it). So p = r, and p (2 - d - d^2) = 1 - d, where
+        // 2 - d - d^2 = (1 - d)(2 + d): p = r = 1 / (2 + d), q = d / (2 + d).
+        let (store, nodes) = store_from_edges(4, &[(0, 1), (1, 0), (1, 2), (3, 0)]);
+        let scores = from_sources(&store, &[nodes[0], nodes[2]], true);
+        let p = 1.0 / 2.85;
+        for (node, expected) in [(0, p), (1, 0.85 * p), (2, p)] {
+            assert!(
+                (scores[&nodes[node]] - expected).abs() < 1e-9,
+                "node {node}: {} for {expected}",
+                scores[&nodes[node]]
+            );
+        }
+        assert!(is_zero(scores[&nodes[3]]));
     }
 }

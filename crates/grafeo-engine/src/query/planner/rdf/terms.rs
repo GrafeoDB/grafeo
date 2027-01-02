@@ -255,18 +255,15 @@ fn native_kind(native: &Value) -> Option<Operand<'static>> {
     })
 }
 
-/// The order of two numbers, exactly across integers, decimals and doubles;
-/// `None` when a NaN takes part.
+/// The order of two numbers: both as doubles when one is a double (XPath's
+/// numeric type promotion), else exactly. `None` when a NaN takes part.
 fn compare_numbers(a: &Value, b: &Value) -> Option<Ordering> {
     match (a, b) {
-        (Value::Decimal(_), _) | (_, Value::Decimal(_)) => a.compare_decimal(b),
-        (Value::Int64(x), Value::Int64(y)) => Some(x.cmp(y)),
-        (Value::Float64(x), Value::Float64(y)) => x.partial_cmp(y),
-        (Value::Int64(x), Value::Float64(y)) => value_utils::partial_cmp_int_float(*x, *y),
-        (Value::Float64(x), Value::Int64(y)) => {
-            value_utils::partial_cmp_int_float(*y, *x).map(Ordering::reverse)
+        (Value::Float64(_), _) | (_, Value::Float64(_)) => {
+            value_utils::value_to_f64(a)?.partial_cmp(&value_utils::value_to_f64(b)?)
         }
-        _ => None,
+        (Value::Int64(x), Value::Int64(y)) => Some(x.cmp(y)),
+        _ => a.compare_decimal(b),
     }
 }
 

@@ -14,6 +14,8 @@
 //! - **After a graph operation:** a typed insert after a SPARQL `COPY` in one transaction is read
 //!   through SPARQL before the commit.
 //! - **Write checks:** a read-only role writes nothing.
+//! - **Quads:** `Session::insert_rdf_quads` (#855) writes one call over several graphs as one
+//!   SPARQL update does, and `Session::contains_rdf_quad` reads what the transaction sees.
 //!
 //! ```bash
 //! cargo test -p grafeo-engine --all-features --test main rdf_typed_triple_writes::
@@ -242,6 +244,19 @@ mod change_events {
         // 4 + 1 inserts on their own, then the transaction's two inserts and one delete.
         assert_eq!(events.len(), 8, "{events:#?}");
     }
+
+    /// One call with quads of three graphs reports the events of the one SPARQL update that
+    /// inserts them, in its order and at its epoch.
+    #[test]
+    fn the_quads_of_one_call_report_the_events_of_one_sparql_update() {
+        let typed = GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap();
+        assert_eq!(typed.session().insert_rdf_quads(quads()).unwrap(), 4);
+        let by_sparql = GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap();
+        sparql(&by_sparql.session(), &insert_data(&quads()));
+        let events = triple_events(&typed);
+        assert_eq!(events, triple_events(&by_sparql));
+        assert_eq!(events.len(), 4, "{events:#?}");
+    }
 }
 
 #[cfg(all(feature = "wal", feature = "grafeo-file"))]
@@ -313,6 +328,30 @@ mod wal_groups {
             [4, 1, 5],
             "{groups:#?}"
         );
+        typed.close().unwrap();
+        by_sparql.close().unwrap();
+    }
+
+    /// One call with quads of three graphs is one WAL group, with the records the one SPARQL
+    /// update that inserts them logs.
+    #[test]
+    fn the_quads_of_one_call_are_one_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let typed_path = dir.path().join("typed.grafeo");
+        let sparql_path = dir.path().join("sparql.grafeo");
+        let typed = open(&typed_path);
+        assert_eq!(typed.session().insert_rdf_quads(quads()).unwrap(), 4);
+        let by_sparql = open(&sparql_path);
+        sparql(&by_sparql.session(), &insert_data(&quads()));
+
+        let groups = triple_groups(&typed, &typed_path);
+        assert_eq!(groups, triple_groups(&by_sparql, &sparql_path));
+        assert_eq!(
+            groups.iter().map(Vec::len).collect::<Vec<_>>(),
+            [4],
+            "{groups:#?}"
+        );
+        assert_eq!(held(&typed), held(&by_sparql));
         typed.close().unwrap();
         by_sparql.close().unwrap();
     }
@@ -649,6 +688,31 @@ fn data(verb: &str, graph: Option<&str>, triples: &[Triple]) -> String {
         Some(graph) => format!("{verb} DATA {{ GRAPH <{graph}> {{ {triples} }} }}"),
         None => format!("{verb} DATA {{ {triples} }}"),
     }
+}
+
+/// Quads of the default graph and two named graphs, in turns, with one of them twice.
+#[cfg(any(feature = "cdc", all(feature = "wal", feature = "grafeo-file")))]
+fn quads() -> Vec<(Option<&'static str>, Triple)> {
+    vec![
+        (Some(PARIS), knows("mia", "jules")),
+        (None, knows("mia", "jules")),
+        (Some(BERLIN), knows("hans", "jules")),
+        (Some(PARIS), knows("mia", "jules")),
+        (Some(PARIS), knows("vincent", "jules")),
+    ]
+}
+
+/// The one `INSERT DATA` of `quads`, in their order.
+#[cfg(any(feature = "cdc", all(feature = "wal", feature = "grafeo-file")))]
+fn insert_data(quads: &[(Option<&str>, Triple)]) -> String {
+    let quads: Vec<String> = quads
+        .iter()
+        .map(|(graph, triple)| match graph {
+            Some(graph) => format!("GRAPH <{graph}> {{ {triple} }}"),
+            None => triple.to_string(),
+        })
+        .collect();
+    format!("INSERT DATA {{ {} }}", quads.join(" "))
 }
 
 /// The rows of `query` in `session`, sorted.
@@ -1020,6 +1084,33 @@ fn a_session_that_may_not_write_refuses_the_calls() {
     }
 }
 
+/// A closed session pulls nothing from the caller's iterator, which may have no end.
+#[test]
+fn a_closed_session_pulls_no_triple() {
+    let db = GrafeoDB::new_in_memory();
+    let session = db.session();
+    db.close().unwrap();
+    let pulled = std::cell::Cell::new(0);
+    let triples = || {
+        std::iter::repeat_with(|| {
+            pulled.set(pulled.get() + 1);
+            alix_knows_gus()
+        })
+        .take(3)
+    };
+    for (call, result) in [
+        ("triples", session.insert_triples(None, triples())),
+        (
+            "quads",
+            session.insert_rdf_quads(triples().map(|triple| (Some(PEOPLE), triple))),
+        ),
+    ] {
+        let error = result.expect_err(call);
+        assert_eq!(error.error_code().as_str(), "GRAFEO-T007", "{call}");
+    }
+    assert_eq!(pulled.get(), 0);
+}
+
 /// A batch without triples changes nothing and creates no graph.
 #[test]
 fn an_empty_batch_changes_nothing() {
@@ -1176,6 +1267,39 @@ fn the_calls_write_on_what_a_graph_operation_left() {
         });
         assert_eq!(typed, sparql, "{operation}");
     }
+}
+
+/// After a `DROP GRAPH` in the open transaction, `contains_rdf_quad` finds no quad of the graph
+/// but one the transaction wrote since; another session still finds the dropped ones, and so does
+/// this one after the rollback.
+#[test]
+fn a_quad_of_a_graph_dropped_in_the_transaction_is_not_contained() {
+    let db = GrafeoDB::new_in_memory();
+    let mut session = db.session();
+    let other = db.session();
+    let [mia, hans] = ["mia", "hans"].map(|name| knows(name, "jules"));
+    session
+        .insert_rdf_quads([None, Some(PARIS), Some(BERLIN)].map(|graph| (graph, mia.clone())))
+        .unwrap();
+    let contains =
+        |session: &Session, graph, triple| session.contains_rdf_quad(graph, triple).unwrap();
+
+    session.begin_transaction().unwrap();
+    sparql(&session, "DROP GRAPH ex:paris");
+    assert!(!contains(&session, Some(PARIS), &mia), "dropped");
+    assert!(contains(&session, None, &mia), "the default graph");
+    assert!(contains(&session, Some(BERLIN), &mia), "another graph");
+    assert!(contains(&other, Some(PARIS), &mia), "not committed");
+
+    session
+        .insert_rdf_quads([(Some(PARIS), hans.clone())])
+        .unwrap();
+    assert!(contains(&session, Some(PARIS), &hans), "written since");
+    assert!(!contains(&session, Some(PARIS), &mia), "still dropped");
+
+    session.rollback().unwrap();
+    assert!(contains(&session, Some(PARIS), &mia), "rolled back");
+    assert!(!contains(&session, Some(PARIS), &hans), "rolled back");
 }
 
 /// A triple read from one database and written to another is written by its terms: the ids it

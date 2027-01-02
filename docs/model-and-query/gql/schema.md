@@ -94,7 +94,7 @@ CREATE OR REPLACE NODE TYPE Person (
 
 ### Property Types
 
-Each property of a node or edge type has one of these types. A value written to the property (when a node or edge of the type is created, or with `SET`) must have the type, or the write fails; `NULL` is accepted unless the property is `NOT NULL`. Types match strictly, with the conversions of numbers and instants that ISO GQL makes on assignment: an integer written to a `FLOAT64` property is stored as a float (an integer beyond 2^53 that has no exact float fails), a decimal written to a `FLOAT64` property as the nearest float, an integer, float (by its shortest text) or decimal written to a `DECIMAL` property as a decimal, and a zoned datetime written to a `TIMESTAMP` property as its instant in UTC. A float is not an `INT64`, and a zoned datetime is not a `LOCAL DATETIME`.
+Each property of a node or edge type has one of these types. A value written to the property (when a node or edge of the type is created, or with `SET`) must have the type, or the write fails; `NULL` is accepted unless the property is `NOT NULL`. Types match strictly, with the conversions of numbers and instants that ISO GQL makes on assignment: an integer written to a `FLOAT64` property is stored as a float (an integer beyond 2^53 that has no exact float fails), a decimal written to a `FLOAT64` property as the nearest float, an integer, float (converted as by `toDecimal`) or decimal written to a `DECIMAL` property as a decimal, and a zoned datetime written to a `TIMESTAMP` property as its instant in UTC. A float is not an `INT64`, and a zoned datetime is not a `LOCAL DATETIME`.
 
 | Type | Also written | Values |
 |------|--------------|--------|

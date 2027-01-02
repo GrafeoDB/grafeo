@@ -1,6 +1,10 @@
 //! Work per query (#794): the engine's own count of the work each graph-bench query does, per
 //! class (`grafeo_common::work`), checked against a baseline with no margin.
 //!
+//! Beside its counts each query records its answer: `answer_rows`, the number of rows, and
+//! `answer_digest`, an FNV-1a hash of the rows as text (sorted unless the query orders them). A
+//! change that moves work must keep every answer, and the check fails when one changes.
+//!
 //! Timings vary 5 to 15% between runs, so a 2% effect cannot be seen in them; these counts are
 //! exact and the same in every run. A performance change states its effect in them, and this
 //! bench gates CI on them.
@@ -745,6 +749,22 @@ mod counted {
             "MATCH (c:Comment)\nWHERE c.length > $min\nRETURN count(*) AS n, avg(c.length) AS mean",
             MIN,
         ),
+        // Neither the filter nor the projection reads a plain column, so each is an operator of
+        // its own over the scan's chunks: the row pins what handing a chunk on costs.
+        query(
+            "scan_filter_project",
+            "snb",
+            Cypher,
+            "MATCH (c:Comment)\nWHERE c.length % 2 = 0\nRETURN c.length + 1 AS next",
+            &[],
+        ),
+        query(
+            "scan_distinct_limit",
+            "snb",
+            Cypher,
+            "MATCH (m:Comment)\nRETURN DISTINCT m.length AS length\nLIMIT 10",
+            &[],
+        ),
         query(
             "scan_label_sql",
             "snb",
@@ -1120,12 +1140,14 @@ mod counted {
             let done = work::take();
             let result = result.unwrap_or_else(|error| panic!("{state} {}: {error}", query.id));
             let key = format!("{state} {}", query.id);
-            counts.insert(
-                key.clone(),
-                done.nonzero()
-                    .map(|(work, count)| (work.name().to_string(), count))
-                    .collect(),
-            );
+            let mut tally: BTreeMap<String, u64> = done
+                .nonzero()
+                .map(|(work, count)| (work.name().to_string(), count))
+                .collect();
+            let (rows, digest) = answer_digest(query.text, result.rows());
+            tally.insert("answer_rows".to_string(), rows);
+            tally.insert("answer_digest".to_string(), digest);
+            counts.insert(key.clone(), tally);
             let first = result
                 .rows()
                 .first()
@@ -1133,6 +1155,52 @@ mod counted {
             answers.push((key, first));
         }
         answers
+    }
+
+    /// `value` as the digest reads it: a float by its value (-0.0 as 0.0, one `NaN`), a text as
+    /// it is, so the digest is the same on every platform and toolchain.
+    fn canonical(value: &Value, out: &mut String) {
+        match value {
+            Value::Float64(float) => write!(out, "{:?}", float + 0.0).unwrap(),
+            Value::String(text) => out.push_str(text),
+            Value::List(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    canonical(item, out);
+                }
+                out.push(']');
+            }
+            other => write!(out, "{other:?}").unwrap(),
+        }
+    }
+
+    /// The number of `rows` and an FNV-1a hash of their text, sorted unless `text` orders them,
+    /// so a changed answer or a changed order shows beside the counts.
+    fn answer_digest(text: &str, rows: &[Vec<Value>]) -> (u64, u64) {
+        let mut lines: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let mut line = String::new();
+                for value in row {
+                    canonical(value, &mut line);
+                    line.push('\t');
+                }
+                line
+            })
+            .collect();
+        if !text.contains("ORDER BY") {
+            lines.sort();
+        }
+        let digest = lines
+            .iter()
+            .flat_map(|line| line.bytes().chain(*b"\n"))
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        (u64::try_from(lines.len()).unwrap(), digest)
     }
 
     /// `count` distinct ids, drawn from `bound` numbers, as a list of what `id` holds.

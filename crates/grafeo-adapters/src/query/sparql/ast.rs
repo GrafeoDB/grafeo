@@ -364,6 +364,9 @@ pub struct TriplePattern {
     pub object: TripleTerm,
 }
 
+/// How the label of an empty bracket's blank node starts.
+pub const EMPTY_BRACKET: &str = "-e";
+
 /// A term in a triple pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TripleTerm {
@@ -371,19 +374,11 @@ pub enum TripleTerm {
     Variable(String),
     /// IRI.
     Iri(Iri),
-    /// Blank node (_:label or []).
-    BlankNode(BlankNode),
+    /// Blank node, by its label. The parser's own for brackets and lists start with `-`, which
+    /// no written label does, and those of an empty bracket with [`EMPTY_BRACKET`].
+    BlankNode(String),
     /// Literal value.
     Literal(Literal),
-}
-
-/// A blank node.
-#[derive(Debug, Clone, PartialEq)]
-pub enum BlankNode {
-    /// Labeled blank node (_:label).
-    Labeled(String),
-    /// Anonymous blank node with property list.
-    Anonymous(Vec<(PropertyPath, TripleTerm)>),
 }
 
 /// A property path expression.

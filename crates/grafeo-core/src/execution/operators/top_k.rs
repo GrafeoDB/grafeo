@@ -60,6 +60,8 @@ pub struct TopKOperator {
     spill: Option<SpillSort>,
     #[cfg(test)]
     materialized_rows: std::sync::atomic::AtomicUsize,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 enum TopKState {
@@ -209,6 +211,7 @@ impl TopKOperator {
             spill: None,
             #[cfg(test)]
             materialized_rows: std::sync::atomic::AtomicUsize::new(0),
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -286,7 +289,7 @@ impl TopKOperator {
             remaining: self.limit,
             chunks: std::collections::VecDeque::new(),
         };
-        for rows in kept.chunks(2048) {
+        for rows in kept.chunks(self.chunk_rows) {
             let mut builder = DataChunkBuilder::with_capacity(&types, rows.len());
             for entry in rows {
                 for (col_idx, value) in entry.row_values.iter().enumerate() {
@@ -420,7 +423,7 @@ impl Operator for TopKOperator {
                 let width = self
                     .output_width
                     .map_or(types.len(), |width| width.min(types.len()));
-                let mut builder = DataChunkBuilder::with_capacity(&types[..width], 2048);
+                let mut builder = DataChunkBuilder::with_capacity(&types[..width], self.chunk_rows);
                 while *position < rows.len() && !builder.is_full() {
                     let entry = &rows[*position];
                     for col_idx in 0..width {

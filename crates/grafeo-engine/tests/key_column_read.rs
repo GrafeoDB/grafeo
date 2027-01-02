@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use grafeo_common::types::Value;
+use grafeo_common::types::{Decimal, Value};
 use grafeo_engine::GrafeoDB;
 use grafeo_engine::query::optimizer::{PlannerRule, PlannerRules};
 use grafeo_engine::session::Session;
@@ -169,6 +169,83 @@ fn every_kind_of_key_finds_what_the_scan_finds_reopened() {
         }
         let db = GrafeoDB::open(&path).unwrap();
         agrees_with_the_scan(&db, name);
+        db.close().unwrap();
+    }
+}
+
+/// Numbers of several types in one column: its bounds order them by value, and what lies between
+/// may be of another type than both. Only the first read after an open asks the bounds, so each
+/// lookup has an open of its own.
+#[test]
+fn a_number_is_found_between_bounds_of_another_type() {
+    let decimal = |text: &str| Value::Decimal(Decimal::parse(text).unwrap());
+    let big = 9_007_199_254_740_993_i64;
+    for values in [
+        vec![Value::Int64(1), Value::Float64(5.5), Value::Int64(9)],
+        vec![Value::Int64(1), decimal("5.5"), Value::Int64(9)],
+        vec![Value::Float64(0.5), Value::Int64(big), Value::Float64(1e17)],
+        // A control: the float nearest to the decimal is between the bounds too
+        vec![
+            Value::Float64(0.5),
+            decimal("5.50000000000000000001"),
+            Value::Float64(9.5),
+        ],
+    ] {
+        let (_dir, db) = reopened(|db| hold(db, &values));
+        let path = db.path().unwrap().to_path_buf();
+        db.close().unwrap();
+        let keys = [Value::Float64(5.5), decimal("5.5"), Value::Int64(7)];
+        for key in values.iter().chain(&keys) {
+            for query in [
+                "MATCH (n:L {k: $v}) RETURN n.row",
+                "MATCH (n:L) WHERE n.k IN [$v, 'Gus'] RETURN n.row",
+            ] {
+                let db = GrafeoDB::open(&path).unwrap();
+                let found = rows_of(&db.session(), query, key);
+                let scan = session_with(&db, PlannerRules::plain());
+                assert_eq!(
+                    found,
+                    rows_of(&scan, query, key),
+                    "{values:?}: {query} {key:?}"
+                );
+                if values.contains(key) {
+                    assert_eq!(found.len(), 1, "{values:?}: {query} {key:?}");
+                }
+                db.close().unwrap();
+            }
+        }
+        // A key outside the bounds still reads nothing
+        let db = GrafeoDB::open(&path).unwrap();
+        let outside = "MATCH (n:L {k: 200000000000000000}) RETURN n.row";
+        assert_eq!(scanned(&db.session(), outside), 0, "{values:?}");
+        db.close().unwrap();
+    }
+}
+
+/// A write that finds its node by such a number changes it, also as the first statement after an
+/// open.
+#[test]
+fn a_write_finds_a_number_between_bounds_of_another_type() {
+    for language in ["gql", "cypher"] {
+        let (_dir, mut db) = reopened(|db| {
+            hold(db, &[Value::Int64(1), Value::Float64(5.5), Value::Int64(9)]);
+        });
+        let path = db.path().unwrap().to_path_buf();
+        for (write, left) in [
+            (
+                "SET n.seen = 1",
+                "[[Int64(0), Null], [Int64(1), Int64(1)], [Int64(2), Null]]",
+            ),
+            ("DETACH DELETE n", "[[Int64(0), Null], [Int64(2), Null]]"),
+        ] {
+            let write = format!("MATCH (n:L {{k: 5.5}}) {write}");
+            db.execute_language(&write, language, None).unwrap();
+            let rows = "MATCH (n:L) WHERE n.row >= 0 RETURN n.row, n.seen ORDER BY n.row";
+            let found = format!("{:?}", db.execute(rows).unwrap().rows());
+            assert_eq!(found, left, "{language}: {write}");
+            db.close().unwrap();
+            db = GrafeoDB::open(&path).unwrap();
+        }
         db.close().unwrap();
     }
 }

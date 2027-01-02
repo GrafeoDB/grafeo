@@ -97,7 +97,7 @@ tests:
       count: 2
 
   # ---------------------------------------------------------------------------
-  # Anonymous blank nodes (parser does not support yet)
+  # Anonymous blank nodes
   # ---------------------------------------------------------------------------
 
   - name: anonymous_blank_node_subject
@@ -246,3 +246,150 @@ tests:
     expect:
       rows:
         - [Butch]
+
+  # ---------------------------------------------------------------------------
+  # Each `[ ]` and each list is a node of its own, in every part of a request
+  # (SPARQL 1.1, 4.1.4 and 4.2.3)
+  # ---------------------------------------------------------------------------
+
+  - name: insert_data_writes_a_node_for_each_bracket
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :knows [ :name "Gus" ] . :mia :knows [ :name "Jules" ] }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s ?name WHERE { ?s :knows ?x . ?x :name ?name } ORDER BY ?s ?name
+    expect:
+      rows:
+        - [http://ex.org/alix, Gus]
+        - [http://ex.org/mia, Jules]
+
+  - name: insert_data_writes_a_node_for_a_bracket_in_a_bracket
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :knows [ :knows [ :name "Gus" ] ] }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?name WHERE { :alix :knows ?x . ?x :knows ?y . ?y :name ?name FILTER(?x != ?y) }
+    expect:
+      rows:
+        - [Gus]
+
+  - name: insert_data_writes_a_node_for_a_bracket_in_a_graph
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :knows [ :name "Gus" ] . GRAPH :work { :mia :knows [ :name "Jules" ] } }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT (COUNT(*) AS ?c) WHERE { :alix :knows ?x . GRAPH :work { :mia :knows ?x } }
+    expect:
+      rows:
+        - [0]
+
+  - name: an_insert_template_writes_a_node_for_each_bracket
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT { :alix :knows [ :name ?a ] . :mia :knows [ :name ?b ] } WHERE { VALUES (?a ?b) { ("Gus" "Jules") } }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s ?name WHERE { ?s :knows ?x . ?x :name ?name } ORDER BY ?s ?name
+    expect:
+      rows:
+        - [http://ex.org/alix, Gus]
+        - [http://ex.org/mia, Jules]
+
+  - name: an_insert_template_writes_its_nodes_for_each_solution
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT { ?who :knows [ :age ?age ] . :mia :knows [ :age 7 ] } WHERE { VALUES (?who ?age) { (:alix 31) (:gus 25) } }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?who ?age (COUNT(DISTINCT ?x) AS ?n) WHERE { ?who :knows ?x . ?x :age ?age } GROUP BY ?who ?age ORDER BY ?who
+    expect:
+      ordered: true
+      rows:
+        - ["http://ex.org/alix", 31, 1]
+        - ["http://ex.org/gus", 25, 1]
+        - ["http://ex.org/mia", 7, 2]
+
+  - name: insert_data_writes_the_nodes_of_each_list
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :likes ( 1 [ :name "Gus" ] ) . :mia :likes ( 2 [ :name "Jules" ] ) }
+    query: |
+      PREFIX : <http://ex.org/>
+      PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+      SELECT ?s ?first ?name WHERE {
+        ?s :likes ?list . ?list rdf:first ?first ; rdf:rest ?more .
+        ?more rdf:first ?x ; rdf:rest rdf:nil . ?x :name ?name
+      } ORDER BY ?s
+    expect:
+      rows:
+        - [http://ex.org/alix, 1, Gus]
+        - [http://ex.org/mia, 2, Jules]
+
+  - name: brackets_in_two_groups_match_two_nodes
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :knows _:x . _:x :name "Gus" . :mia :knows _:y . _:y :name "Jules" }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s ?t WHERE { { ?s :knows [ :name "Gus" ] } { ?t :knows [ :name "Jules" ] } }
+    expect:
+      rows:
+        - [http://ex.org/alix, http://ex.org/mia]
+
+  - name: a_bracket_in_an_optional_matches_a_node_of_its_own
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :knows _:x , _:y . _:x :name "Gus" . _:y :name "Jules" ; :city "Berlin" }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s ?city WHERE { ?s :knows [ :name "Gus" ] OPTIONAL { ?s :knows [ :name "Jules" ; :city ?city ] } }
+    expect:
+      rows:
+        - [http://ex.org/alix, Berlin]
+
+  - name: a_bracket_in_an_exists_matches_a_node_of_its_own
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :knows _:x , _:y . _:x :name "Gus" . _:y :name "Jules" . :mia :knows _:x }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?s WHERE { ?s :knows [ :name "Gus" ] FILTER EXISTS { ?s :knows [ :name "Jules" ] } }
+    expect:
+      rows:
+        - [http://ex.org/alix]
+
+  - name: a_bracket_is_not_the_node_of_a_written_label
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { :alix :age 31 . :gus :city "Prague" }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT ?age ?city WHERE { [] :age ?age . _:anon0 :city ?city }
+    expect:
+      rows:
+        - [31, Prague]
+
+  - name: a_list_is_not_the_node_of_a_written_label
+    setup:
+      - |
+        PREFIX : <http://ex.org/>
+        INSERT DATA { ( 1 ) :age 31 . _:_coll0 :city "Prague" }
+    query: |
+      PREFIX : <http://ex.org/>
+      SELECT (COUNT(*) AS ?c) WHERE { ?x :age 31 ; :city "Prague" }
+    expect:
+      rows:
+        - [0]

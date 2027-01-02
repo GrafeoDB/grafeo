@@ -663,6 +663,8 @@ pub struct HashJoinOperator {
     /// outside a budgeted statement. Its build side cannot spill: past the query memory limit or the
     /// memory limit it fails with `GRAFEO-S001`.
     memory: crate::execution::memory::OperatorMemory,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl HashJoinOperator {
@@ -710,6 +712,7 @@ impl HashJoinOperator {
             unmatched_chunk_idx: 0,
             unmatched_row_idx: 0,
             memory: crate::execution::memory::capture(),
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -1111,8 +1114,10 @@ impl HashJoinOperator {
         } else {
             0
         };
-        let mut builder =
-            DataChunkBuilder::with_capacity(&self.unmatched_build_types(probe_col_count), 2048);
+        let mut builder = DataChunkBuilder::with_capacity(
+            &self.unmatched_build_types(probe_col_count),
+            self.chunk_rows,
+        );
 
         while self.unmatched_chunk_idx < self.build_chunks.len() {
             let chunk = &self.build_chunks[self.unmatched_chunk_idx];
@@ -1220,7 +1225,7 @@ impl Operator for HashJoinOperator {
                 .as_ref()
                 .expect("probe chunk is Some: guard at line 396 ensures this");
             let builder = chunk_builder.get_or_insert_with(|| {
-                DataChunkBuilder::with_capacity(&self.output_types(probe_chunk), 2048)
+                DataChunkBuilder::with_capacity(&self.output_types(probe_chunk), self.chunk_rows)
             });
             let probe_rows: Vec<usize> = probe_chunk.selected_indices().collect();
 
@@ -1491,6 +1496,8 @@ pub struct NestedLoopJoinOperator {
     /// outside a budgeted statement. Its materialized sides cannot spill: past the query memory limit or
     /// the memory limit it fails with `GRAFEO-S001`.
     memory: crate::execution::memory::OperatorMemory,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 /// Trait for join conditions.
@@ -1723,6 +1730,7 @@ impl NestedLoopJoinOperator {
             current_right_row: 0,
             current_left_matched: false,
             memory: crate::execution::memory::capture(),
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -1883,7 +1891,8 @@ impl Operator for NestedLoopJoinOperator {
             let left_rows: Vec<usize> = left_chunk.selected_indices().collect();
             // Each returned chunk holds rows of one left chunk, built in its
             // column types.
-            let mut builder = DataChunkBuilder::with_capacity(&self.output_types(left_chunk), 2048);
+            let mut builder =
+                DataChunkBuilder::with_capacity(&self.output_types(left_chunk), self.chunk_rows);
 
             // Calculate right column count for potential unmatched rows
             let right_col_count = if !self.right_chunks.is_empty() {

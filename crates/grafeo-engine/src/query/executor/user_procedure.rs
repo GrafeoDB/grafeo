@@ -191,6 +191,9 @@ pub struct ProcedureContext {
     pub(crate) path_expansions: Arc<PathExpansions>,
 }
 
+/// Number of rows per DataChunk.
+const CHUNK_SIZE: usize = 1024;
+
 /// An operator that executes a user-defined stored procedure.
 ///
 /// On first call to `next()`, it:
@@ -231,6 +234,8 @@ pub struct UserProcedureOperator {
     /// nothing outside a budgeted statement. Past the query memory limit or
     /// the memory limit the call fails with `GRAFEO-S001`.
     held: grafeo_core::execution::OperatorMemory,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl UserProcedureOperator {
@@ -274,6 +279,7 @@ impl UserProcedureOperator {
             output_columns,
             memory: grafeo_core::execution::current_statement_memory(),
             held: grafeo_core::execution::memory::capture(),
+            chunk_rows: grafeo_common::testing::execution_chunk::chunk_rows(CHUNK_SIZE),
         }
     }
 
@@ -437,9 +443,7 @@ impl Operator for UserProcedureOperator {
             return Ok(None);
         }
 
-        // Return up to CHUNK_SIZE rows
-        const CHUNK_SIZE: usize = 1024;
-        let end = (self.row_index + CHUNK_SIZE).min(rows.len());
+        let end = (self.row_index + self.chunk_rows).min(rows.len());
         let chunk_rows = end - self.row_index;
 
         let col_count = self.output_columns.len();

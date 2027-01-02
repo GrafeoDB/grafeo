@@ -1,0 +1,130 @@
+# Numbers compare by their numerical value across int, float and decimal
+# (GQL 19.3 GR 3 a; 4.16.5.2: a float's value is its mantissa times its
+# exponent, so its exact value; 22.19 note 415: equal values are
+# indistinguishable). The float 2^60 (1152921504606846976) is therefore below
+# the integer 2^60+1, which is below the decimal 1152921504606847000.
+#
+# Published 0.6.5 reads one float two ways: beside an integer by its exact
+# value, beside a decimal by its shortest text (1152921504606847000). So the
+# float equals the decimal and is below the integer, a cycle, and ORDER BY then
+# depends on the insertion order. A float-to-DECIMAL cast takes the shortest
+# text too, so toDecimal of the float is off by 24.
+#
+# Reported by Threadwise in #907.
+#
+# a = 1.152921504606846976e18 (float 2^60), b = 1152921504606846977 (integer),
+# c = 1152921504606847000M (decimal). Order: a < b < c.
+
+meta:
+  language: gql
+  model: lpg
+  title: Numbers compare by value across int, float and decimal
+
+tests:
+
+  # --- float against decimal (the bug): a and c ---
+
+  - name: a_float_does_not_equal_a_larger_decimal
+    query: "RETURN 1.152921504606846976e18 = 1152921504606847000M AS eq"
+    expect:
+      rows:
+        - [false]
+
+  - name: a_float_is_less_than_a_larger_decimal
+    query: "RETURN 1.152921504606846976e18 < 1152921504606847000M AS lt"
+    expect:
+      rows:
+        - [true]
+
+  - name: the_decimal_does_not_equal_the_float_commutatively
+    query: "RETURN 1152921504606847000M = 1.152921504606846976e18 AS eq"
+    expect:
+      rows:
+        - [false]
+
+  - name: to_decimal_of_a_large_float_is_its_exact_value
+    query: "RETURN toDecimal(1.152921504606846976e18) = 1152921504606846976M AS eq"
+    expect:
+      rows:
+        - [true]
+
+  # --- ORDER BY no longer depends on the insertion order (insert c, a, b) ---
+
+  - name: order_by_sorts_by_value_whatever_the_insertion_order
+    setup:
+      - "INSERT (:P {k: 'c', v: 1152921504606847000M}), (:P {k: 'a', v: 1.152921504606846976e18}), (:P {k: 'b', v: 1152921504606846977})"
+    query: "MATCH (n:P) RETURN n.k AS k ORDER BY n.v"
+    expect:
+      ordered: true
+      rows:
+        - ["a"]
+        - ["b"]
+        - ["c"]
+
+  - name: order_by_limit_one_is_the_smallest_by_value
+    setup:
+      - "INSERT (:P {k: 'c', v: 1152921504606847000M}), (:P {k: 'a', v: 1.152921504606846976e18}), (:P {k: 'b', v: 1152921504606846977})"
+    query: "MATCH (n:P) RETURN n.k AS k ORDER BY n.v LIMIT 1"
+    expect:
+      rows:
+        - ["a"]
+
+  # --- a stored lookup of the float, with b and c present ---
+
+  - name: a_value_comparison_to_the_float_is_false_for_the_decimal
+    setup:
+      - "INSERT (:P {k: 'b', v: 1152921504606846977}), (:P {k: 'c', v: 1152921504606847000M})"
+    query: "MATCH (n:P) RETURN n.k AS k, n.v = 1.152921504606846976e18 AS e ORDER BY n.k"
+    expect:
+      ordered: true
+      rows:
+        - ["b", false]
+        - ["c", false]
+
+  - name: an_arithmetic_lookup_of_the_float_finds_no_row
+    setup:
+      - "INSERT (:P {k: 'b', v: 1152921504606846977}), (:P {k: 'c', v: 1152921504606847000M})"
+    query: "MATCH (n:P) WHERE n.v + 0 = 1.152921504606846976e18 RETURN n.k AS k"
+    expect:
+      empty: true
+
+  # --- controls: float against integer already compares by value; these hold
+  # on 0.6.5 and must stay ---
+
+  - name: a_float_does_not_equal_the_next_integer
+    query: "RETURN 1.152921504606846976e18 = 1152921504606846977 AS eq"
+    expect:
+      rows:
+        - [false]
+
+  - name: a_float_is_less_than_the_next_integer
+    query: "RETURN 1.152921504606846976e18 < 1152921504606846977 AS lt"
+    expect:
+      rows:
+        - [true]
+
+  - name: the_integer_is_less_than_the_decimal
+    query: "RETURN 1152921504606846977 < 1152921504606847000M AS lt"
+    expect:
+      rows:
+        - [true]
+
+  - name: a_small_float_equals_the_decimal_literal
+    query: "RETURN 0.1e0 = 0.1 AS eq"
+    expect:
+      rows:
+        - [true]
+
+  - name: distinct_keeps_the_three_values_apart
+    setup:
+      - "INSERT (:P {k: 'a', v: 1.152921504606846976e18}), (:P {k: 'b', v: 1152921504606846977}), (:P {k: 'c', v: 1152921504606847000M})"
+    query: "MATCH (n:P) RETURN DISTINCT n.v AS v"
+    expect:
+      count: 3
+
+  - name: a_direct_lookup_of_the_float_finds_no_row
+    setup:
+      - "INSERT (:P {k: 'b', v: 1152921504606846977}), (:P {k: 'c', v: 1152921504606847000M})"
+    query: "MATCH (n:P) WHERE n.v = 1.152921504606846976e18 RETURN n.k AS k"
+    expect:
+      empty: true

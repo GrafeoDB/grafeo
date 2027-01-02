@@ -1,0 +1,93 @@
+# SPARQL: repeated semicolons in a predicate-object list
+#
+# A predicate-object list may leave the verb empty after a ';' (SPARQL 1.1
+# grammar rule 77, PropertyListNotEmpty ::= Verb ObjectList ( ';' ( Verb
+# ObjectList )? )*, on the data side and in a CONSTRUCT template, and rule 83
+# PropertyListPathNotEmpty for the same in a graph pattern), so ';;' is two
+# pairs and a trailing ';' adds nothing.
+# Published 0.6.5 rejects a second ';' everywhere it appears: in INSERT DATA
+# ("expected RightBrace"), in a blank node property list ("expected
+# RightBracket"), in a graph pattern ("unexpected ';'") and in a CONSTRUCT
+# template. A single trailing ';' already parses, so it is the control.
+
+meta:
+  language: sparql
+  model: rdf
+  section: syntax
+  title: Repeated semicolons in a predicate-object list
+  dataset: empty
+  requires: [sparql, rdf]
+
+tests:
+
+  - name: two_semicolons_in_insert_data_keep_both_pairs
+    setup:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:vincent ex:knows ex:jules ;; ex:age 42 }"
+    xfail:
+      spec: "the verb after a ';' may be empty (SPARQL 1.1 grammar rule 77 PropertyListNotEmpty); ';;' is two pairs"
+      issue: "fix in 0.6.7"
+    query: "PREFIX ex: <http://ex.org/> SELECT ?p ?o WHERE { ex:vincent ?p ?o } ORDER BY ?p"
+    expect:
+      columns: [p, o]
+      rows:
+        - ["http://ex.org/age", 42]
+        - ["http://ex.org/knows", "http://ex.org/jules"]
+
+  - name: repeated_trailing_semicolons_keep_the_one_pair
+    setup:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:vincent ex:age 42 ; ; }"
+    xfail:
+      spec: "a trailing ';' with an empty verb adds no pair (SPARQL 1.1 grammar rule 77 PropertyListNotEmpty)"
+      issue: "fix in 0.6.7"
+    query: "PREFIX ex: <http://ex.org/> SELECT ?p ?o WHERE { ex:vincent ?p ?o }"
+    expect:
+      columns: [p, o]
+      rows:
+        - ["http://ex.org/age", 42]
+
+  - name: two_semicolons_in_a_blank_node_property_list
+    setup:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:vincent ex:knows [ ex:age 42 ;; ex:city ex:amsterdam ] }"
+    xfail:
+      spec: "an empty verb after ';' is allowed inside a blank node property list (SPARQL 1.1 grammar rule 77)"
+      issue: "fix in 0.6.7"
+    query: "PREFIX ex: <http://ex.org/> SELECT ?p ?o WHERE { ex:vincent ex:knows ?b . ?b ?p ?o } ORDER BY ?p"
+    expect:
+      columns: [p, o]
+      rows:
+        - ["http://ex.org/age", 42]
+        - ["http://ex.org/city", "http://ex.org/amsterdam"]
+
+  - name: two_semicolons_in_a_where_pattern
+    setup:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:vincent ex:knows ex:jules . ex:vincent ex:age 42 }"
+    xfail:
+      spec: "an empty verb after ';' is allowed in a graph pattern (SPARQL 1.1 grammar rule 83 PropertyListPathNotEmpty)"
+      issue: "fix in 0.6.7"
+    query: "PREFIX ex: <http://ex.org/> SELECT ?o ?a WHERE { ex:vincent ex:knows ?o ;; ex:age ?a }"
+    expect:
+      columns: [o, a]
+      rows:
+        - ["http://ex.org/jules", 42]
+
+  - name: two_semicolons_in_a_construct_template
+    xfail:
+      spec: "an empty verb after ';' is allowed in a CONSTRUCT template (SPARQL 1.1 grammar rule 77 PropertyListNotEmpty)"
+      issue: "fix in 0.6.7"
+    query: "PREFIX ex: <http://ex.org/> CONSTRUCT { ex:vincent ex:knows ex:jules ;; ex:likes ex:django } WHERE {}"
+    expect:
+      columns: [subject, predicate, object]
+      terms:
+        - ['<http://ex.org/vincent>', '<http://ex.org/knows>', '<http://ex.org/jules>']
+        - ['<http://ex.org/vincent>', '<http://ex.org/likes>', '<http://ex.org/django>']
+
+  - name: a_single_trailing_semicolon_parses_today
+    # Control: one trailing ';' is already read on 0.6.5, so it must stay right.
+    setup:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:vincent ex:knows ex:jules ; ex:age 42 ; }"
+    query: "PREFIX ex: <http://ex.org/> SELECT ?p ?o WHERE { ex:vincent ?p ?o } ORDER BY ?p"
+    expect:
+      columns: [p, o]
+      rows:
+        - ["http://ex.org/age", 42]
+        - ["http://ex.org/knows", "http://ex.org/jules"]

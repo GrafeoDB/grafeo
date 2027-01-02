@@ -126,7 +126,7 @@ impl ExpandOperator {
             direction,
             edge_types,
             target: HopTarget::Unknown,
-            chunk_capacity: 2048,
+            chunk_capacity: crate::execution::chunk::default_chunk_rows(),
             current_input: None,
             current_row: 0,
             current_edges: Vec::with_capacity(16), // typical node degree

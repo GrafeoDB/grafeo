@@ -117,6 +117,8 @@ pub struct SortOperator {
     /// The rows of that sort, once it went on in one.
     #[cfg(feature = "spill")]
     spilled: Option<super::push::SpilledRows>,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl SortOperator {
@@ -137,6 +139,7 @@ impl SortOperator {
             spill: None,
             #[cfg(feature = "spill")]
             spilled: None,
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -317,7 +320,7 @@ impl Operator for SortOperator {
         let width = self
             .output_width
             .map_or(types.len(), |width| width.min(types.len()));
-        let mut builder = DataChunkBuilder::with_capacity(&types[..width], 2048);
+        let mut builder = DataChunkBuilder::with_capacity(&types[..width], self.chunk_rows);
 
         while self.output_position < self.sorted_rows.len() && !builder.is_full() {
             let row_ref = &self.sorted_rows[self.output_position];

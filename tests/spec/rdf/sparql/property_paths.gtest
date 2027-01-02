@@ -1428,3 +1428,85 @@ tests:
         - [http://ex.org/paris, http://ex.org/gus]
         - [http://ex.org/paris, http://ex.org/vincent]
         - [http://ex.org/berlin, http://ex.org/mia]
+
+  # ---------------------------------------------------------------------------
+  # A path that starts with `a` (rdf:type). SPARQL 1.1 grammar [94] PathPrimary
+  # allows `a`, so it composes with `/`, `|`, `*`, `+` and `^` like any
+  # predicate. Published 0.6.5 rejects `a` as the start of a path.
+  # ---------------------------------------------------------------------------
+
+  - name: a_path_starts_with_a_then_zero_or_more
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/alix> a <http://ex.org/Editor> .
+          <http://ex.org/gus> a <http://ex.org/Person> .
+          <http://ex.org/Editor> <http://ex.org/sub> <http://ex.org/Person> .
+        }
+    query: "SELECT ?x WHERE { ?x a/<http://ex.org/sub>* <http://ex.org/Person> } ORDER BY ?x"
+    expect:
+      columns: [x]
+      rows:
+        - [http://ex.org/alix]
+        - [http://ex.org/gus]
+
+  - name: a_path_of_a_or_another_predicate
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/alix> a <http://ex.org/Editor> .
+          <http://ex.org/gus> a <http://ex.org/Person> .
+          <http://ex.org/Editor> <http://ex.org/sub> <http://ex.org/Person> .
+        }
+    query: "SELECT ?o WHERE { <http://ex.org/alix> a|<http://ex.org/sub> ?o }"
+    expect:
+      columns: [o]
+      rows:
+        - [http://ex.org/Editor]
+
+  - name: a_path_repeats_a
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/alix> a <http://ex.org/Editor> .
+          <http://ex.org/gus> a <http://ex.org/Person> .
+          <http://ex.org/Editor> <http://ex.org/sub> <http://ex.org/Person> .
+        }
+    query: "SELECT ?o WHERE { <http://ex.org/alix> a+ ?o }"
+    expect:
+      columns: [o]
+      rows:
+        - [http://ex.org/Editor]
+
+  - name: a_path_in_parentheses_starts_with_a
+    # Control: `a` inside parentheses already parses, so the fix
+    # must not change it.
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/alix> a <http://ex.org/Editor> .
+          <http://ex.org/gus> a <http://ex.org/Person> .
+          <http://ex.org/Editor> <http://ex.org/sub> <http://ex.org/Person> .
+        }
+    query: "SELECT ?x WHERE { ?x (a/<http://ex.org/sub>*) <http://ex.org/Person> } ORDER BY ?x"
+    expect:
+      columns: [x]
+      rows:
+        - [http://ex.org/alix]
+        - [http://ex.org/gus]
+
+  - name: a_reverse_path_reads_a_then_a_predicate
+    # Control: `^a` already parses, so removing the special `a`
+    # branch must keep the reverse form working. `^a` reaches the typed subject,
+    # then one `knows` step.
+    setup:
+      - |
+        INSERT DATA {
+          <http://ex.org/gus> a <http://ex.org/Person> .
+          <http://ex.org/gus> <http://ex.org/knows> <http://ex.org/alix> .
+        }
+    query: "SELECT ?o WHERE { <http://ex.org/Person> ^a/<http://ex.org/knows> ?o }"
+    expect:
+      columns: [o]
+      rows:
+        - [http://ex.org/alix]

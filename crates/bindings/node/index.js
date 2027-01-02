@@ -102,8 +102,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-android-arm64')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-android-arm64/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -120,8 +120,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-android-arm-eabi')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-android-arm-eabi/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -143,8 +143,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-win32-x64-gnu')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-win32-x64-gnu/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -161,8 +161,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-win32-x64-msvc')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-win32-x64-msvc/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -180,8 +180,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-win32-ia32-msvc')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-win32-ia32-msvc/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -198,8 +198,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-win32-arm64-msvc')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-win32-arm64-msvc/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -219,8 +219,8 @@ function requireNative() {
       const binding = require('@grafeo-db/js-darwin-universal')
       if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
         const bindingPackageVersion = require('@grafeo-db/js-darwin-universal/package.json').version
-        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-          throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+        if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+          throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
       }
       return binding
@@ -237,8 +237,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-darwin-x64')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-darwin-x64/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -255,8 +255,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-darwin-arm64')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-darwin-arm64/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -277,8 +277,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-freebsd-x64')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-freebsd-x64/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -295,8 +295,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-freebsd-arm64')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-freebsd-arm64/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -313,8 +313,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-freebsd-ppc64')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-freebsd-ppc64/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -336,8 +336,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-x64-musl')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-x64-musl/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -354,8 +354,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-x64-gnu')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-x64-gnu/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -374,8 +374,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-arm64-musl')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-arm64-musl/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -392,8 +392,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-arm64-gnu')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-arm64-gnu/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -412,8 +412,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-arm-musleabihf')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-arm-musleabihf/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -430,8 +430,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-arm-gnueabihf')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-arm-gnueabihf/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -450,8 +450,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-loong64-musl')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-loong64-musl/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -468,8 +468,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-loong64-gnu')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-loong64-gnu/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -488,8 +488,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-riscv64-musl')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-riscv64-musl/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -506,8 +506,8 @@ function requireNative() {
           const binding = require('@grafeo-db/js-linux-riscv64-gnu')
           if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             const bindingPackageVersion = require('@grafeo-db/js-linux-riscv64-gnu/package.json').version
-            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-              throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+            if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+              throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
             }
           }
           return binding
@@ -525,8 +525,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-linux-ppc64-gnu')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-linux-ppc64-gnu/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -543,8 +543,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-linux-s390x-gnu')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-linux-s390x-gnu/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -565,8 +565,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-openharmony-arm64')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-openharmony-arm64/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -583,8 +583,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-openharmony-x64')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-openharmony-x64/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -601,8 +601,8 @@ function requireNative() {
         const binding = require('@grafeo-db/js-openharmony-arm')
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-openharmony-arm/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`Native binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`Native binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         return binding
@@ -744,8 +744,8 @@ if (!nativeBinding || forceWasi) {
       if (!candidateFailed) {
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           const bindingPackageVersion = require('@grafeo-db/js-wasm32-wasi/package.json').version
-          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.5') {
-            throw new Error(`WASI binding package version mismatch, expected 0.6.5 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
+          if (__napiStripBuildMetadata(bindingPackageVersion) !== '0.6.6') {
+            throw new Error(`WASI binding package version mismatch, expected 0.6.6 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
         wasiBinding = require('@grafeo-db/js-wasm32-wasi')

@@ -64,7 +64,7 @@ pub fn compare_values(a: &Value, b: &Value) -> Option<Ordering> {
 /// inside a list or map is larger than any other value.
 ///
 /// Within a type: numbers numerically, integers and floats exactly, decimals
-/// exactly with integers and by a float's shortest text with floats, with NaN
+/// exactly with integers and by a float's decimal with floats, with NaN
 /// after positive infinity; strings by code point; `false` before `true`;
 /// temporal values in time order; durations by months, then days, then
 /// nanoseconds; nodes and edges by id; lists and paths element by element, a
@@ -832,6 +832,155 @@ mod tests {
     };
 
     use super::*;
+
+    /// #907 (reported by Threadwise): numbers compare by their numerical value
+    /// across integer, float and decimal, so the comparison is a total order
+    /// and equal values share a group key and its hash. A whole float from 2^53
+    /// on must take its exact value, not its shortest text, or the order has a
+    /// cycle: float 2^60 is less than integer 2^60+1, yet by its text it would
+    /// read as greater than the decimal 2^60+1, and those two are equal.
+    #[test]
+    fn numbers_are_a_total_order_with_matching_hashes() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        use grafeo_common::types::Decimal;
+
+        use super::super::accumulator::HashableValue;
+
+        fn dec(mantissa: i128, scale: u8) -> Value {
+            Value::Decimal(Decimal::new(mantissa, scale).unwrap())
+        }
+        fn float_beside(value: f64, steps: i64) -> f64 {
+            f64::from_bits(value.to_bits().wrapping_add_signed(steps))
+        }
+        fn hashed(value: &Value) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            HashableValue::from(value).hash(&mut hasher);
+            hasher.finish()
+        }
+
+        // Values clustered around whole numbers from 2^53 on, where a float's
+        // shortest text stops being its value, plus small controls, negatives
+        // and the two zeros. Each cluster holds the whole number and its
+        // neighbours as integers, decimals of the exact value with and without a
+        // half, and the nearest float with the floats beside it.
+        let mut pool: Vec<Value> = Vec::new();
+        for shift in [53u32, 55, 58, 60, 62] {
+            let centre = 1i64 << shift;
+            for delta in [-1i64, 0, 1] {
+                let n = centre + delta;
+                pool.push(Value::Int64(n));
+                pool.push(dec(i128::from(n), 0));
+                pool.push(dec(i128::from(n) * 10 + 5, 1)); // n + 0.5
+            }
+            let f = centre as f64;
+            pool.push(Value::Float64(f));
+            pool.push(Value::Float64(float_beside(f, 1)));
+            pool.push(Value::Float64(float_beside(f, -1)));
+        }
+        for control in [
+            Value::Int64(0),
+            Value::Float64(0.0),
+            Value::Float64(-0.0),
+            Value::Int64(3),
+            Value::Float64(3.0),
+            dec(3, 0),
+            Value::Int64(-7),
+            Value::Float64(-7.5),
+            dec(-75, 1), // -7.5
+            dec(5, 1),   // 0.5
+        ] {
+            pool.push(control);
+        }
+
+        // A float with its exact value, which its shortest text is not.
+        let shown = |value: &Value| match value {
+            Value::Float64(float) => format!("Float64({float:.1})"),
+            other => format!("{other:?}"),
+        };
+        let order = |a: &Value, b: &Value| compare_values_total(a, b);
+        let equal = |a: &Value, b: &Value| values_equal(a, b, TemporalComparison::default());
+
+        // Pairwise: the order is antisymmetric, equality agrees with an Equal
+        // order, and equal values share a group key and its hash.
+        let mut equal_pairs: Vec<(usize, usize)> = Vec::new();
+        for (i, a) in pool.iter().enumerate() {
+            for (j, b) in pool.iter().enumerate() {
+                let ord = order(a, b);
+                assert_eq!(
+                    order(b, a),
+                    ord.reverse(),
+                    "not antisymmetric: {} vs {}",
+                    shown(a),
+                    shown(b)
+                );
+                assert_eq!(
+                    equal(a, b),
+                    ord == Ordering::Equal,
+                    "equality disagrees with the order: {} vs {}",
+                    shown(a),
+                    shown(b)
+                );
+                if equal(a, b) {
+                    assert!(
+                        HashableValue::from(a) == HashableValue::from(b),
+                        "equal values have different group keys: {} vs {}",
+                        shown(a),
+                        shown(b)
+                    );
+                    assert_eq!(
+                        hashed(a),
+                        hashed(b),
+                        "equal values hash differently: {} vs {}",
+                        shown(a),
+                        shown(b)
+                    );
+                    equal_pairs.push((i, j));
+                }
+            }
+        }
+
+        // Congruence: equal values are interchangeable in the order. This is the
+        // law #907 breaks, since a whole float reads unequal to the decimal of
+        // its own value.
+        for a in &pool {
+            for &(i, j) in &equal_pairs {
+                assert_eq!(
+                    order(a, &pool[i]),
+                    order(a, &pool[j]),
+                    "equal values order differently against {}: {} vs {}",
+                    shown(a),
+                    shown(&pool[i]),
+                    shown(&pool[j])
+                );
+            }
+        }
+
+        // Transitivity of < over seeded triples (a deterministic generator, so
+        // no new dependency): uniform values rarely meet the fault, so the pool
+        // above is drawn around the centres where it lives.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % pool.len()
+        };
+        for _ in 0..50_000 {
+            let (a, b, c) = (&pool[next()], &pool[next()], &pool[next()]);
+            if order(a, b) == Ordering::Less && order(b, c) == Ordering::Less {
+                assert_eq!(
+                    order(a, c),
+                    Ordering::Less,
+                    "< not transitive: {} < {} < {}",
+                    shown(a),
+                    shown(b),
+                    shown(c)
+                );
+            }
+        }
+    }
 
     fn point(crs: grafeo_common::types::Crs, x: f64, y: f64, z: Option<f64>) -> Value {
         Value::Point(grafeo_common::types::Point::new(crs, x, y, z).unwrap())

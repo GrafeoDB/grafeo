@@ -16,19 +16,19 @@ use super::common::{
     CallImports, GeneratedNames, SubqueryKeys, add_write_clause, build_left_join_with_predicates,
     call_imports, check_branch_columns, check_names_left_out, collect_expression_variables,
     combine_with_and, comma_part_join_variables, comma_part_reads_earlier_rows, concatenation,
-    condition_reads, expand_subquery_return_star, grouped_subquery_reads, has_all_labels,
-    is_aggregate_function, is_binary_set_function, join_and_conjuncts, no_result, on_checked_rows,
-    optional_join, push_set_property, split_conjuncts, subquery_reads, with_imports, wrap_distinct,
-    wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    condition_reads, delete_items, expand_subquery_return_star, grouped_subquery_reads,
+    has_all_labels, is_aggregate_function, is_binary_set_function, join_and_conjuncts, no_result,
+    on_checked_rows, optional_join, push_set_property, split_conjuncts, subquery_reads,
+    with_imports, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::pattern_conditions::PatternConditions;
 use crate::query::group_variables;
 use crate::query::optimizer::{bound_names, cannot_raise, held_in_place, same, stays_in_place};
 use crate::query::plan::{
     self as plan, AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp,
-    CallProcedureOp, Callee, CountExpr, CreateElement, CreateOp, DeleteOp, DistinctColumns,
-    DistinctOp, EntityKind, ExceptOp, ExpandDirection, ExpandOp, HorizontalAggregateOp,
-    IntersectOp, JoinCondition, JoinOp, JoinType, LoadDataFormat, LoadDataOp, LogicalExpression,
+    CallProcedureOp, Callee, CountExpr, CreateElement, CreateOp, DistinctColumns, DistinctOp,
+    EntityKind, ExceptOp, ExpandDirection, ExpandOp, HorizontalAggregateOp, IntersectOp,
+    JoinCondition, JoinOp, JoinType, LoadDataFormat, LoadDataOp, LogicalExpression,
     LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp, NullsOrdering,
     OtherwiseOp, ParameterScanOp, PathMode, ProcedureYield, ProjectOp, Projection, RemoveLabelOp,
     ReturnItem, ReturnOp, SetPropertyOp, ShortestPathCondition, ShortestPathOp, ShortestPathStep,
@@ -4866,43 +4866,21 @@ impl GqlTranslator {
         self.translate_delete_targets(&delete.targets, delete.detach, input)
     }
 
-    /// Translates a list of delete targets into one delete operator. The
-    /// targets that are expressions (GD04) are projected below it into
-    /// synthetic variables, so each is evaluated before anything is deleted.
+    /// Translates a list of delete targets into one delete operator.
     fn translate_delete_targets(
         &self,
         targets: &[ast::DeleteTarget],
         detach: bool,
-        mut plan: LogicalOperator,
+        plan: LogicalOperator,
     ) -> Result<LogicalOperator> {
-        let mut variables = Vec::with_capacity(targets.len());
-        let mut projections = Vec::new();
-        for (i, target) in targets.iter().enumerate() {
-            match target {
-                ast::DeleteTarget::Variable(name) => variables.push(name.clone()),
-                ast::DeleteTarget::Expression(expr) => {
-                    let synthetic_var = format!("__delete_expr_{i}");
-                    projections.push(Projection {
-                        expression: self.translate_expression(expr)?,
-                        alias: Some(synthetic_var.clone()),
-                    });
-                    variables.push(synthetic_var);
-                }
-            }
-        }
-        if !projections.is_empty() {
-            plan = LogicalOperator::Project(ProjectOp {
-                projections,
-                input: Box::new(plan),
-                pass_through_input: true,
-                group_variables: Vec::new(),
-            });
-        }
-        Ok(LogicalOperator::Delete(DeleteOp {
-            variables,
-            detach,
-            input: Box::new(plan),
-        }))
+        let items = targets
+            .iter()
+            .map(|target| match target {
+                ast::DeleteTarget::Variable(name) => Ok(LogicalExpression::Variable(name.clone())),
+                ast::DeleteTarget::Expression(expression) => self.translate_expression(expression),
+            })
+            .collect::<Result<_>>()?;
+        Ok(delete_items(items, detach, plan))
     }
 
     /// Translates a lone SET on the rows of `input`, whose variables its

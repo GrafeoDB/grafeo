@@ -18,8 +18,7 @@ pub use scope::{MemoryScope, enter, in_scope, statement};
 #[cfg(test)]
 mod operator_memory_tests;
 
-/// Default chunk size for execution buffers.
-pub const DEFAULT_CHUNK_SIZE: usize = 2048;
+pub use super::chunk::DEFAULT_CHUNK_SIZE;
 
 /// Chunk size under moderate memory pressure.
 pub const MODERATE_PRESSURE_CHUNK_SIZE: usize = 1024;

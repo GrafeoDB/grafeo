@@ -807,10 +807,10 @@ impl RdfWriter {
     /// Whether the transaction sees `triple` in `graph`: its own writes
     /// decide (its last write of the triple, or a graph operation that
     /// replaced the graph's committed triples), the store otherwise.
-    fn sees(&self, graph: Option<&str>, triple: &Triple) -> bool {
+    pub(crate) fn sees(&self, graph: Option<&str>, triple: &Triple) -> bool {
         self.changes
             .pending_triple(graph, triple)
-            .unwrap_or_else(|| holds(&self.store, &self.view, graph, triple))
+            .unwrap_or_else(|| holds_triple(&self.store, &self.view, graph, triple))
     }
 
     /// Whether the transaction wrote a triple or ran a graph operation that
@@ -873,7 +873,7 @@ impl RdfWriter {
             // graph's committed triples are hidden.
             if present
                 && (hidden.contains(&graph)
-                    || !holds(&self.store, &self.view, graph.as_deref(), &triple))
+                    || !holds_triple(&self.store, &self.view, graph.as_deref(), &triple))
             {
                 found.push((graph, triple));
             }
@@ -1104,7 +1104,12 @@ pub(crate) fn ntriples_terms(
 }
 
 /// Whether `view` sees `triple` in `graph` (`None` for the default graph).
-fn holds(store: &RdfStore, view: &RdfView, graph: Option<&str>, triple: &Triple) -> bool {
+pub(crate) fn holds_triple(
+    store: &RdfStore,
+    view: &RdfView,
+    graph: Option<&str>,
+    triple: &Triple,
+) -> bool {
     match graph {
         None => store.contains(view, triple),
         Some(name) => store

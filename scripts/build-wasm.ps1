@@ -135,15 +135,15 @@ Write-Host "  Raw:    $([math]::Round($rawSize / 1024)) KB"
 Write-Host "  Gzip:   $([math]::Round($gzSize / 1024)) KB"
 
 # Size thresholds (gzipped bytes), measured after the wasm-opt pass above and
-# matching scripts/build-wasm.sh. Warn on any growth over the 0.6.4 published
-# gzip sizes; fail at the 3% line over 0.6.4.
+# matching scripts/build-wasm.sh. Warn on any growth over the 0.6.5
+# gzip sizes; fail at the 3% line over 0.6.5.
 if ($Features -match 'full') {
-    $warnThreshold = 2504693  # 0.6.4 published gzip (full)
-    $failThreshold = 2579833  # 0.6.4 + 3%
+    $warnThreshold = 2576246  # 0.6.5 gzip (full)
+    $failThreshold = 2653533  # 0.6.5 + 3%
     $label = "full profile"
 } else {
-    $warnThreshold = 1730773  # 0.6.4 published gzip (browser)
-    $failThreshold = 1782696  # 0.6.4 + 3%
+    $warnThreshold = 1774158  # 0.6.5 gzip (browser)
+    $failThreshold = 1827382  # 0.6.5 + 3%
     $label = "browser profile"
 }
 

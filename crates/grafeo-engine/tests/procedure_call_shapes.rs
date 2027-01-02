@@ -423,7 +423,7 @@ fn a_map_key_that_names_no_parameter_is_an_error_naming_them() {
         (
             "CALL grafeo.pagerank({dampingg: 0.5})",
             "Argument 'dampingg' is no parameter of grafeo.pagerank \
-             (it has: damping, max_iterations, tolerance, directed)",
+             (it has: damping, max_iterations, tolerance, directed, sources)",
         ),
         (
             "CALL grafeo.connected_components({k: 1})",
@@ -456,8 +456,8 @@ fn a_positional_argument_past_the_last_parameter_is_an_error() {
             "grafeo.dijkstra takes at most 3 arguments, got 4 (its parameters: source, target, weight)",
         ),
         (
-            "CALL grafeo.pagerank(0.85, 20, 0.000001, true, 8)",
-            "grafeo.pagerank takes at most 4 arguments, got 5",
+            "CALL grafeo.pagerank(0.85, 20, 0.000001, true, [0], 8)",
+            "grafeo.pagerank takes at most 5 arguments, got 6",
         ),
         (
             "CALL grafeo.connected_components(1)",
@@ -472,8 +472,13 @@ fn a_positional_argument_past_the_last_parameter_is_an_error() {
             );
         }
     }
-    // As many as there are parameters is fine.
+    // Fewer arguments than there are parameters, or as many, is fine.
     ok(&db, "gql", "CALL grafeo.pagerank(0.85, 20, 0.000001, true)");
+    ok(
+        &db,
+        "gql",
+        "CALL grafeo.pagerank(0.85, 20, 0.000001, true, [0])",
+    );
 }
 
 /// A YIELD of a column of another shape (as the plan declared before)

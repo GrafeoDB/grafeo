@@ -16,7 +16,7 @@ use grafeo_common::utils::hash::FxHashSet;
 use parking_lot::Mutex;
 
 use super::{DataChunk, HashKey, Operator, OperatorResult};
-use crate::execution::chunk::DEFAULT_CHUNK_SIZE;
+use crate::execution::chunk::default_chunk_rows;
 use crate::execution::vector::ValueVector;
 
 /// The left input of a delim join, read the first time either side asks.
@@ -42,6 +42,8 @@ struct DelimState {
     /// outside a budgeted statement. The buffer cannot spill: past the query memory limit or the
     /// memory limit it fails with `GRAFEO-S001`.
     memory: crate::execution::memory::OperatorMemory,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl DelimBuffer {
@@ -58,6 +60,7 @@ impl DelimBuffer {
                 distinct: Vec::new(),
                 generation: 0,
                 memory: crate::execution::memory::capture(),
+                chunk_rows: default_chunk_rows(),
             }),
         })
     }
@@ -105,7 +108,7 @@ impl DelimBuffer {
                             let data_type = chunk
                                 .column(column)
                                 .map_or(LogicalType::Any, |values| values.data_type().clone());
-                            ValueVector::with_capacity(data_type, DEFAULT_CHUNK_SIZE)
+                            ValueVector::with_capacity(data_type, state.chunk_rows)
                         })
                         .collect()
                 });
@@ -117,7 +120,7 @@ impl DelimBuffer {
                             .unwrap_or(Value::Null),
                     );
                 }
-                if vectors.first().map_or(0, ValueVector::len) == DEFAULT_CHUNK_SIZE {
+                if vectors.first().map_or(0, ValueVector::len) >= state.chunk_rows {
                     distinct.push(DataChunk::new(builder.take().unwrap_or_default()));
                 }
             }

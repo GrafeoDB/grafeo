@@ -64,6 +64,8 @@ pub struct ApplyOperator {
     memory: crate::execution::memory::OperatorMemory,
     /// What the outer input read first holds, counted in `memory`.
     outer_bytes: usize,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 /// What the Apply makes of an outer row, given the rows the inner plan
@@ -132,6 +134,7 @@ impl ApplyOperator {
             outer_bytes: 0,
             state: ApplyState::Init,
             ready: VecDeque::new(),
+            chunk_rows: grafeo_common::testing::execution_chunk::chunk_rows(1024),
         }
     }
 
@@ -158,6 +161,7 @@ impl ApplyOperator {
             outer_bytes: 0,
             state: ApplyState::Init,
             ready: VecDeque::new(),
+            chunk_rows: grafeo_common::testing::execution_chunk::chunk_rows(1024),
         }
     }
 
@@ -454,7 +458,7 @@ impl Operator for ApplyOperator {
                         *outer_row += 1;
 
                         // Flush when we have enough rows
-                        if output.len() >= 1024 {
+                        if output.len() >= self.chunk_rows {
                             let types = Self::output_types(self.mode, outer_chunk, inner_types);
                             self.ready.push_back(Self::build_chunk(output, &types));
                             output.clear();

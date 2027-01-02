@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use crate::graph::rdf::{GraphAt, Term, TriplePattern};
 
-use super::shape::{RDF, Shape, Target};
+use super::shape::{RDF, SUB_CLASS_OF, Shape, Target};
 
 /// Resolves all focus nodes for a shape by evaluating its target declarations.
 ///
@@ -46,16 +46,27 @@ pub fn resolve_targets(shape: &Shape, data_graph: GraphAt<'_>) -> Vec<Term> {
     focus_nodes.into_iter().collect()
 }
 
-/// Finds all subjects that are `rdf:type` instances of the given class.
+/// Finds all instances of the given class: the subjects with the class, or a
+/// subclass of it at any depth in the data graph, as an `rdf:type`.
 fn resolve_class_target(class: &Term, data_graph: GraphAt<'_>, out: &mut HashSet<Term>) {
-    let rdf_type = Term::iri(RDF::TYPE);
-    let pattern = TriplePattern {
-        subject: None,
-        predicate: Some(rdf_type),
-        object: Some(class.clone()),
+    let subjects = |predicate: &str, class: &Term| {
+        data_graph.find(&TriplePattern {
+            subject: None,
+            predicate: Some(Term::iri(predicate)),
+            object: Some(class.clone()),
+        })
     };
-    for triple in data_graph.find(&pattern) {
-        out.insert(triple.subject().clone());
+    let mut seen = HashSet::from([class.clone()]);
+    let mut classes = vec![class.clone()];
+    while let Some(class) = classes.pop() {
+        for triple in subjects(RDF::TYPE, &class) {
+            out.insert(triple.subject().clone());
+        }
+        for triple in subjects(SUB_CLASS_OF, &class) {
+            if seen.insert(triple.subject().clone()) {
+                classes.push(triple.subject().clone());
+            }
+        }
     }
 }
 
@@ -126,6 +137,49 @@ mod tests {
         );
         let nodes = resolve_targets(&shape, data.at(&LATEST));
         assert_eq!(nodes.len(), 2);
+    }
+
+    /// The nodes `sh:targetClass ex:c0` gives, by their local name, for
+    /// `(subject, superclass)` and `(instance, class)` pairs.
+    fn instances_of_c0(classes: &[(&str, &str)], instances: &[(&str, &str)]) -> Vec<String> {
+        let ex = |name: &str| Term::iri(format!("http://ex.org/{name}"));
+        let data = RdfStore::new();
+        for (sub, class) in classes {
+            data.insert(Triple::new(ex(sub), Term::iri(SUB_CLASS_OF), ex(class)));
+        }
+        for (node, class) in instances {
+            data.insert(Triple::new(ex(node), Term::iri(RDF::TYPE), ex(class)));
+        }
+        let shape = make_node_shape("http://ex.org/S", vec![Target::Class(ex("c0"))]);
+        let mut nodes: Vec<String> = resolve_targets(&shape, data.at(&LATEST))
+            .iter()
+            .map(|node| node.to_string().replace("http://ex.org/", ""))
+            .collect();
+        nodes.sort();
+        nodes
+    }
+
+    #[test]
+    fn target_class_takes_the_instances_of_subclasses() {
+        let chain = [("c1", "c0"), ("c2", "c1"), ("c3", "c2"), ("c0", "top")];
+        let typed = [("alix", "c0"), ("gus", "c1"), ("vincent", "c3")];
+        assert_eq!(
+            instances_of_c0(&chain, &typed),
+            ["<alix>", "<gus>", "<vincent>"]
+        );
+        assert!(
+            instances_of_c0(&chain, &[("jules", "top")]).is_empty(),
+            "an instance of a superclass is not an instance of the class"
+        );
+    }
+
+    #[test]
+    fn target_class_reads_each_class_once() {
+        let cycle = [("c0", "c0"), ("c1", "c0"), ("c2", "c1"), ("c0", "c2")];
+        assert_eq!(instances_of_c0(&cycle, &[("gus", "c2")]), ["<gus>"]);
+        let two_ways = [("c1", "c0"), ("c2", "c0"), ("c3", "c1"), ("c3", "c2")];
+        let typed = [("gus", "c1"), ("gus", "c2"), ("gus", "c3")];
+        assert_eq!(instances_of_c0(&two_ways, &typed), ["<gus>"]);
     }
 
     #[test]

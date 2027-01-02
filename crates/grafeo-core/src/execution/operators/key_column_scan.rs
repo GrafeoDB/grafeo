@@ -79,7 +79,7 @@ impl KeyColumnScanOperator {
             checks,
             indexes: None,
             reads: None,
-            chunk_size: 2048,
+            chunk_size: crate::execution::chunk::default_chunk_rows(),
             from: Some(0),
             limit: None,
             indexed: None,

@@ -226,11 +226,12 @@ def test_a_none_for_a_required_node_id_says_it_got_null():
     assert str(raised.value).endswith(", got null"), str(raised.value)
 
 
-# One optional parameter of each type (no procedure has an optional list): procedure, bridge,
+# One optional parameter of each type: procedure, bridge,
 # the required node-id arguments it needs, the parameter.
 OPTIONAL = [
     ("grafeo.pagerank", "pagerank", (), "damping"),
     ("grafeo.pagerank", "pagerank", (), "max_iterations"),
+    ("grafeo.pagerank", "pagerank", (), "sources"),
     ("grafeo.degree_centrality", "degree_centrality", (), "normalized"),
     ("grafeo.dijkstra", "dijkstra", ("source",), "weight"),
     ("grafeo.prim", "prim", (), "start"),

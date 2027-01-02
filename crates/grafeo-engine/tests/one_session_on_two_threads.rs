@@ -453,6 +453,18 @@ fn an_iterator_that_waits_for_another_thread_on_the_session_ends() {
             ),
             (1, 1, 1)
         );
+        #[cfg(feature = "triple-store")]
+        {
+            use grafeo_core::graph::rdf::{Term, Triple};
+
+            let iri = |name: &str| Term::iri(format!("http://ex.org/{name}"));
+            let knows = Triple::new(iri("mia"), iri("knows"), iri("jules"));
+            let triples = insert("D").map(|_| knows.clone());
+            assert_eq!(session.insert_triples(None, triples).unwrap(), 1);
+            let quads = insert("E").map(|_| (Some("http://ex.org/paris"), knows.clone()));
+            assert_eq!(session.insert_rdf_quads(quads).unwrap(), 1);
+            assert_eq!((count(&session, "D"), count(&session, "E")), (1, 1));
+        }
     });
 }
 

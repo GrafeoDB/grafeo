@@ -1,0 +1,99 @@
+# GQL: the abbreviated edge (a)-(b) matches an edge in either direction
+#
+# A dash with no bracket, (a)-(b), is the abbreviated any-direction edge pattern
+# (GQL 16.7, ISO 39075): it matches the same as (a)-[]-(b), which is the oracle
+# here, also with a label on each end and over a self loop (#575).
+#
+# It is a pattern to match only: an inserted edge has brackets and a direction
+# (16.5), so INSERT and CREATE refuse the dash, and a subquery in an inserted
+# property, which matches, reads it.
+
+meta:
+  language: gql
+  model: lpg
+  section: "16.7"
+  title: The abbreviated any-direction edge (a)-(b)
+  dataset: empty
+  requires: [gql]
+
+tests:
+
+  - name: abbreviated_edge_matches_either_direction
+    setup:
+      - "INSERT (:P {name: 'vincent'})-[:KNOWS]->(:P {name: 'jules'})"
+    query: "MATCH (a)-(b) RETURN a.name AS x, b.name AS y ORDER BY x, y"
+    expect:
+      columns: [x, y]
+      rows:
+        - [jules, vincent]
+        - [vincent, jules]
+
+  - name: abbreviated_edge_equals_the_any_direction_form
+    # The oracle: (a)-[]-(b) gives these same rows.
+    setup:
+      - "INSERT (:P {name: 'vincent'})-[:KNOWS]->(:P {name: 'jules'})"
+    query: "MATCH (a)-[]-(b) RETURN a.name AS x, b.name AS y ORDER BY x, y"
+    expect:
+      columns: [x, y]
+      rows:
+        - [jules, vincent]
+        - [vincent, jules]
+
+  - name: abbreviated_edge_with_a_label_on_both_ends
+    setup:
+      - "INSERT (:P {name: 'vincent'})-[:KNOWS]->(:P {name: 'jules'})"
+    query: "MATCH (a:P)-(b:P) RETURN a.name AS x, b.name AS y ORDER BY x, y"
+    expect:
+      columns: [x, y]
+      rows:
+        - [jules, vincent]
+        - [vincent, jules]
+
+  - name: abbreviated_edge_matches_a_self_loop
+    setup:
+      - "INSERT (v:P {name: 'butch'})-[:KNOWS]->(v)"
+    query: "MATCH (a)-(b) RETURN a.name AS x, b.name AS y"
+    expect:
+      columns: [x, y]
+      rows:
+        - [butch, butch]
+
+  - name: an_insert_refuses_the_abbreviated_edge
+    query: "INSERT (:P {name: 'vincent'})-(:P {name: 'jules'})"
+    expect:
+      error: "A new edge needs a direction and a type"
+
+  - name: a_create_refuses_the_abbreviated_edge
+    query: "CREATE (:P {name: 'vincent'})-(:P {name: 'jules'})"
+    expect:
+      error: "A new edge needs a direction and a type"
+
+  - name: an_insert_after_a_match_refuses_the_abbreviated_edge
+    setup:
+      - "INSERT (:P {name: 'vincent'}), (:P {name: 'jules'})"
+    query: "MATCH (a:P {name: 'vincent'}), (b:P {name: 'jules'}) INSERT (a)-(b)"
+    expect:
+      error: "A new edge needs a direction and a type"
+
+  - name: a_merge_refuses_the_abbreviated_edge
+    query: "MERGE (a:P {name: 'vincent'})-(b:P {name: 'jules'})"
+    expect:
+      error: "requires an edge type"
+
+  - name: an_insert_refuses_it_after_a_property_map_that_matches_one
+    setup:
+      - "INSERT (:P {name: 'vincent'})-[:KNOWS]->(:P {name: 'jules'})"
+    query: "INSERT (:Q {edges: COUNT { MATCH (a)-(b) }})-(:Q)"
+    expect:
+      error: "A new edge needs a direction and a type"
+
+  - name: a_subquery_in_an_inserted_property_reads_it
+    setup:
+      - "INSERT (:P {name: 'vincent'})-[:KNOWS]->(:P {name: 'jules'})"
+    statements:
+      - "INSERT (:Q {edges: COUNT { MATCH (a)-(b) }})-[:R]->(:Q)"
+      - "MATCH (q:Q)-[:R]->(:Q) RETURN q.edges AS edges"
+    expect:
+      columns: [edges]
+      rows:
+        - [2]

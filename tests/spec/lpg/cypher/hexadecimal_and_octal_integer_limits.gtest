@@ -1,0 +1,80 @@
+# Cypher: the smallest integer written in hexadecimal or octal
+#
+# The smallest 64-bit integer, -9223372036854775808, is a valid integer literal
+# (openCypher IntegerLiteral, HexInteger and OctalInteger), so its hexadecimal
+# -0x8000000000000000 and octal -0o1000000000000000000000 forms must parse, the
+# same as the decimal. Published 0.6.5 rejects both magnitudes as overflowing,
+# because it reads the value before the sign, so 2^63 overflows as a positive
+# literal. A value genuinely out of range stays an error. Reported by 1pxone
+# (#800). Decimal -9223372036854775808 is the oracle.
+
+meta:
+  language: cypher
+  model: lpg
+  section: syntax
+  title: Hexadecimal and octal integer limits
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: a_hexadecimal_minimum_is_the_smallest_integer
+    query: "RETURN -0x8000000000000000 AS n"
+    expect:
+      columns: [n]
+      rows:
+        - [-9223372036854775808]
+
+  - name: an_octal_minimum_is_the_smallest_integer
+    query: "RETURN -0o1000000000000000000000 AS n"
+    expect:
+      columns: [n]
+      rows:
+        - [-9223372036854775808]
+
+  - name: the_decimal_minimum_is_the_oracle
+    # Control: the smallest integer is representable in decimal,
+    # so the hexadecimal and octal forms must give the same value.
+    query: "RETURN -9223372036854775808 AS n"
+    expect:
+      columns: [n]
+      rows:
+        - [-9223372036854775808]
+
+  - name: a_hexadecimal_maximum_is_the_largest_integer
+    # Control.
+    query: "RETURN 0x7FFFFFFFFFFFFFFF AS n"
+    expect:
+      columns: [n]
+      rows:
+        - [9223372036854775807]
+
+  - name: a_small_hexadecimal_literal
+    # Control.
+    query: "RETURN 0xFF AS n"
+    expect:
+      columns: [n]
+      rows:
+        - [255]
+
+  - name: a_small_octal_literal
+    # Control.
+    query: "RETURN 0o17 AS n"
+    expect:
+      columns: [n]
+      rows:
+        - [15]
+
+  - name: a_hexadecimal_past_the_maximum_is_an_error
+    # Stays an error: 0x8000000000000000 is 2^63, one past the largest integer.
+    query: "RETURN 0x8000000000000000 AS n"
+    expect:
+      error: "overflows the valid range"
+      gql_status: "42001"
+
+  - name: a_hexadecimal_past_the_minimum_is_an_error
+    # Stays an error: -0x8000000000000001 is one below the smallest integer.
+    query: "RETURN -0x8000000000000001 AS n"
+    expect:
+      error: "overflows the valid range"
+      gql_status: "42001"

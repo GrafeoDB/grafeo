@@ -26,7 +26,7 @@ SPARQL uses triple patterns to match RDF data. It's designed for querying semant
 | Insert triples | `INSERT DATA { ... }` |
 | Delete triples | `DELETE DATA { ... }` |
 | Explain plan | `EXPLAIN SELECT ...` |
-| Validate shapes | `db.validate_shacl(graph)` |
+| [Validate shapes](shacl-validation.md) | `db.validate_shacl("http://example.org/shapes")` |
 
 ## RDF Data Model
 

@@ -71,6 +71,8 @@ pub struct LeapfrogJoinOperator {
     /// tries and its results. It cannot spill: past the query memory limit or
     /// the memory limit it fails with `GRAFEO-S001`.
     memory: crate::execution::memory::OperatorMemory,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 /// What a trie holds per row it indexes, at most: a node of its own for each
@@ -109,6 +111,7 @@ impl LeapfrogJoinOperator {
             expansion_indices: Vec::new(),
             exhausted: false,
             memory: crate::execution::memory::capture(),
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -389,7 +392,7 @@ impl Operator for LeapfrogJoinOperator {
             return Ok(None);
         }
 
-        let mut builder = DataChunkBuilder::with_capacity(&self.output_types(), 2048);
+        let mut builder = DataChunkBuilder::with_capacity(&self.output_types(), self.chunk_rows);
 
         while !builder.is_full() {
             self.build_output_row(&mut builder)?;

@@ -30,6 +30,12 @@ pub struct ProfileNode {
     /// Whether a fast path of the operator above absorbed this one: it ran
     /// as part of that operator, which the tree shows instead.
     pub absorbed: bool,
+    /// The index it reads (see [`ProfileEntry::index`]).
+    #[cfg(feature = "testing-physical-shape")]
+    pub index: Option<String>,
+    /// The names of the operators it absorbed.
+    #[cfg(feature = "testing-physical-shape")]
+    pub took: Vec<String>,
 }
 
 /// The profile of a statement run with `PROFILE`: the operators that ran, as
@@ -118,6 +124,10 @@ pub struct ProfileEntry {
     /// Whether the operator was planned as its input (see
     /// [`folded`](Self::folded)).
     pub folded: bool,
+    /// The index the operator reads, for a plan's shape (see
+    /// [`physical_shape`](super::physical_shape)).
+    #[cfg(feature = "testing-physical-shape")]
+    pub index: Option<String>,
 }
 
 impl ProfileEntry {
@@ -130,6 +140,8 @@ impl ProfileEntry {
             stats: Arc::clone(&stats),
             absorbed: false,
             folded: false,
+            #[cfg(feature = "testing-physical-shape")]
+            index: None,
         };
         (entry, stats)
     }
@@ -250,8 +262,15 @@ fn node_of(
     // this one's, and this operator's detail names it.
     let mut label = entry.label;
     let mut children = Vec::with_capacity(built.len());
+    #[cfg(feature = "testing-physical-shape")]
+    let mut took = Vec::new();
     for child in built {
         if child.absorbed {
+            #[cfg(feature = "testing-physical-shape")]
+            {
+                took.push(child.name.clone());
+                took.extend(child.took);
+            }
             let taken = if child.label.is_empty() {
                 child.name
             } else {
@@ -286,6 +305,10 @@ fn node_of(
         stats: entry.stats,
         children,
         absorbed: entry.absorbed,
+        #[cfg(feature = "testing-physical-shape")]
+        index: entry.index,
+        #[cfg(feature = "testing-physical-shape")]
+        took,
     })
 }
 

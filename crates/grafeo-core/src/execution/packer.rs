@@ -1,6 +1,6 @@
 //! Packs the sparse chunks of an input, for an operator that keeps them.
 
-use super::chunk::{DEFAULT_CHUNK_SIZE, DataChunk};
+use super::chunk::{DataChunk, default_chunk_rows};
 use super::memory::chunk_heap_bytes;
 
 /// How much the values of a held chunk may take on the heap before no more rows
@@ -11,17 +11,18 @@ const HEAP_LIMIT: usize = 1 << 20;
 /// [`chunk_bytes`](super::memory::chunk_bytes) counts.
 ///
 /// Under a write that takes its rows one at a time, a lookup gives a chunk per
-/// row, and a chunk can have room for [`DEFAULT_CHUNK_SIZE`] rows whatever it
-/// holds. So the rows of chunks less than half full move together, in order,
-/// while a fuller chunk stays whole. A chunk that comes out has no more room
+/// row, and a chunk can have room for a full one's rows whatever it holds. So
+/// the rows of chunks less than half full move together, in order, while a
+/// fuller chunk stays whole. A chunk that comes out has no more room
 /// for values than its rows are counted for. Rows with large values come out
 /// in smaller chunks, so that they are counted soon.
 ///
 /// Its user [pushes](Self::push) the chunks and takes the last with
 /// [`finish`](Self::finish). Rows are held in at most one chunk, not counted
 /// until it comes out.
-#[derive(Default)]
 pub struct ChunkPacker {
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
     held: Option<DataChunk>,
     /// Whether the rows of other chunks may still move into the held one.
     open: bool,
@@ -30,6 +31,18 @@ pub struct ChunkPacker {
     /// Whether a chunk with rows came in: one without is given out only if it
     /// is all there is, for its column types.
     has_rows: bool,
+}
+
+impl Default for ChunkPacker {
+    fn default() -> Self {
+        Self {
+            chunk_rows: default_chunk_rows(),
+            held: None,
+            open: false,
+            heap: 0,
+            has_rows: false,
+        }
+    }
 }
 
 impl ChunkPacker {
@@ -47,11 +60,11 @@ impl ChunkPacker {
             self.has_rows = true;
             self.held = None;
         }
-        let sparse = rows < DEFAULT_CHUNK_SIZE / 2;
+        let sparse = rows < self.chunk_rows / 2;
         if sparse
             && self.open
             && let Some(held) = &mut self.held
-            && held.row_count() + rows <= DEFAULT_CHUNK_SIZE
+            && held.row_count() + rows <= self.chunk_rows
             && held.same_column_types(&chunk)
         {
             if held.selection().is_some() {
@@ -65,7 +78,10 @@ impl ChunkPacker {
         }
         self.heap = if sparse { chunk_heap_bytes(&chunk) } else { 0 };
         self.open = sparse && self.heap < HEAP_LIMIT;
-        self.held.replace(chunk).map(without_hidden_rows)
+        let chunk_rows = self.chunk_rows;
+        self.held
+            .replace(chunk)
+            .map(|held| without_hidden_rows(held, chunk_rows))
     }
 
     /// The rows still held; more chunks may follow. A small statement has this
@@ -77,14 +93,15 @@ impl ChunkPacker {
         Some(if self.open {
             held.fitted()
         } else {
-            without_hidden_rows(held)
+            without_hidden_rows(held, self.chunk_rows)
         })
     }
 }
 
-/// `chunk`, with its selected rows alone where they are few.
-fn without_hidden_rows(chunk: DataChunk) -> DataChunk {
-    if chunk.row_count() < DEFAULT_CHUNK_SIZE / 2 && chunk.selection().is_some() {
+/// `chunk`, with its selected rows alone where they are few for one of
+/// `chunk_rows`.
+fn without_hidden_rows(chunk: DataChunk, chunk_rows: usize) -> DataChunk {
+    if chunk.row_count() < chunk_rows / 2 && chunk.selection().is_some() {
         selected(&chunk)
     } else {
         chunk.fitted()
@@ -101,7 +118,7 @@ fn selected(chunk: &DataChunk) -> DataChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::chunk::{ChunkZoneHints, DataChunkBuilder};
+    use crate::execution::chunk::{ChunkZoneHints, DEFAULT_CHUNK_SIZE, DataChunkBuilder};
     use crate::execution::memory::chunk_bytes;
     use crate::execution::selection::SelectionVector;
     use crate::execution::vector::ValueVector;
@@ -193,6 +210,16 @@ mod tests {
             .chain(6000..6000 + HALF - 1)
             .chain(8000..8002);
         assert_eq!(rows(&out), values(expected));
+    }
+
+    /// Under a test's execution chunk size the rows move together up to it.
+    #[test]
+    fn a_test_s_chunk_size_is_the_most_it_packs() {
+        let out = grafeo_common::testing::with_execution_chunk_size(4, || {
+            packed(|| (0..9).map(|i| full_room(i..i + 1)).collect())
+        });
+        assert_eq!(sizes(&out), [4, 4, 1]);
+        assert_eq!(rows(&out), values(0..9));
     }
 
     /// Of a first chunk only the selected rows are kept, and rows that do not

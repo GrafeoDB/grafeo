@@ -1302,6 +1302,8 @@ pub struct HashAggregateOperator {
     growing: GrowingStates,
     /// What the groups' key values hold on the heap, counted as groups come.
     keys_heap: usize,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl HashAggregateOperator {
@@ -1331,6 +1333,7 @@ impl HashAggregateOperator {
             memory: crate::execution::memory::capture(),
             growing: GrowingStates::default(),
             keys_heap: 0,
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
         .with_growing_states()
     }
@@ -1470,7 +1473,7 @@ impl Operator for HashAggregateOperator {
             return Ok(None);
         };
 
-        let mut builder = DataChunkBuilder::with_capacity(&types, 2048);
+        let mut builder = DataChunkBuilder::with_capacity(&types, self.chunk_rows);
 
         for (_, group) in results.by_ref() {
             // Output group key columns

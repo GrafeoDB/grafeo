@@ -39,7 +39,7 @@
 ["project-expression"]
 
 ["property-path"]
-"pp37" = { issue = "fix in 0.6.6", note = "nested quantified paths are refused" }
+"pp37" = { issue = "fix in 0.6.7", note = "nested quantified paths are refused" }
 
 [service]
-"service7" = { issue = "fix in 0.6.6", note = "SERVICE SILENT is refused instead of answering" }
+"service7" = { issue = "fix in 0.6.7", note = "SERVICE SILENT is refused instead of answering" }

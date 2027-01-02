@@ -895,8 +895,29 @@ impl<'a> Parser<'a> {
         Ok(SetClause { items, span: None })
     }
 
-    fn parse_set_item(&mut self) -> Result<SetItem> {
+    /// Parses what a SET or REMOVE item changes: a variable, in any number of
+    /// parentheses.
+    fn parse_update_target(&mut self) -> Result<String> {
+        let mut parentheses = 0;
+        while self.current.kind == TokenKind::LParen {
+            self.advance();
+            parentheses += 1;
+        }
         let variable = self.expect_identifier()?;
+        for _ in 0..parentheses {
+            if self.current.kind != TokenKind::RParen {
+                return Err(self.error(
+                    "SET and REMOVE change a variable, as in (n).name: no other expression \
+                     goes in the parentheses",
+                ));
+            }
+            self.advance();
+        }
+        Ok(variable)
+    }
+
+    fn parse_set_item(&mut self) -> Result<SetItem> {
+        let variable = self.parse_update_target()?;
 
         if self.current.kind == TokenKind::Dot {
             // n.prop = value
@@ -951,7 +972,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_remove_item(&mut self) -> Result<RemoveItem> {
-        let variable = self.expect_identifier()?;
+        let variable = self.parse_update_target()?;
 
         if self.current.kind == TokenKind::Dot {
             // n.prop
@@ -1704,8 +1725,8 @@ impl<'a> Parser<'a> {
                 self.advance();
                 // Fold -<integer> at parse time to handle i64::MIN correctly
                 if self.current.kind == TokenKind::Integer {
-                    let text = &self.current.text;
-                    if let Ok(val) = format!("-{text}").parse::<i64>() {
+                    let (digits, radix) = integer_digits(&self.current.text);
+                    if let Ok(val) = i64::from_str_radix(&format!("-{digits}"), radix) {
                         self.advance();
                         return Ok(Expression::Literal(Literal::Integer(val)));
                     }
@@ -4847,6 +4868,44 @@ mod tests {
         parse_ok("RETURN 1;;;");
         // Semicolon after full query
         parse_ok("MATCH (n) RETURN n;");
+    }
+
+    #[test]
+    fn set_and_remove_take_a_variable_in_parentheses() {
+        for (query, plain) in [
+            ("MATCH (n) SET (n).a = 1", "MATCH (n) SET n.a = 1"),
+            ("MATCH (n) SET ((n)).a = 1", "MATCH (n) SET n.a = 1"),
+            (
+                "MATCH (n) SET (n):L, (n) += {a: 1}",
+                "MATCH (n) SET n:L, n += {a: 1}",
+            ),
+            ("MATCH (n) SET (n) = {a: 1}", "MATCH (n) SET n = {a: 1}"),
+            (
+                "MATCH (n) REMOVE (n).a, ((n)):L",
+                "MATCH (n) REMOVE n.a, n:L",
+            ),
+            (
+                "MERGE (n) ON CREATE SET (n).a = 1 ON MATCH SET (n).b = 1",
+                "MERGE (n) ON CREATE SET n.a = 1 ON MATCH SET n.b = 1",
+            ),
+        ] {
+            assert_eq!(
+                format!("{:?}", parse_ok(query)),
+                format!("{:?}", parse_ok(plain)),
+                "{query}"
+            );
+        }
+        for query in [
+            "MATCH (n) SET (n.a).b = 1",
+            "MATCH (n) SET (n.a) = 1",
+            "MATCH (n) REMOVE (head([n])).a",
+        ] {
+            let message = parse_error_message(query);
+            assert!(message.contains("change a variable"), "{message}");
+        }
+        parse_err("MATCH (n) SET (n.a = 1");
+        parse_err("MATCH (n) SET ().a = 1");
+        parse_err("MATCH (n) SET (n)");
     }
 
     fn parse_error_message(query: &str) -> String {

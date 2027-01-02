@@ -1,0 +1,37 @@
+# SQL/PGQ: the abbreviated edge (a)-(b) inside GRAPH_TABLE matches either direction
+#
+# (a)-(b) is the abbreviated any-direction edge, the grammar GQL uses (GQL 16.7)
+# and SQL/PGQ shares inside GRAPH_TABLE. (a)-[]-(b) is the oracle. The setup runs
+# in GQL (the file's language), each query in SQL/PGQ (#575).
+
+meta:
+  language: gql
+  model: lpg
+  section: "16.7"
+  title: The abbreviated any-direction edge (a)-(b) in SQL/PGQ
+  dataset: empty
+  requires: [sql-pgq]
+
+tests:
+
+  - name: abbreviated_edge_matches_either_direction
+    language: sql-pgq
+    setup:
+      - "INSERT (:P {name: 'vincent'})-[:KNOWS]->(:P {name: 'jules'})"
+    query: "SELECT x, y FROM GRAPH_TABLE ( MATCH (a:P)-(b:P) COLUMNS (a.name AS x, b.name AS y) ) ORDER BY x, y"
+    expect:
+      columns: [x, y]
+      rows:
+        - [jules, vincent]
+        - [vincent, jules]
+
+  - name: the_any_direction_form_gives_the_same_rows
+    language: sql-pgq
+    setup:
+      - "INSERT (:P {name: 'vincent'})-[:KNOWS]->(:P {name: 'jules'})"
+    query: "SELECT x, y FROM GRAPH_TABLE ( MATCH (a:P)-[]-(b:P) COLUMNS (a.name AS x, b.name AS y) ) ORDER BY x, y"
+    expect:
+      columns: [x, y]
+      rows:
+        - [jules, vincent]
+        - [vincent, jules]

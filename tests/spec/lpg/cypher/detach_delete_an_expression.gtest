@@ -1,0 +1,132 @@
+# Cypher: DETACH DELETE takes any expression, not only a bare variable
+#
+# DELETE evaluates an expression and removes the node or edge it yields
+# (openCypher DELETE clause): a list index ns[0] deletes that element, null and
+# an index past the end delete nothing, and a value that is no node or edge is a
+# type error (22G12), as in GQL. An expression written as such a value, a literal
+# or an operation, is an error before the statement runs (openCypher). Reported
+# by 1pxone (#797).
+
+meta:
+  language: cypher
+  model: lpg
+  section: syntax
+  title: DETACH DELETE of an expression
+  dataset: empty
+  requires: [cypher]
+
+tests:
+
+  - name: delete_a_node_at_a_list_index
+    setup:
+      - "CREATE (:P {name: 'vincent'}), (:P {name: 'jules'}), (:P {name: 'mia'})"
+      - "MATCH (n:P) WITH collect(n) AS ns DETACH DELETE ns[0]"
+    query: "MATCH (n:P) RETURN count(n) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [2]
+
+  - name: delete_a_list_index_past_the_end_deletes_nothing
+    setup:
+      - "CREATE (:P {name: 'vincent'}), (:P {name: 'jules'}), (:P {name: 'mia'})"
+      - "MATCH (n:P) WITH collect(n) AS ns DETACH DELETE ns[99]"
+    query: "MATCH (n:P) RETURN count(n) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [3]
+
+  - name: delete_null_deletes_nothing
+    setup:
+      - "CREATE (:P {name: 'vincent'}), (:P {name: 'jules'}), (:P {name: 'mia'})"
+      - "MATCH (n:P) DETACH DELETE null"
+    query: "MATCH (n:P) RETURN count(n) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [3]
+
+  - name: delete_the_same_node_twice_deletes_it_once
+    setup:
+      - "CREATE (:P {name: 'vincent'}), (:P {name: 'jules'}), (:P {name: 'mia'})"
+      - "MATCH (n:P {name: 'vincent'}) DETACH DELETE n, n"
+    query: "MATCH (n:P) RETURN count(n) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [2]
+
+  - name: delete_an_expression_and_a_variable_in_one_clause
+    setup:
+      - "CREATE (:P {name: 'vincent'})-[:KNOWS]->(:P {name: 'jules'}), (:P {name: 'mia'})"
+      - "MATCH (a:P)-[r:KNOWS]->(b:P) WITH a, {edge: r, node: b} AS m DELETE a, m.edge, m.node"
+    query: "MATCH (n:P) RETURN n.name AS name"
+    expect:
+      columns: [name]
+      rows:
+        - [mia]
+
+  - name: delete_what_an_expression_gives_per_row
+    setup:
+      - "CREATE (:P {name: 'vincent'}), (:P {name: 'jules'}), (:P {name: 'mia'})"
+      - "MATCH (n:P) DELETE CASE WHEN n.name = 'jules' THEN n END"
+    query: "MATCH (n:P) RETURN n.name AS name ORDER BY name"
+    expect:
+      columns: [name]
+      rows:
+        - [mia]
+        - [vincent]
+
+  - name: two_deletes_of_an_expression_each_delete_their_own
+    setup:
+      - "CREATE (:P {name: 'vincent'}), (:P {name: 'jules'}), (:P {name: 'mia'})"
+      - "MATCH (n:P) WITH n ORDER BY n.name WITH collect(n) AS ns DETACH DELETE ns[0] DETACH DELETE ns[1]"
+    query: "MATCH (n:P) RETURN n.name AS name"
+    expect:
+      columns: [name]
+      rows:
+        - [vincent]
+
+  - name: every_row_is_read_before_the_first_delete
+    # Of a chain the two ends have one edge. Once an end is gone the middle has one too.
+    setup:
+      - "CREATE (:P {name: 'vincent'})-[:KNOWS]->(:P {name: 'jules'})-[:KNOWS]->(:P {name: 'mia'})"
+      - "MATCH (n:P) DETACH DELETE CASE WHEN COUNT { (n)--() } = 1 THEN n END"
+    query: "MATCH (n:P) RETURN n.name AS name"
+    expect:
+      columns: [name]
+      rows:
+        - [jules]
+
+  - name: delete_an_expression_in_a_foreach
+    setup:
+      - "CREATE (:P {name: 'vincent'}), (:P {name: 'jules'}), (:P {name: 'mia'})"
+      - "MATCH (n:P) WITH collect({node: n}) AS ms FOREACH (m IN ms | DELETE m.node)"
+    query: "MATCH (n:P) RETURN count(n) AS c"
+    expect:
+      columns: [c]
+      rows:
+        - [0]
+
+  - name: the_rows_go_on_after_a_delete_of_an_expression
+    setup:
+      - "CREATE (:P {name: 'vincent'}), (:P {name: 'jules'})"
+    query: "MATCH (n:P) WITH n.name AS name, [n] AS ns DELETE ns[0] RETURN * ORDER BY name"
+    expect:
+      columns: [name, ns]
+      count: 2
+
+  - name: delete_a_value_that_is_no_node_is_a_type_error
+    setup:
+      - "CREATE (:P {name: 'vincent'})"
+    query: "MATCH (n:P) DETACH DELETE n.name"
+    expect:
+      error: "a node or an edge for the DELETE is needed"
+      gql_status: "22G12"
+
+  - name: delete_a_literal_is_an_error_without_a_row
+    query: "MATCH (n:P) DETACH DELETE 42"
+    expect:
+      error: "a node or an edge for the DELETE is needed"
+      gql_status: "42"

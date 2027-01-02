@@ -262,9 +262,9 @@ impl MaybeEqual {
 /// itself: it equals no number.
 fn probes(key: &Value) -> Vec<IndexKey> {
     let mut probes = vec![IndexKey::new(key.clone())];
-    // A decimal equals an integer of its value and a float whose shortest
-    // text is its value (see `Value::compare_decimal`); a decimal probe
-    // finds a stored decimal at any scale.
+    // A decimal equals an integer of its value and the float whose decimal it
+    // is (see `Value::compare_decimal`); a decimal probe finds a stored
+    // decimal at any scale.
     match key {
         Value::Int64(i) => push_integer_forms(&mut probes, *i),
         Value::Float64(f) => {

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use super::expand::{EdgeWalk, stored_types, visible_edges_from};
 use super::{FactorizedOperator, Operator, OperatorError, OperatorResult, ReadCounter};
 use crate::execution::DataChunk;
-use crate::execution::chunk::DEFAULT_CHUNK_SIZE;
+use crate::execution::chunk::default_chunk_rows;
 use crate::execution::factorized_chunk::{FactorizedChunk, FlattenCursor};
 use crate::execution::vector::ValueVector;
 use crate::graph::Direction;
@@ -70,6 +70,8 @@ pub struct FactorizedExpandOperator {
     flattening: Option<(FactorizedChunk, FlattenCursor)>,
     /// Column names for the input (for tracking).
     input_column_names: Vec<String>,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl FactorizedExpandOperator {
@@ -94,6 +96,7 @@ impl FactorizedExpandOperator {
             exhausted: false,
             flattening: None,
             input_column_names: Vec::new(),
+            chunk_rows: default_chunk_rows(),
         }
     }
 
@@ -220,7 +223,7 @@ impl Operator for FactorizedExpandOperator {
         // hold more rows than a chunk does.
         loop {
             if let Some((factorized, cursor)) = &mut self.flattening {
-                if let Some(chunk) = factorized.flatten_next(cursor, DEFAULT_CHUNK_SIZE) {
+                if let Some(chunk) = factorized.flatten_next(cursor, self.chunk_rows) {
                     return Ok(Some(chunk));
                 }
                 self.flattening = None;
@@ -533,6 +536,8 @@ pub struct LazyFactorizedChainOperator {
     executed: bool,
     /// The chain's factorized result being given flat, and where it stands.
     flattening: Option<(FactorizedChunk, FlattenCursor)>,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 impl LazyFactorizedChainOperator {
@@ -552,6 +557,7 @@ impl LazyFactorizedChainOperator {
             factorized_result: None,
             executed: false,
             flattening: None,
+            chunk_rows: default_chunk_rows(),
         }
     }
 
@@ -631,7 +637,7 @@ impl Operator for LazyFactorizedChainOperator {
         let Some((factorized, cursor)) = &mut self.flattening else {
             return Ok(None);
         };
-        let chunk = factorized.flatten_next(cursor, DEFAULT_CHUNK_SIZE);
+        let chunk = factorized.flatten_next(cursor, self.chunk_rows);
         if chunk.is_none() {
             self.flattening = None;
         }

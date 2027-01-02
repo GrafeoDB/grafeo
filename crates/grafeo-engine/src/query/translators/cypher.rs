@@ -7,10 +7,10 @@ use super::common::{
     CallImports, EdgeOccurrence, GeneratedNames, ProjectedColumn, SubqueryKeys, add_write_clause,
     branch_columns_differ, branch_output_columns, build_left_join_with_predicates, call_imports,
     check_branch_columns, collect_expression_variables, combine_with_and,
-    comma_part_join_variables, comma_part_reads_earlier_rows, condition_reads, different_edges,
-    edges_to_compare, expand_subquery_return_star, has_all_labels, is_aggregate_function,
-    is_binary_set_function, no_result, optional_join, push_set_property, with_imports,
-    wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
+    comma_part_join_variables, comma_part_reads_earlier_rows, condition_reads, delete_items,
+    different_edges, edges_to_compare, expand_subquery_return_star, has_all_labels,
+    is_aggregate_function, is_binary_set_function, no_result, optional_join, push_set_property,
+    with_imports, wrap_distinct, wrap_filter, wrap_limit, wrap_return, wrap_skip, wrap_sort,
 };
 use super::pattern_conditions::PatternConditions;
 use crate::query::functions::resolve_call;
@@ -19,12 +19,12 @@ use crate::query::optimizer::{bound_names, same};
 use crate::query::plan::BuiltinFunction;
 use crate::query::plan::{
     AddLabelOp, AggregateExpr, AggregateFunction, AggregateOp, ApplyOp, BinaryOp, CallProcedureOp,
-    CountExpr, CreateElement, CreateOp, DeleteOp, ExpandDirection, ExpandOp, HIDDEN_COLUMN,
-    JoinCondition, JoinOp, JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp,
-    LogicalExpression, LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp,
-    OtherwiseOp, ParameterScanOp, PathMode, PathSelection, PatternElements, ProcedureYield,
-    ProjectOp, Projection, RemoveLabelOp, ReturnItem, ReturnOp, SetPropertyOp,
-    ShortestPathCondition, ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
+    CountExpr, CreateElement, CreateOp, ExpandDirection, ExpandOp, HIDDEN_COLUMN, JoinCondition,
+    JoinOp, JoinType, ListPredicateKind, LoadDataFormat, LoadDataOp, LogicalExpression,
+    LogicalOperator, LogicalPlan, MapProjectionEntry, MergeOp, NodeScanOp, OtherwiseOp,
+    ParameterScanOp, PathMode, PathSelection, PatternElements, ProcedureYield, ProjectOp,
+    Projection, RemoveLabelOp, ReturnItem, ReturnOp, SetPropertyOp, ShortestPathCondition,
+    ShortestPathOp, SortKey, SortOrder, UnaryOp, UnionOp, UnwindOp,
 };
 use crate::query::planner::lpg::after_write::Touched;
 use crate::query::planner::lpg::subquery::{expression_names, subplan_variables};
@@ -3534,24 +3534,20 @@ impl CypherTranslator {
             })
         })?;
 
-        let variables = delete_clause
+        let items = delete_clause
             .expressions
             .iter()
-            .map(|expression| match expression {
-                ast::Expression::Variable(variable) => Ok(variable.clone()),
-                _ => Err(Error::from(QueryError::new(
-                    QueryErrorKind::Unsupported,
-                    "DELETE only supports variable expressions",
-                ))),
+            .map(|expression| {
+                if is_no_element(expression) {
+                    return Err(Error::from(QueryError::new(
+                        QueryErrorKind::Semantic,
+                        "a node or an edge for the DELETE is needed here, not a value",
+                    )));
+                }
+                self.translate_expression(expression)
             })
-            .collect::<Result<Vec<_>>>()?;
-        let plan = LogicalOperator::Delete(DeleteOp {
-            variables,
-            detach: delete_clause.detach,
-            input: Box::new(input),
-        });
-
-        Ok(plan)
+            .collect::<Result<_>>()?;
+        Ok(delete_items(items, delete_clause.detach, input))
     }
 
     fn translate_set(
@@ -4500,6 +4496,21 @@ struct LiftedComprehension {
     list: String,
     subplan: LogicalOperator,
     projection: LogicalExpression,
+}
+
+/// Whether `expression` is written as a value that is no node or edge
+/// (openCypher: an error before the statement runs): a literal other than
+/// null, a list or a map, an operation, a label check.
+fn is_no_element(expression: &ast::Expression) -> bool {
+    match expression {
+        ast::Expression::Literal(literal) => !matches!(literal, ast::Literal::Null),
+        ast::Expression::List(_)
+        | ast::Expression::Map(_)
+        | ast::Expression::Binary { .. }
+        | ast::Expression::Unary { .. } => true,
+        ast::Expression::FunctionCall { name, .. } => name == "hasLabel",
+        _ => false,
+    }
 }
 
 /// Whether a query that ends with `clause` has no result (openCypher): an

@@ -392,6 +392,8 @@ pub struct SpillableSortPushOperator {
     /// Its memory consumer's registration, unregistered when it drops (the
     /// sort ended or failed): only its own consumer.
     registration: Option<crate::execution::memory::ConsumerRegistration>,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 #[cfg(feature = "spill")]
@@ -416,6 +418,7 @@ impl SpillableSortPushOperator {
             registration: None,
             spill_state: None,
             estimated_bytes: 0,
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -437,6 +440,7 @@ impl SpillableSortPushOperator {
             registration: None,
             spill_state: None,
             estimated_bytes: 0,
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -474,6 +478,7 @@ impl SpillableSortPushOperator {
             registration: Some(registration),
             spill_state: Some(state),
             estimated_bytes: 0,
+            chunk_rows: crate::execution::chunk::default_chunk_rows(),
         }
     }
 
@@ -676,7 +681,7 @@ impl SpillableSortPushOperator {
             crate::execution::memory::OperatorMemory::new,
         );
         Ok(Some(SpilledRows {
-            merge: runs.merge(memory, crate::execution::chunk::DEFAULT_CHUNK_SIZE)?,
+            merge: runs.merge(memory, self.chunk_rows)?,
             width: output_width(self.num_columns.unwrap_or(0), self.output_width),
             column_types: std::mem::take(&mut self.column_types),
             spilled: self.spilled,
@@ -1109,6 +1114,25 @@ mod tests {
         for i in 0..10 {
             assert_eq!(col.get_value(i), Some(Value::Int64((i + 1) as i64)));
         }
+    }
+
+    /// Under a test's execution chunk size the merge of the runs hands on chunks of that size.
+    #[test]
+    #[cfg(feature = "spill")]
+    fn a_spilled_sort_keeps_its_chunks_to_a_test_s_size() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let manager = Arc::new(SpillManager::new(temp_dir.path()).unwrap());
+        let chunks = grafeo_common::testing::with_execution_chunk_size(4, || {
+            let mut sort = SpillableSortPushOperator::ascending_with_spilling(0, manager, 5);
+            let mut sink = CollectorSink::new();
+            for values in [[10, 8, 6, 4, 2], [9, 7, 5, 3, 1]] {
+                sort.push(create_test_chunk(&values), &mut sink).unwrap();
+            }
+            sort.finalize(&mut sink).unwrap();
+            sink.into_chunks()
+        });
+        let sizes: Vec<usize> = chunks.iter().map(DataChunk::len).collect();
+        assert_eq!(sizes, [4, 4, 2]);
     }
 
     /// Each push spills its five rows and leaves the buffer empty, so the finish writes no

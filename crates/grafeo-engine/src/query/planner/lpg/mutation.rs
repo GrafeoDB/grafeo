@@ -1293,11 +1293,7 @@ impl super::Planner {
             (result.columns.clone(), indices)
         };
 
-        let operator = Box::new(StaticResultOperator {
-            rows: result.rows,
-            column_indices,
-            row_index: 0,
-        });
+        let operator = Box::new(StaticResultOperator::new(result.rows, column_indices));
 
         // Static result outputs are scalar values, not node/edge IDs
         for col in &output_columns {

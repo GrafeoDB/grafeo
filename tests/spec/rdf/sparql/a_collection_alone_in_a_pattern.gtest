@@ -1,0 +1,72 @@
+# SPARQL: a collection (RDF list) standing alone with no property path
+#
+# A TriplesNode may stand with no property path after it, both in a graph
+# pattern (SPARQL 1.1 grammar rule 81 TriplesSameSubjectPath ::= VarOrTerm
+# PropertyListPathNotEmpty | TriplesNodePath PropertyListPath, where rule 82
+# PropertyListPath ::= PropertyListPathNotEmpty? makes the path optional) and on
+# the data side (rule 75 TriplesSameSubject, where rule 76 PropertyList ::=
+# PropertyListNotEmpty? makes it optional). A collection '( ... )' is such a
+# TriplesNode, so both
+# '{ ( ?x 2 ) }' and 'INSERT DATA { ( ex:vincent 2 ) }' are valid: the
+# collection expands to its rdf:first / rdf:rest triples, matched as a pattern
+# or written as data, exactly as the equivalent blank-node form. 0.6.5 rejects
+# all of these with GRAFEO-Q001 ("expected property path"): only the blank-node
+# form '[ ... ]' is read standalone, so that form is the control.
+
+meta:
+  language: sparql
+  model: rdf
+  section: syntax
+  title: A collection alone in a graph pattern
+  dataset: empty
+  requires: [sparql, rdf]
+
+tests:
+
+  - name: a_collection_alone_matches_the_stored_list
+    # The collection ( ?x 2 ) expands to a two-element list terminated by
+    # rdf:nil, so it matches the list stored below and binds ?x to its head.
+    setup:
+      - "PREFIX ex: <http://ex.org/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> INSERT DATA { ex:l0 rdf:first ex:vincent ; rdf:rest ex:l1 . ex:l1 rdf:first 2 ; rdf:rest rdf:nil }"
+    xfail:
+      spec: "a collection may stand as a pattern with no property path after it (SPARQL 1.1 grammar rule 81 TriplesSameSubjectPath, TriplesNodePath branch)"
+      issue: "fix in 0.6.7"
+    query: "PREFIX ex: <http://ex.org/> SELECT ?x WHERE { ( ?x 2 ) }"
+    expect:
+      columns: [x]
+      rows:
+        - ["http://ex.org/vincent"]
+
+  - name: a_collection_alone_on_empty_data_is_empty
+    # With no matching list, a valid parse yields no rows rather than an error.
+    xfail:
+      spec: "a collection alone parses as a pattern even with nothing to match (SPARQL 1.1 grammar rule 81 TriplesSameSubjectPath)"
+      issue: "fix in 0.6.7"
+    query: "PREFIX ex: <http://ex.org/> SELECT ?x WHERE { ( ?x 2 ) }"
+    expect:
+      empty: true
+
+  - name: a_collection_in_insert_data_writes_four_triples
+    # On the data side (rule 75) the collection expands to two rdf:first and two
+    # rdf:rest triples, so the store holds four triples after the insert.
+    setup:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ( ex:vincent 2 ) }"
+    xfail:
+      spec: "a collection may stand on the data side with no property path after it (SPARQL 1.1 grammar rule 75 TriplesSameSubject)"
+      issue: "fix in 0.6.7"
+    query: "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }"
+    expect:
+      columns: [c]
+      rows:
+        - [4]
+
+  - name: a_blank_node_alone_parses_today
+    # Control: the other standalone TriplesNode form, '[ ... ]', is already read
+    # on 0.6.5, so it must keep binding its object.
+    setup:
+      - "PREFIX ex: <http://ex.org/> INSERT DATA { ex:shosanna ex:knows ex:jules }"
+    query: "PREFIX ex: <http://ex.org/> SELECT ?o WHERE { [ ex:knows ?o ] }"
+    expect:
+      columns: [o]
+      rows:
+        - ["http://ex.org/jules"]

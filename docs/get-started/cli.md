@@ -125,7 +125,7 @@ grafeo shell ./mydb
 ```
 
 ```
-Grafeo 0.6.5 - Lpg mode, 42 nodes, 87 edges
+Grafeo 0.6.6 - Lpg mode, 42 nodes, 87 edges
 Type :help for commands, :quit to exit.
 
 grafeo> MATCH (n:Person) RETURN n.name, n.age
@@ -276,7 +276,7 @@ grafeo completions powershell >> $PROFILE
 
 ```bash
 $ grafeo version
-grafeo 0.6.5
+grafeo 0.6.6
 
 Build:
   rustc:    1.100.0

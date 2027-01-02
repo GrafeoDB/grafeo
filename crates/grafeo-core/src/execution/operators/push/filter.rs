@@ -267,4 +267,33 @@ mod tests {
 
         assert_eq!(sink.row_count(), 6);
     }
+
+    /// A chunk that arrives with a selection is filtered on its selected rows, whatever their
+    /// physical index, and the rows it passes on keep their column's type.
+    #[test]
+    fn a_selected_chunk_is_filtered_on_its_selected_rows() {
+        let mut column = ValueVector::with_type(grafeo_common::types::LogicalType::Int64);
+        for value in [1, 2, 3, 4] {
+            column.push_int64(value);
+        }
+        let mut chunk = DataChunk::new(vec![column]);
+        chunk.set_selection(SelectionVector::from_predicate(4, |row| row >= 2));
+        let mut filter = FilterPushOperator::column_compare(0, CompareOp::Ne, Value::Int64(3));
+        let mut sink = CollectorSink::new();
+        filter.push(chunk, &mut sink).unwrap();
+        filter.finalize(&mut sink).unwrap();
+        let mut values = Vec::new();
+        for chunk in sink.chunks() {
+            let column = chunk.column(0).unwrap();
+            assert_eq!(
+                column.data_type(),
+                &grafeo_common::types::LogicalType::Int64
+            );
+            for row in chunk.selected_indices() {
+                values.push(column.get_value(row).unwrap());
+            }
+        }
+        // Not 1 and 2, which the selection leaves out though the predicate holds for them.
+        assert_eq!(values, [Value::Int64(4)]);
+    }
 }

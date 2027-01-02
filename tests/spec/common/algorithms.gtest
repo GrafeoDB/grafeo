@@ -528,3 +528,58 @@ tests:
     query: "CALL grafeo.procedures()"
     expect:
       columns: [name, description, parameters, output_columns, writes, external_access]
+
+  # ---------------------------------------------------------------------------
+  # Betweenness normalization (Brandes, as networkx normalizes a directed graph:
+  # each score is divided by (n - 1)(n - 2), so a normalized score is at most 1).
+  # ---------------------------------------------------------------------------
+
+  - name: normalized_betweenness_of_a_directed_path_is_a_third_for_the_middle
+    # Path 0 -> 1 -> 2 -> 3. Node 1 lies on the shortest path of the ordered
+    # pairs (0, 2) and (0, 3); node 2 on (0, 3) and (1, 3). Each raw score is 2,
+    # and 2 / ((4 - 1)(4 - 2)) = 2 / 6 = 1/3. The ends carry no path.
+    setup:
+      - "INSERT (:P {name: '0'}), (:P {name: '1'}), (:P {name: '2'}), (:P {name: '3'})"
+      - "MATCH (a:P {name: '0'}), (b:P {name: '1'}) INSERT (a)-[:K]->(b)"
+      - "MATCH (a:P {name: '1'}), (b:P {name: '2'}) INSERT (a)-[:K]->(b)"
+      - "MATCH (a:P {name: '2'}), (b:P {name: '3'}) INSERT (a)-[:K]->(b)"
+    query: "CALL grafeo.betweenness_centrality(true) YIELD node_id, centrality MATCH (p:P) WHERE id(p) = node_id RETURN p.name AS name, abs(centrality - (CASE WHEN p.name IN ['1', '2'] THEN 1.0 ELSE 0.0 END) / 3.0) < 0.000001 AS ok ORDER BY name"
+    expect:
+      columns: [name, ok]
+      rows:
+        - ['0', true]
+        - ['1', true]
+        - ['2', true]
+        - ['3', true]
+
+  - name: normalized_betweenness_of_a_two_way_star_is_one_for_the_hub
+    # Every friend knows the hub both ways, so the hub is on the only shortest
+    # path of all 6 ordered pairs of the others: 6 / ((4 - 1)(4 - 2)) = 1.
+    setup:
+      - "INSERT (:P {name: 'Alix'}), (:P {name: 'Gus'}), (:P {name: 'Mia'}), (:P {name: 'Vincent'})"
+      - "MATCH (a:P {name: 'Alix'}), (b:P) WHERE b.name <> 'Alix' INSERT (a)-[:K]->(b), (b)-[:K]->(a)"
+    query: "CALL grafeo.betweenness_centrality(true) YIELD node_id, centrality MATCH (p:P) WHERE id(p) = node_id RETURN p.name AS name, centrality = CASE p.name WHEN 'Alix' THEN 1.0 ELSE 0.0 END AS as_defined ORDER BY name"
+    expect:
+      columns: [name, as_defined]
+      rows:
+        - [Alix, true]
+        - [Gus, true]
+        - [Mia, true]
+        - [Vincent, true]
+
+  - name: unnormalized_betweenness_is_the_raw_path_count
+    # Control: without normalization the middle nodes keep the
+    # raw count of 2 on the same directed path.
+    setup:
+      - "INSERT (:P {name: '0'}), (:P {name: '1'}), (:P {name: '2'}), (:P {name: '3'})"
+      - "MATCH (a:P {name: '0'}), (b:P {name: '1'}) INSERT (a)-[:K]->(b)"
+      - "MATCH (a:P {name: '1'}), (b:P {name: '2'}) INSERT (a)-[:K]->(b)"
+      - "MATCH (a:P {name: '2'}), (b:P {name: '3'}) INSERT (a)-[:K]->(b)"
+    query: "CALL grafeo.betweenness_centrality(false) YIELD node_id, centrality MATCH (p:P) WHERE id(p) = node_id RETURN p.name AS name, centrality = CASE WHEN p.name IN ['1', '2'] THEN 2.0 ELSE 0.0 END AS raw_count ORDER BY name"
+    expect:
+      columns: [name, raw_count]
+      rows:
+        - ['0', true]
+        - ['1', true]
+        - ['2', true]
+        - ['3', true]

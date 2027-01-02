@@ -143,7 +143,7 @@ impl NodeSeekOperator {
             index_labels: Vec::new(),
             equal: EqualAcrossKinds::False,
             view,
-            chunk_capacity: 2048,
+            chunk_capacity: crate::execution::chunk::default_chunk_rows(),
             current_input: None,
             next_row: 0,
             current_row: 0,

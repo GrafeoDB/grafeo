@@ -558,6 +558,46 @@ fn xfail(spec: &str, issue: &str, body: impl FnOnce() -> Result<(), Error>) {
     }
 }
 
+/// A top-k counts the k rows it keeps: a k past what the limit holds refuses naming it, without
+/// spilling, while a small k over the same input answers, as a filter, a count and a sum do,
+/// which hold no rows.
+#[test]
+fn a_top_k_counts_its_rows_and_operators_that_pass_rows_on_run_under_the_limit() {
+    let db = GrafeoDB::with_config(
+        Config::in_memory()
+            .with_query_memory_limit(MIB)
+            .with_spill_limit(0),
+    )
+    .unwrap();
+    assert_refused(db.execute("UNWIND range(1, 200000) AS i RETURN i ORDER BY -i LIMIT 150000"));
+    let int = |values: &[i64]| -> Vec<Vec<Value>> {
+        values
+            .iter()
+            .map(|&value| vec![Value::Int64(value)])
+            .collect()
+    };
+    for (query, expected) in [
+        (
+            "UNWIND range(1, 200000) AS i RETURN i ORDER BY -i LIMIT 2",
+            int(&[200_000, 199_999]),
+        ),
+        (
+            "UNWIND range(1, 200000) AS i WITH i WHERE i % 50000 = 0 RETURN i",
+            int(&[50_000, 100_000, 150_000, 200_000]),
+        ),
+        (
+            "UNWIND range(1, 200000) AS i RETURN count(*) AS n",
+            int(&[200_000]),
+        ),
+        (
+            "UNWIND range(1, 200000) AS i RETURN sum(i) AS s",
+            int(&[20_000_100_000]),
+        ),
+    ] {
+        assert_eq!(db.execute(query).unwrap().rows(), expected, "{query}");
+    }
+}
+
 /// The groupings of 100,000 groups over 200,000 rows, past a 1 MiB cap.
 const GROUPINGS: &[&str] = &[
     "UNWIND range(1, 200000) AS i RETURN i % 100000 AS k, count(*) AS n",
@@ -640,7 +680,7 @@ fn a_grouping_past_the_query_limit_spills_or_names_the_limit() {
         .unwrap();
         xfail(
             "docs/internals/memory: at the query memory limit a grouping spills and answers as in memory",
-            "fix in 0.6.6",
+            "fix in 0.6.7",
             || {
                 let rows = spilling.execute(query)?;
                 assert_eq!(answer(query, rows.rows()), want, "spilled: {query}");

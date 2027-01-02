@@ -61,7 +61,7 @@ tests:
   - name: s2_forwarind_a_node_variable_2
     xfail:
       spec: "openCypher TCK 2024.3 With1: [2] Forwarind a node variable 2"
-      issue: "fix in 0.6.6"
+      issue: "fix in 0.6.7"
     setup:
       - |
         CREATE (:A)-[:REL]->(:B)

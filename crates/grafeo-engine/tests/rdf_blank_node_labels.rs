@@ -277,3 +277,224 @@ fn strlang_with_a_tag_that_no_language_tag_has_is_unbound() {
         assert_eq!(found, vec![vec![expected]], "STRLANG(\"x\", \"{tag}\")");
     }
 }
+
+/// The triples of `rows` with each blank node named by what it stands beside, so that two
+/// graphs that differ in their labels alone are equal.
+fn graph(rows: &[Vec<Value>]) -> Vec<[String; 3]> {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let text = |value: &Value| match value {
+        Value::RdfTerm(term) => term.to_string(),
+        other => format!("{other:?}"),
+    };
+    let rows: Vec<[String; 3]> = rows
+        .iter()
+        .map(|row| [text(&row[0]), text(&row[1]), text(&row[2])])
+        .collect();
+    let blanks: BTreeSet<&String> = rows
+        .iter()
+        .flatten()
+        .filter(|term| term.starts_with("_:"))
+        .collect();
+    let mut names: std::collections::HashMap<&String, String> = blanks
+        .iter()
+        .map(|blank| (*blank, "_:".to_string()))
+        .collect();
+    let named = |term: &String, names: &std::collections::HashMap<&String, String>| {
+        names.get(term).unwrap_or(term).clone()
+    };
+    for _ in 0..=blanks.len() {
+        let next = blanks.iter().map(|blank| {
+            let mut beside: Vec<_> = rows
+                .iter()
+                .filter(|[s, _, o]| s == *blank || o == *blank)
+                .map(|[s, p, o]| {
+                    (
+                        s == *blank,
+                        o == *blank,
+                        named(s, &names),
+                        p,
+                        named(o, &names),
+                    )
+                })
+                .collect();
+            beside.sort();
+            let hash = BuildHasherDefault::<DefaultHasher>::new().hash_one(beside);
+            (*blank, format!("_:{hash:x}"))
+        });
+        names = next.collect();
+    }
+    let mut triples: Vec<[String; 3]> = rows
+        .iter()
+        .map(|triple| triple.each_ref().map(|term| named(term, &names)))
+        .collect();
+    triples.sort();
+    triples
+}
+
+/// Triples with brackets and lists in them, `depth` levels at most, from the numbers of `next`.
+fn some_triples(next: &mut impl FnMut(usize) -> usize, depth: usize) -> String {
+    fn term(next: &mut impl FnMut(usize) -> usize, depth: usize) -> String {
+        match next(if depth == 0 { 4 } else { 8 }) {
+            0 => format!("{}", next(3)),
+            1 => ["_:x", "_:b0", "_:anon0", "_:coll0"][next(4)].to_string(),
+            2 => ["[]", "[ ]", "()", "( )"][next(4)].to_string(),
+            3 => [":alix", ":gus", ":mia"][next(3)].to_string(),
+            4 | 5 => format!("[ {} ]", properties(next, depth - 1)),
+            _ => {
+                let items: Vec<_> = (0..=next(3)).map(|_| term(next, depth - 1)).collect();
+                format!("({})", items.join(" "))
+            }
+        }
+    }
+    fn properties(next: &mut impl FnMut(usize) -> usize, depth: usize) -> String {
+        let mut lists = Vec::new();
+        for _ in 0..=next(2) {
+            let objects: Vec<_> = (0..=next(2)).map(|_| term(next, depth)).collect();
+            let predicate = [":knows", ":likes", "a"][next(3)];
+            lists.push(format!("{predicate} {}", objects.join(" , ")));
+        }
+        let end = ["", " ; "][next(2)];
+        lists.join(" ; ") + end
+    }
+    let mut triples = Vec::new();
+    for _ in 0..=next(3) {
+        let subject = match next(4) {
+            0 => format!("[ {} ]", properties(next, depth)),
+            1 => format!("( {} )", term(next, depth)),
+            2 => "_:x".to_string(),
+            _ => ":alix".to_string(),
+        };
+        triples.push(format!("{subject} {}", properties(next, depth)));
+    }
+    triples.join(" . ")
+}
+
+/// Each `[` and each item of a list is a node of its own, in every form that holds triples
+/// (SPARQL 1.1, 4.1.4: "A unique blank node will be used to form the triple pattern"). Turtle
+/// reads the same text, and gives the graph each form is compared with.
+#[test]
+fn a_bracket_is_a_node_of_its_own_in_every_form() {
+    let mut texts: Vec<String> = [
+        ":alix :knows [ :name 1 ] . :gus :knows [ :name 2 ]",
+        ":alix :knows [ :knows [ :name 1 ] ]",
+        ":alix :knows [ :name 1 ] , [ :name 2 ]",
+        ":alix :name 3 ; :knows [ :name 1 ] ; :knows [ :name 2 ]",
+        ":alix :knows _:x . _:x :name 1 . :gus :knows _:x",
+        ":alix :likes ( 1 2 ) . :gus :likes ( 3 )",
+        ":alix :likes ( [ :name 1 ] ( 2 [ :name 3 ] ) () [] )",
+        "[ :name 1 ] :knows [] , [ ]",
+        "[ :name 1 ; :knows [ :name 2 ] ] . [] :name 3",
+        "( 1 [ :name 2 ] ) :likes _:anon0 . [] :likes _:b0 , _:coll0 , _:_anon0 , _:_coll0",
+        "[ :name 1 ; ] :knows 2 ;",
+    ]
+    .map(str::to_string)
+    .into();
+    let mut state = 1_u32;
+    let mut next = |below: usize| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) as usize % below
+    };
+    texts.extend((0..200).map(|_| some_triples(&mut next, 3)));
+
+    const ALL: &str = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+    let prefix = "PREFIX : <http://ex.org/> ";
+    let mut wrong = Vec::new();
+    for text in &texts {
+        let db = GrafeoDB::new_in_memory();
+        db.load_rdf_text(&format!("{prefix}{text} ."), RdfFormat::Turtle, None)
+            .unwrap_or_else(|error| panic!("{text}: {error}"));
+        let want = graph(&rows(&db, ALL));
+        let mut check = |form: &str, found: Vec<Vec<Value>>| {
+            if graph(&found) != want {
+                wrong.push(format!("{form}: {text}"));
+            }
+        };
+        for form in ["INSERT DATA { # }", "INSERT { # } WHERE {}"] {
+            let db = GrafeoDB::new_in_memory();
+            rows(&db, &format!("{prefix}{}", form.replace('#', text)));
+            check(form, rows(&db, ALL));
+        }
+        let construct = format!("{prefix}CONSTRUCT {{ {text} }} WHERE {{}}");
+        check("CONSTRUCT", rows(&db, &construct));
+
+        // Another graph's brackets are nodes of their own too.
+        let db2 = GrafeoDB::new_in_memory();
+        rows(
+            &db2,
+            &format!("{prefix}INSERT DATA {{ {text} . GRAPH :g {{ :mia :knows [ :name 7 ] }} }}"),
+        );
+        check("beside a GRAPH", rows(&db2, ALL));
+        let shared = format!(
+            "{prefix}SELECT ?x WHERE {{ GRAPH :g {{ :mia :knows ?x }} {{ ?x ?p ?o }} UNION {{ ?s ?p ?x }} }}"
+        );
+        if !rows(&db2, &shared).is_empty() {
+            wrong.push(format!("shared with a GRAPH: {text}"));
+        }
+
+        // As a pattern, a text finds the graph it wrote.
+        if want.len() < 40 {
+            let found = rows(&db, &format!("{prefix}ASK {{ {text} }}"));
+            if found != [[Value::Bool(true)]] {
+                wrong.push(format!("ASK: {text}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// A DELETE with a blank node it does not take (SPARQL 1.1 grammar, note 9) is a syntax error
+/// that changes nothing, and an open transaction goes on after it.
+#[test]
+fn a_delete_refused_for_a_blank_node_changes_nothing() {
+    const ALL: &str = "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s ?p ?o";
+    for delete in [
+        "DELETE { ?s :knows [ :name ?n ] } WHERE { ?s :knows ?x . ?x :name ?n }",
+        "DELETE { ?s :age ?a . ?s :knows [] } WHERE { ?s :age ?a }",
+        "WITH :work DELETE { ?s :likes ( 1 ) } WHERE { ?s :likes ?l }",
+        "DELETE WHERE { ?s :age ?a ; :knows [] }",
+        "DELETE WHERE { [] :name ?n }",
+        "DELETE WHERE { GRAPH :work { ?s :likes [] } }",
+        "DELETE DATA { :alix :age 31 . _:x :name \"Gus\" }",
+        "DELETE DATA { :alix :age 31 . GRAPH :work { :alix :likes [] } }",
+    ] {
+        let db = GrafeoDB::new_in_memory();
+        let mut session = db.session();
+        session
+            .execute_sparql(
+                "PREFIX : <http://ex.org/> INSERT DATA { :alix :age 31 ; :knows :gus . \
+                 :gus :name \"Gus\" . GRAPH :work { :alix :likes ( 1 ) } }",
+            )
+            .unwrap();
+        session.begin_transaction().unwrap();
+        session
+            .execute_sparql("PREFIX : <http://ex.org/> INSERT DATA { :mia :name \"Mia\" }")
+            .unwrap();
+        let all = |found: grafeo_engine::database::QueryResult| found.rows().to_vec();
+        let before = all(session.execute_sparql(ALL).unwrap());
+        assert_eq!(before.len(), 4);
+
+        let error = session
+            .execute_sparql(&format!("PREFIX : <http://ex.org/> {delete}"))
+            .expect_err(delete)
+            .to_string();
+        assert!(
+            error.contains("use a variable, such as ?x"),
+            "{delete}: {error}"
+        );
+        assert_eq!(
+            all(session.execute_sparql(ALL).unwrap()),
+            before,
+            "{delete}"
+        );
+
+        session.commit().unwrap();
+        assert_eq!(rows(&db, ALL), before, "{delete}");
+        let work = "SELECT ?s WHERE { GRAPH <http://ex.org/work> { ?s ?p ?o } }";
+        assert_eq!(rows(&db, work).len(), 3, "{delete}");
+    }
+}

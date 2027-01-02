@@ -28,13 +28,14 @@ use smallvec::{SmallVec, smallvec};
 
 use super::bitset::Bitset;
 use super::column::{
-    ChunkRead, ColdRows, ColumnRead, HotRows, HotValues, strings_might_start_with,
+    ChunkRead, ColdRows, ColumnRead, HotRows, HotValues, strings_might_start_with, zone_might_match,
 };
 use super::index::MaybeEqual;
 use super::residency::{Missing, ReadError};
 use super::slots::GroupRows;
 use super::{Inner, LabelIds, ROWS_PER_GROUP, Read};
 use crate::codec::column_chunk::{DictView, ZoneMap, bits_among};
+use crate::graph::lpg::CompareOp;
 use crate::graph::traits::KeyColumnGroup;
 
 /// The words of a row group's bits.
@@ -460,7 +461,13 @@ impl Targets {
     }
 
     /// Whether a chunk with the zone map `zone` holds nothing it finds. Zone maps leave NaN out.
-    fn rules_out(&self, zone: &ZoneMap) -> bool {
+    /// Only in a chunk of `one_type` is what lies between the bounds of their type: between two
+    /// integers, a chunk of any values may hold a float.
+    fn rules_out(&self, zone: &ZoneMap, one_type: bool) -> bool {
+        let may_hold = |key| zone_might_match(zone, CompareOp::Eq, key);
+        if !one_type && self.values.iter().any(may_hold) {
+            return false;
+        }
         match zone {
             ZoneMap::Values(Value::Int64(min), Value::Int64(max)) => {
                 let integers = &self.forms().integers;
@@ -578,7 +585,11 @@ impl Targets {
                 let in_scope: usize = scoped.get(words).map_or(0, |words| {
                     words.iter().map(|word| word.count_ones()).sum::<u32>()
                 }) as usize;
-                if in_scope == 0 || chunk.zone_map()?.is_some_and(|zone| self.rules_out(&zone)) {
+                if in_scope == 0
+                    || chunk
+                        .zone_map()?
+                        .is_some_and(|zone| self.rules_out(&zone, chunk.is_of_one_type()))
+                {
                     continue;
                 }
                 let scope = |word: usize| chunk_scope(&scoped, first, word);

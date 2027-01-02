@@ -168,7 +168,7 @@ impl RdfPlanner {
         Self {
             store,
             view,
-            chunk_size: DEFAULT_CHUNK_SIZE,
+            chunk_size: grafeo_common::testing::execution_chunk::chunk_rows(DEFAULT_CHUNK_SIZE),
             writer: None,
             profiling: std::cell::Cell::new(false),
             profile_entries: std::cell::RefCell::new(Vec::new()),
@@ -4148,6 +4148,8 @@ struct RdfLeapfrogOperator {
     /// buffers, a slot per matched triple (their terms are the ring's). Past
     /// the query memory limit or the memory limit it fails with `GRAFEO-S001`.
     memory: grafeo_core::execution::OperatorMemory,
+    /// The most rows of a chunk it hands on.
+    chunk_rows: usize,
 }
 
 #[cfg(feature = "ring-index")]
@@ -4167,6 +4169,7 @@ impl RdfLeapfrogOperator {
             executed: false,
             terms,
             memory: grafeo_core::execution::memory::capture(),
+            chunk_rows: grafeo_common::testing::execution_chunk::chunk_rows(DEFAULT_CHUNK_SIZE),
         }
     }
 
@@ -4232,7 +4235,7 @@ impl Operator for RdfLeapfrogOperator {
             return Ok(None);
         }
 
-        let end = (self.position + DEFAULT_CHUNK_SIZE).min(self.results.len());
+        let end = (self.position + self.chunk_rows).min(self.results.len());
         let batch_size = end - self.position;
         let col_count = self.output_columns.len();
 

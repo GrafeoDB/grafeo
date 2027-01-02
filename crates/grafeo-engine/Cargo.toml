@@ -119,6 +119,7 @@ testing-statement-injection = ["grafeo-common/testing-statement-injection", "gra
 testing-warning-probe = ["grafeo-common/testing-warning-probe"]  # `Session::set_warning_probe`, which raises the 01Z99 notice at translation or at run time for the warning channel's tests
 testing-deadline-probe = ["grafeo-core/testing-deadline-probe", "grafeo-adapters/testing-deadline-probe"]  # Test only: a deadline that passes after N clock reads in procedures and paths
 testing-plan-cache = []  # Test only: `GrafeoDB::hold_plan_puts`, which pauses a statement between its planning and its plan-cache put
+testing-physical-shape = []  # Test only: `Session::physical_shape`, the operators a statement's plan would run; in no default and no profile
 testing-residency = ["grafeo-core/testing-residency"]  # Test only (#713): the residency seams of the row-group store and `GrafeoDB::active_section_chunks`; in no default and no profile
 testing-reclaim = ["grafeo-core/testing-reclaim"]  # Test only (#660): `GrafeoDB::reclaim_counts` and `rows_held`; in no default and no profile
 
@@ -136,6 +137,12 @@ harness = false
 [[bench]]
 name = "regression_bench"
 harness = false
+
+# The query path against the operator chain built by hand, on one filter and grouping (#435).
+[[bench]]
+name = "engine_overhead"
+harness = false
+required-features = ["gql", "parallel"]
 
 [[bench]]
 name = "memory_bench"

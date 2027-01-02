@@ -33,8 +33,7 @@ impl Default for ChunkSizeHint {
     }
 }
 
-/// Default chunk size in tuples.
-pub const DEFAULT_CHUNK_SIZE: usize = 2048;
+pub use super::chunk::DEFAULT_CHUNK_SIZE;
 
 /// Small chunk size for high selectivity or LIMIT.
 pub const SMALL_CHUNK_SIZE: usize = 512;
@@ -209,7 +208,8 @@ impl Pipeline {
     /// or [`OperatorError::Timeout`] once the deadline has passed.
     pub fn execute(&mut self) -> Result<(), OperatorError> {
         let _deadline = super::deadline::enter(self.deadline);
-        let chunk_size = self.compute_chunk_size();
+        let chunk_size =
+            grafeo_common::testing::execution_chunk::chunk_rows(self.compute_chunk_size());
 
         // Process all chunks from source
         while let Some(chunk) = self.source.next_chunk(chunk_size)? {

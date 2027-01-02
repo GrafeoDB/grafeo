@@ -2,6 +2,35 @@
 
 All notable changes to Grafeo, for future reference (and enjoyment).
 
+## [0.6.6] - Unreleased
+
+Fix release: after a file was opened, a lookup could miss a number in a property that holds both whole numbers and fractions. Updating from 0.6.4 or 0.6.5 is recommended; the file format is that of 0.6.5.
+
+### Added
+
+- **RDF quads go in with one call from Rust** ([#855](https://github.com/GrafeoDB/grafeo/pull/855)): `Session::insert_rdf_quads` adds triples to the default graph and named graphs as one statement, in the session's transaction when one is open. `Session::contains_rdf_quad` tells whether a graph holds a triple, as that session sees it; both are experimental.
+- **PageRank from chosen nodes** ([#889](https://github.com/GrafeoDB/grafeo/issues/889)): `CALL grafeo.pagerank({sources: [12, 40]})` and Python's `db.algorithms.pagerank(sources=[12, 40])` rank from the given nodes, a personalized PageRank; with Python's `key=` the sources are values of the key. An empty list is an error, and so is a source that matches no node of the graph or the projection being ranked.
+
+### Fixed
+
+- **A number is found after a reopen in a property of mixed numbers**: in 0.6.4 and 0.6.5 a lookup with `=` or `IN` could miss a decimal or float between whole numbers, such as `MATCH (i:Item {price: 5.5})` beside prices 1 and 9, so a `SET` or `DELETE` through it changed nothing. The stored data, `MERGE` and `UNIQUE` rules were right, and no file needs a rewrite.
+- **Large floats compare with decimals by their value** ([#907](https://github.com/GrafeoDB/grafeo/issues/907)): `ORDER BY` over integers, decimals and floats past 2^53 no longer depends on the order they were stored in, and SPARQL compares a number with an `xsd:double` as two doubles. `toDecimal`, `CAST` and a `DECIMAL` property take the exact value of such a float too (`toDecimal(1e23)` is `99999999999999991611392`), so a `DECIMAL` that 0.6.5 stored from one is no longer equal to that float.
+- **A SPARQL property path can start with `a`**: `?x a/rdfs:subClassOf* ex:Animal`, `a|ex:kind` and `a+` were syntax errors unless the path stood in parentheses.
+- **Normalized betweenness centrality is no longer twice too high**: a score is the share of ordered pairs of other nodes, at most 1, as in NetworkX. Normalized is the default, so a threshold on these scores has to be halved; the ranking and `normalized: false` are unchanged.
+- **`(a)-(b)` matches an edge in either direction** in GQL and SQL/PGQ ([#575](https://github.com/GrafeoDB/grafeo/issues/575)), like `(a)-[]-(b)`; it was a syntax error.
+- **Cypher's `SET` and `REMOVE` take a variable in parentheses** ([#800](https://github.com/GrafeoDB/grafeo/issues/800)): `SET (n).name = 'Gus'` and `REMOVE (n).name` were syntax errors.
+- **Cypher reads the smallest integer in hexadecimal and octal** ([#800](https://github.com/GrafeoDB/grafeo/issues/800)): `-0x8000000000000000` and `-0o1000000000000000000000` were errors, while `-9223372036854775808` was read.
+- **Cypher's `DELETE` takes an expression** ([#797](https://github.com/GrafeoDB/grafeo/issues/797)): `DETACH DELETE ns[0]` and `DELETE m.key` delete the node or edge the expression gives, as in GQL; only a variable was accepted.
+- **Gremlin `.values` with several names runs its input once**: `addV(...).values('a', 'b')` stored the node once per name. The values now come element by element, no longer name by name.
+- **Each `[ ]` in a SPARQL statement is a node of its own**: two of them could be the same node, so `INSERT DATA { :alix :knows [ :name "Gus" ] . :mia :knows [ :name "Jules" ] }` wrote one node with both names, and a pattern with one in an `OPTIONAL` or `FILTER EXISTS` missed rows. Nodes that were written as one stay one until they are written again; Turtle and N-Triples files were read right.
+- **A SPARQL `DELETE` refuses a blank node that names nothing**: a `[ ]` or list in the template of a `DELETE`, a `[]` in what a `DELETE WHERE` deletes and any blank node in `DELETE DATA` are syntax errors; use a variable in the `DELETE` and in the `WHERE`. In 0.6.5 a `DELETE` with a `[ ]` inside another could delete too little, or too much when they stood under `FILTER NOT EXISTS`.
+- **SHACL follows `rdfs:subClassOf`**: `sh:targetClass` also checks the instances of subclasses, at any depth, and `sh:class` accepts them, as SHACL 1.0 defines it. Reports can change both ways: nodes that were skipped are checked now, and a value typed with a subclass no longer fails.
+
+### Contributors
+
+- Thanks to [Threadwise](https://github.com/Threadwise) for adding PageRank from chosen nodes ([#905](https://github.com/GrafeoDB/grafeo/pull/905)).
+- Thanks to [temporaryfix](https://github.com/temporaryfix) for adding RDF quads and looking one up from Rust ([#855](https://github.com/GrafeoDB/grafeo/pull/855)).
+
 ## [0.6.5] - 2027-01-01
 
 Correctness release: many queries that returned wrong rows, or changed the wrong data without an error, now give the right result or a clear error. A query that ran in 0.6.4 can therefore fail or return something else: names in subqueries and sort keys are checked, a name inside a repeated GQL pattern is a list, a null in a `MERGE` pattern and a `CAST` of text that gives no date are errors, and GraphQL queries with fragments or several root fields can return other columns and rows. [Upgrading to 0.6](https://docs.grafeo.dev/get-started/upgrading/0.6/) shows how to change such queries.

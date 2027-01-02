@@ -252,29 +252,35 @@ echo "  Gzip:   $(( GZ_SIZE / 1024 )) KB"
 # The fixes after it took full to 2,489,717 bytes gzipped, 651 under
 # 2432 KB, with more engine and binding fixes to come, so its limit rises
 # by 32 KB to 2464 KB; its warning stays at 2304 KB.
-# 0.6.5 optimizes with wasm-opt above, so sizes are measured post-opt. Measured
-# for 0.6.5: lite 1,775,121 and full 2,577,491 gzipped, 44,348 and 72,798 over
-# 0.6.4, leaving 7,575 and 2,342 under the limits. The limits are the 3% line
-# over 0.6.4 (lite 1,782,696, full 2,579,833), warning at the 0.6.4 baseline.
+# 0.6.5 optimizes with wasm-opt above, so sizes are measured post-opt: lite
+# 1,774,158 and full 2,576,246 gzipped, 43,385 and 71,553 over 0.6.4. The
+# limits are the 3% line over 0.6.5, warning at the 0.6.5 size.
 if [[ "$FEATURES" == *"full"* ]]; then
-    WARN_THRESHOLD=2504693   # 0.6.4 published gzip
-    FAIL_THRESHOLD=2579833   # 0.6.4 + 3%
+    WARN_THRESHOLD=2576246   # 0.6.5 gzip
+    FAIL_THRESHOLD=2653533   # 0.6.5 + 3%
     LABEL="full profile"
 else
-    WARN_THRESHOLD=1730773   # 0.6.4 published gzip
-    FAIL_THRESHOLD=1782696   # 0.6.4 + 3%
+    WARN_THRESHOLD=1774158   # 0.6.5 gzip
+    FAIL_THRESHOLD=1827382   # 0.6.5 + 3%
     LABEL="browser profile"
 fi
 
 # A build no size limit applies to (the rdf spec job in CI): its size is
 # reported above, for the record.
 if [[ "${SIZE_GATE:-yes}" == "no" ]]; then
-    echo "  No size gate: ${GZ_SIZE} bytes gzipped"
+    VERDICT="No size gate: ${GZ_SIZE} bytes gzipped"
 elif [[ "$GZ_SIZE" -gt "$FAIL_THRESHOLD" ]]; then
-    echo "  ERROR: ${GZ_SIZE} bytes gzipped exceeds $(( FAIL_THRESHOLD / 1024 )) KB limit (${LABEL})"
-    exit 1
+    VERDICT="ERROR: ${GZ_SIZE} bytes gzipped exceeds $(( FAIL_THRESHOLD / 1024 )) KB limit (${LABEL})"
 elif [[ "$GZ_SIZE" -gt "$WARN_THRESHOLD" ]]; then
-    echo "  WARNING: ${GZ_SIZE} bytes gzipped exceeds $(( WARN_THRESHOLD / 1024 )) KB threshold (${LABEL})"
+    VERDICT="WARNING: ${GZ_SIZE} bytes gzipped exceeds $(( WARN_THRESHOLD / 1024 )) KB threshold (${LABEL})"
 else
-    echo "  OK: ${GZ_SIZE} bytes gzipped (under $(( WARN_THRESHOLD / 1024 )) KB threshold, ${LABEL})"
+    VERDICT="OK: ${GZ_SIZE} bytes gzipped (under $(( WARN_THRESHOLD / 1024 )) KB threshold, ${LABEL})"
+fi
+echo "  $VERDICT"
+# In CI the size also shows in the job summary (#583).
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    echo "- WASM package (${FEATURES:-default features}): $VERDICT" >> "$GITHUB_STEP_SUMMARY"
+fi
+if [[ "$VERDICT" == ERROR* ]]; then
+    exit 1
 fi

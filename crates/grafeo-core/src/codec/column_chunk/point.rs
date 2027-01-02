@@ -592,7 +592,7 @@ impl PointView {
                         tags |= tag.unwrap_or(0);
                         kinds = kinds.union(ValueKinds::of(&value));
                     }
-                    walk.take(start, value);
+                    walk.take(start, value, compare_for_range);
                 }
                 Body::Values {
                     data: data.clone(),

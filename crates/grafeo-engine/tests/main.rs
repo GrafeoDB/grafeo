@@ -318,6 +318,7 @@ mod merge_without_index;
 mod metrics_integration;
 mod migration_image_check;
 mod mixed_kind_columns;
+mod mixed_numbers_survive_a_reopen;
 mod mmr_search;
 mod moved_read_write_class;
 mod multi_label_scan_order;

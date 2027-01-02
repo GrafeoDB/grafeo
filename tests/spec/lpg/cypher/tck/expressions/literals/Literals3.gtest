@@ -113,9 +113,6 @@ tests:
 
   # [8] Return the smallest hexadecimal integer
   - name: s8_return_the_smallest_hexadecimal_integer
-    xfail:
-      spec: "openCypher TCK 2024.3 Literals3: [8] Return the smallest hexadecimal integer"
-      issue: "#800"
     query: |
       RETURN -0x8000000000000000 AS literal
     expect:

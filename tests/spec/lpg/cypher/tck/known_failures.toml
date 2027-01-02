@@ -257,12 +257,6 @@ s42_failing_when_using_in_on_a_non_list_literal_5 = { issue = "#796", note = "a 
 s4_size_on_null_list = { issue = "#800", note = "Cypher column names are not the source text, or RETURN * is not by name" }
 s5_fail_for_size_on_paths = { issue = "fix in 0.7.0", note = "a function argument of the wrong type" }
 
-[Literals3]
-s8_return_the_smallest_hexadecimal_integer = { issue = "#800", note = "syntax not supported yet" }
-
-[Literals4]
-s8_return_the_smallest_octal_integer = { issue = "#800", note = "syntax not supported yet" }
-
 [Literals6]
 s13_failing_on_incorrect_unicode_literal = { issue = "#800", note = "an invalid query is accepted" }
 

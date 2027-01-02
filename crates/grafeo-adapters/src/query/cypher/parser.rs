@@ -1725,8 +1725,8 @@ impl<'a> Parser<'a> {
                 self.advance();
                 // Fold -<integer> at parse time to handle i64::MIN correctly
                 if self.current.kind == TokenKind::Integer {
-                    let text = &self.current.text;
-                    if let Ok(val) = format!("-{text}").parse::<i64>() {
+                    let (digits, radix) = integer_digits(&self.current.text);
+                    if let Ok(val) = i64::from_str_radix(&format!("-{digits}"), radix) {
                         self.advance();
                         return Ok(Expression::Literal(Literal::Integer(val)));
                     }

@@ -1135,11 +1135,11 @@ SPARQL `LOAD` is not supported yet; use these calls instead.
 
 ## SHACL Validation
 
-Validate graph data against [SHACL](https://www.w3.org/TR/shacl/) (Shapes Constraint Language) shapes. Requires the `triple-store` feature.
+Validate graph data against [SHACL](https://www.w3.org/TR/shacl/) (Shapes Constraint Language) shapes. Requires the `shacl` feature, which the published package does not have: see [which builds have it](../../../model-and-query/sparql/shacl-validation.md#which-builds-have-it).
 
 ### validate_shacl()
 
-Validate the current graph against a SHACL shapes graph provided as a Turtle string. Returns a dict with the validation report.
+Validate the default RDF graph against the shapes in a named graph. `shapes_graph` is the IRI of that graph, without angle brackets. Returns a dict with the validation report.
 
 ```python
 def validate_shacl(self, shapes_graph: str) -> Dict[str, Any]
@@ -1167,6 +1167,7 @@ def validate_shacl(self, shapes_graph: str) -> Dict[str, Any]
 ```python
 shapes = """
 @prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
 @prefix ex: <http://example.org/> .
 
 ex:PersonShape a sh:NodeShape ;
@@ -1177,8 +1178,9 @@ ex:PersonShape a sh:NodeShape ;
         sh:datatype xsd:string ;
     ] .
 """
+db.load_rdf_text(shapes, "turtle", graph="http://example.org/shapes")
 
-report = db.validate_shacl(shapes)
+report = db.validate_shacl("http://example.org/shapes")
 if report["conforms"]:
     print("All data is valid")
 else:

@@ -22,6 +22,13 @@ A SHACL workflow has three parts:
 
 Shapes can be **node shapes** (constraints on focus nodes directly) or **property shapes** (constraints on values reachable via a property path).
 
+## Which Builds Have It
+
+- **Python**: the published package does not have SHACL validation, so `validate_shacl()` is missing there. [Build the package with the `shacl` feature](../../get-started/install.md#build-python-package) to get it.
+- **Rust**: turn on the `rdf` profile of the `grafeo` crate, or its `sparql` and `shacl` features.
+- **grafeo-server**: only the `full` image has it, at `POST /admin/{db}/validate/shacl`.
+- **Node.js, C, C#, Dart, Go and WebAssembly**: these packages have no call for it.
+
 ## Quick Start
 
 === "Python"
@@ -230,11 +237,10 @@ The `validate_shacl()` method returns a report with these fields:
     for r in report["results"]:
         print(r["focus_node"])    # The node that was validated
         print(r["severity"])      # "Violation", "Warning", or "Info"
-        print(r["message"])       # Human-readable description (if set)
-        print(r["path"])          # The property path (if applicable)
-        print(r["value"])         # The offending value (if applicable)
-        print(r["constraint"])    # The constraint component IRI
+        print(r["source_constraint_component"])  # The constraint component IRI
         print(r["source_shape"])  # The shape that produced this result
+        print(r.get("value"))     # The offending value (only if there is one)
+        print(r.get("message"))   # Human-readable description (only if set)
     ```
 
 Example output for a failing validation:

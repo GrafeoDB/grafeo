@@ -271,7 +271,7 @@ Four image variants are available:
 | **gwp** | `grafeo-server:gwp` | GQL over the GQL Wire Protocol (gRPC, port 7688), no UI |
 | **bolt** | `grafeo-server:bolt` | Cypher over Bolt v5 (port 7687), no UI |
 | **standard** | `grafeo-server:latest` | All six languages over HTTP (port 7474), web UI |
-| **full** | `grafeo-server:full` | HTTP, GQL Wire Protocol and Bolt, AI and search with ONNX embeddings, TLS, web UI |
+| **full** | `grafeo-server:full` | HTTP, GQL Wire Protocol and Bolt, AI and search with ONNX embeddings, SHACL validation, TLS, web UI |
 
 ```bash
 # GQL Wire Protocol: GQL over gRPC
@@ -315,6 +315,12 @@ To test another project against an unreleased version, build a wheel the way the
 ```bash
 maturin build --release --out dist -m crates/bindings/python/Cargo.toml
 uv pip install --python /path/to/project/.venv dist/grafeo-*.whl
+```
+
+The published wheel has no [SHACL validation](../model-and-query/sparql/shacl-validation.md). To get it, add `shacl` to the features of the published wheel:
+
+```bash
+maturin build --release --out dist -m crates/bindings/python/Cargo.toml --features pyo3/extension-module,pyo3/abi3-py312,full,shacl
 ```
 
 Check what a build contains with `grafeo.features()` and `grafeo.build_info()`:

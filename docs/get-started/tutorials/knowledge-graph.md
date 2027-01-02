@@ -168,9 +168,20 @@ for row in result:
 
 ## Validate with SHACL
 
-Use [SHACL](https://www.w3.org/TR/shacl/) (Shapes Constraint Language) to validate that nodes in the knowledge graph conform to expected shapes. SHACL validation requires the `rdf` persona profile.
+Use [SHACL](https://www.w3.org/TR/shacl/) (Shapes Constraint Language) to validate that RDF data conforms to expected shapes. It checks RDF triples, not the nodes and edges created above. The published Python package does not have it: see [which builds have it](../../model-and-query/sparql/shacl-validation.md#which-builds-have-it).
 
-First, load your shapes into a named graph using SPARQL:
+First, add a movie as RDF triples, here without a year:
+
+```python
+db.execute_sparql("""
+    INSERT DATA {
+        <http://example.org/inception> a <http://example.org/Movie> ;
+            <http://example.org/title> "Inception" .
+    }
+""")
+```
+
+Then load your shapes into a named graph using SPARQL:
 
 ```python
 db.execute_sparql("""
@@ -206,7 +217,7 @@ else:
     print(report["results_text"])
 ```
 
-Each result in `report["results"]` is a dict with `focus_node`, `severity`, `source_shape`, `source_constraint_component`, and optionally `value` and `message`.
+The movie has no year, so the validation fails with 1 result. Each result in `report["results"]` is a dict with `focus_node`, `severity`, `source_shape`, `source_constraint_component`, and optionally `value` and `message`.
 
 ## Next Steps
 

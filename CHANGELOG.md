@@ -21,6 +21,7 @@ Fix release: after a file was opened, a lookup could miss a number in a property
 - **Cypher's `SET` and `REMOVE` take a variable in parentheses** ([#800](https://github.com/GrafeoDB/grafeo/issues/800)): `SET (n).name = 'Gus'` and `REMOVE (n).name` were syntax errors.
 - **Cypher reads the smallest integer in hexadecimal and octal** ([#800](https://github.com/GrafeoDB/grafeo/issues/800)): `-0x8000000000000000` and `-0o1000000000000000000000` were errors, while `-9223372036854775808` was read.
 - **Cypher's `DELETE` takes an expression** ([#797](https://github.com/GrafeoDB/grafeo/issues/797)): `DETACH DELETE ns[0]` and `DELETE m.key` delete the node or edge the expression gives, as in GQL; only a variable was accepted.
+- **Gremlin `.values` with several names runs its input once**: `addV(...).values('a', 'b')` stored the node once per name. The values now come element by element, no longer name by name.
 
 ### Contributors
 

@@ -1146,63 +1146,7 @@ impl GremlinTranslator {
                     operand: Box::new(LogicalExpression::Variable(var.to_string())),
                 };
 
-                if keys.is_empty() {
-                    // values() with no keys: return all property values,
-                    // one row per value. Uses property_values(var) to get
-                    // all values as a list, then Unwind to emit individual rows.
-                    let list_alias = self.var_gen.next();
-                    let elem_alias = self.var_gen.next();
-                    let plan = LogicalOperator::Project(ProjectOp {
-                        projections: vec![Projection {
-                            expression: LogicalExpression::builtin(
-                                BuiltinFunction::PropertyValues,
-                                vec![LogicalExpression::Variable(current_var.to_string())],
-                            ),
-                            alias: Some(list_alias.clone()),
-                        }],
-                        input: Box::new(input),
-                        pass_through_input: false,
-                        group_variables: Vec::new(),
-                    });
-                    let plan = LogicalOperator::Unwind(UnwindOp {
-                        expression: LogicalExpression::Variable(list_alias),
-                        variable: elem_alias.clone(),
-                        ordinality_var: None,
-                        offset_var: None,
-                        input: Box::new(plan),
-                    });
-                    Ok((plan, Some(elem_alias)))
-                } else if keys.len() > 1 {
-                    // Gremlin values('a','b') emits one traverser per key.
-                    // Translate as Union of individual property projections,
-                    // each filtered to exclude nulls (non-existent
-                    // properties emit nothing in Gremlin).
-                    let alias = self.var_gen.next();
-                    let branches: Vec<LogicalOperator> = keys
-                        .iter()
-                        .map(|k| {
-                            let project = LogicalOperator::Project(ProjectOp {
-                                projections: vec![Projection {
-                                    expression: LogicalExpression::Property {
-                                        variable: current_var.to_string(),
-                                        property: k.clone(),
-                                    },
-                                    alias: Some(alias.clone()),
-                                }],
-                                input: Box::new(input.clone()),
-                                pass_through_input: false,
-                                group_variables: Vec::new(),
-                            });
-                            // Filter out nulls: non-existent properties
-                            // must not emit a traverser
-                            wrap_filter(project, not_null(&alias))
-                        })
-                        .collect();
-                    let plan = LogicalOperator::Union(UnionOp { inputs: branches });
-                    Ok((plan, Some(alias)))
-                } else {
-                    // Single key: Project then filter out nulls
-                    let key = &keys[0];
+                if let [key] = keys.as_slice() {
                     let alias = key.clone();
                     let plan = LogicalOperator::Project(ProjectOp {
                         projections: vec![Projection {
@@ -1220,6 +1164,46 @@ impl GremlinTranslator {
                     // that lack the requested property
                     let plan = wrap_filter(plan, not_null(&alias));
                     Ok((plan, Some(alias)))
+                } else {
+                    // One row per value: the properties named, or all there
+                    // are, as a list. The input runs once, so a write in it
+                    // is made once.
+                    let values = if keys.is_empty() {
+                        LogicalExpression::builtin(
+                            BuiltinFunction::PropertyValues,
+                            vec![LogicalExpression::Variable(current_var.to_string())],
+                        )
+                    } else {
+                        LogicalExpression::List(
+                            keys.iter()
+                                .map(|key| LogicalExpression::Property {
+                                    variable: current_var.to_string(),
+                                    property: key.clone(),
+                                })
+                                .collect(),
+                        )
+                    };
+                    let list_alias = self.var_gen.next();
+                    let elem_alias = self.var_gen.next();
+                    let plan = LogicalOperator::Project(ProjectOp {
+                        projections: vec![Projection {
+                            expression: values,
+                            alias: Some(list_alias.clone()),
+                        }],
+                        input: Box::new(input),
+                        pass_through_input: false,
+                        group_variables: Vec::new(),
+                    });
+                    let plan = LogicalOperator::Unwind(UnwindOp {
+                        expression: LogicalExpression::Variable(list_alias),
+                        variable: elem_alias.clone(),
+                        ordinality_var: None,
+                        offset_var: None,
+                        input: Box::new(plan),
+                    });
+                    // A property an element lacks gives no row
+                    let plan = wrap_filter(plan, not_null(&elem_alias));
+                    Ok((plan, Some(elem_alias)))
                 }
             }
             ast::Step::Id => {
@@ -3377,6 +3361,7 @@ mod tests {
         match op {
             LogicalOperator::Unwind(u) => Some(u),
             LogicalOperator::Return(r) => find_unwind(&r.input),
+            LogicalOperator::Filter(f) => find_unwind(&f.input),
             _ => None,
         }
     }
@@ -3436,39 +3421,27 @@ mod tests {
     // === values() with multiple keys ===
 
     #[test]
-    fn test_values_multiple_keys_produces_union() {
-        let result = translate("g.V().values('name', 'age')");
-        assert!(
-            result.is_ok(),
-            "values('name','age') should parse: {:?}",
-            result.err()
-        );
-        let plan = result.unwrap();
+    fn test_values_multiple_keys_reads_them_from_one_input() {
+        let plan = translate("g.V().values('name', 'age')").expect("values() of two keys");
 
-        // Multi-key values() should produce a Union of Projects
-        let union = find_union(&plan.root).expect("Expected Union for multi-key values()");
-        assert_eq!(
-            union.inputs.len(),
-            2,
-            "Union should have 2 branches (one per key)"
-        );
-
-        // Each branch should be a Filter(IS NOT NULL) wrapping a Project
-        // with a Property expression (Gremlin values() filters out nulls).
-        for (i, branch) in union.inputs.iter().enumerate() {
-            let proj = find_project(branch)
-                .unwrap_or_else(|| panic!("Expected Project inside branch {i}"));
-            assert_eq!(proj.projections.len(), 1);
-            match &proj.projections[0].expression {
-                LogicalExpression::Property { property, .. } => {
-                    let expected = if i == 0 { "name" } else { "age" };
-                    assert_eq!(property, expected, "Branch {i} should project '{expected}'");
-                }
-                other => {
-                    panic!("Expected Property expression in branch {i}, got: {other:?}")
-                }
-            }
-        }
+        // The properties named, as a list, which gives one row per item
+        let unwind = find_unwind(&plan.root).expect("Expected Unwind for multi-key values()");
+        let project = find_project(&unwind.input).expect("Expected Project under the Unwind");
+        assert_eq!(project.projections.len(), 1);
+        let LogicalExpression::List(items) = &project.projections[0].expression else {
+            panic!(
+                "Expected a list, got: {:?}",
+                project.projections[0].expression
+            );
+        };
+        let keys: Vec<&str> = items
+            .iter()
+            .map(|item| match item {
+                LogicalExpression::Property { property, .. } => property.as_str(),
+                other => panic!("Expected Property expression, got: {other:?}"),
+            })
+            .collect();
+        assert_eq!(keys, ["name", "age"]);
     }
 
     // === fold() produces Aggregate with Collect ===

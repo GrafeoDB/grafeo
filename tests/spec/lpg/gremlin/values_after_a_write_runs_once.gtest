@@ -1,0 +1,116 @@
+# Gremlin: values() with several names runs the upstream once, not once per name
+#
+# values(keys...) is a flatMap (TinkerPop PropertiesStep): the upstream traverser
+# is produced once, and every value of an element comes before the next element's.
+# So a write before values('a', 'b') runs once, and over two elements the values
+# come out a1, b1, a2, b2; a name a node lacks is skipped. TinkerPop leaves the
+# order within an element to the graph: that it is the order of the names, and
+# that a name given twice gives its value twice, are Grafeo's own.
+
+meta:
+  language: gremlin
+  model: lpg
+  section: flatmap
+  title: values() after a write runs the upstream once
+  dataset: empty
+  requires: [gremlin]
+
+tests:
+
+  - name: values_of_two_names_after_add_v_writes_one_vertex
+    setup:
+      - "g.addV('P').property('a', 1).property('b', 2).values('a', 'b')"
+    query: g.V().hasLabel('P').count()
+    expect:
+      rows:
+        - [1]
+
+  - name: values_of_three_names_after_add_v_writes_one_vertex
+    setup:
+      - "g.addV('P').property('a', 1).property('b', 2).property('c', 3).values('a', 'b', 'c')"
+    query: g.V().hasLabel('P').count()
+    expect:
+      rows:
+        - [1]
+
+  - name: values_of_one_name_writes_one_vertex
+    # Control: a single name.
+    setup:
+      - "g.addV('P').property('a', 1).property('b', 2).values('a')"
+    query: g.V().hasLabel('P').count()
+    expect:
+      rows:
+        - [1]
+
+  - name: values_are_emitted_element_by_element
+    setup:
+      - "g.addV('P').property('a', 10).property('b', 20)"
+      - "g.addV('P').property('a', 30).property('b', 40)"
+    query: g.V().hasLabel('P').order().by('a').values('a', 'b')
+    expect:
+      ordered: true
+      rows:
+        - [10]
+        - [20]
+        - [30]
+        - [40]
+
+  - name: a_name_a_vertex_lacks_is_skipped
+    setup:
+      - "g.addV('P').property('a', 10).property('b', 20)"
+      - "g.addV('P').property('a', 30)"
+    query: g.V().hasLabel('P').order().by('a').values('a', 'b')
+    expect:
+      ordered: true
+      rows:
+        - [10]
+        - [20]
+        - [30]
+
+  - name: values_of_two_names_after_add_e_writes_one_edge
+    setup:
+      - "g.addV('P').as('x').addV('P').as('y').addE('R').from('x').to('y').property('a', 1).property('b', 2).values('a', 'b')"
+    query: g.E().count()
+    expect:
+      rows:
+        - [1]
+
+  - name: a_name_given_twice_gives_its_value_twice
+    setup:
+      - "g.addV('P').property('a', 10)"
+    query: g.V().hasLabel('P').values('a', 'a')
+    expect:
+      rows:
+        - [10]
+        - [10]
+
+  - name: the_values_go_on_to_dedup
+    setup:
+      - "g.addV('P').property('a', 10).property('b', 20)"
+      - "g.addV('P').property('a', 20).property('b', 10)"
+    query: g.V().hasLabel('P').values('a', 'b').dedup()
+    expect:
+      rows:
+        - [10]
+        - [20]
+
+  - name: the_values_go_on_to_count
+    setup:
+      - "g.addV('P').property('a', 10).property('b', 20)"
+      - "g.addV('P').property('a', 30)"
+    query: g.V().hasLabel('P').values('a', 'b').count()
+    expect:
+      rows:
+        - [3]
+
+  - name: a_limit_cuts_within_the_values_of_an_element
+    setup:
+      - "g.addV('P').property('a', 10).property('b', 20)"
+      - "g.addV('P').property('a', 30).property('b', 40)"
+    query: g.V().hasLabel('P').order().by('a').values('a', 'b').limit(3)
+    expect:
+      ordered: true
+      rows:
+        - [10]
+        - [20]
+        - [30]

@@ -51,8 +51,14 @@ CALL grafeo.pagerank({sources: [12, 40]}) YIELD node_id, score
 change nothing. An empty list is an error, and so is a source that is not a
 node of the graph, or of the projection, being ranked. A procedure argument is
 a constant, so ids from an earlier query go in as a parameter:
-`CALL grafeo.pagerank({sources: $ids})`. In Python, `sources` cannot be given
-with `key` yet.
+`CALL grafeo.pagerank({sources: $ids})`.
+
+In Python with `key=`, the sources are values of the key instead of node ids,
+and a value that no node in scope holds is an error:
+
+```python
+scores = db.algorithms.pagerank(sources=["home"], key="name")
+```
 
 With `damping` at 1 there is no random jump, so the sources only set where the
 walk starts and where the score of a dead end returns; on a graph that cycles

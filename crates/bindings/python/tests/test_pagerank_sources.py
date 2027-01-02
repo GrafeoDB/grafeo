@@ -149,11 +149,92 @@ def test_sources_stay_inside_a_projection():
     assert db.algorithms.pagerank(sources=[ids["a"]])[other] > 0.0
 
 
-def test_sources_with_key_are_refused_for_now():
+def test_with_key_the_sources_are_keys():
     db, ids = notes()
-    with pytest.raises(grafeo.GrafeoError, match="'sources' cannot be given with 'key' yet"):
+    scores = db.algorithms.pagerank(sources=["a"], key="id", **SETTLED)
+    assert list(scores) == list("abcde")
+    for n, score in {"a": A, "b": 0.85 * A, "c": 0.85**2 * A}.items():
+        assert abs(scores[n] - score) < 1e-9, n
+    assert scores["d"] == 0.0
+    assert scores["e"] == 0.0
+    # These keys sort like the node ids, so the scores are those by node id, to the last bit.
+    by_id = db.algorithms.pagerank(sources=[ids["a"]], **SETTLED)
+    assert scores == {n: by_id[ids[n]] for n in "abcde"}
+
+
+@pytest.mark.parametrize("directed", [True, False])
+def test_with_key_the_scores_are_the_same_for_any_insertion_order(directed):
+    # Two triangles joined by a bridge, with a tail, made forwards and backwards.
+    edges = [(0, 1), (1, 2), (2, 0), (2, 3), (3, 4), (4, 5), (5, 3), (5, 6)]
+    made = []
+    for reverse in (False, True):
+        db = grafeo.GrafeoDB()
+        order = range(6, -1, -1) if reverse else range(7)
+        ids = {i: db.create_node(["Graph"], {"id": f"n{i}"}).id for i in order}
+        for source, target in reversed(edges) if reverse else edges:
+            db.create_edge(ids[source], ids[target], "REL", {})
+        made.append(db)
+    forward, backward = made
+    scores = forward.algorithms.pagerank(sources=["n5", "n0"], directed=directed, key="id")
+    again = backward.algorithms.pagerank(sources=["n0", "n5", "n0"], directed=directed, key="id")
+    assert scores == again
+    assert list(scores) == [f"n{i}" for i in range(7)]
+    assert scores["n5"] > scores["n6"] > 0.0
+
+
+def test_with_key_a_source_that_no_node_holds_is_named():
+    db, ids = notes()
+    with pytest.raises(grafeo.GrafeoError, match="source \"z\" is not the 'id' of any") as raised:
+        db.algorithms.pagerank(sources=["a", "z"], key="id")
+    assert raised.value.error_code == "GRAFEO-Q006"
+    # A node id is no key: here the ids are numbers and the keys letters.
+    with pytest.raises(grafeo.GrafeoError, match=f"source {ids['a']} is not the 'id' of any"):
         db.algorithms.pagerank(sources=[ids["a"]], key="id")
-    assert set(db.algorithms.pagerank(key="id")) == set("abcde")
+    with pytest.raises(grafeo.GrafeoError, match="'sources' is an empty list"):
+        db.algorithms.pagerank(sources=[], key="id")
+
+
+def test_with_key_sources_stay_inside_a_projection():
+    db, ids = notes()
+    other = db.create_node(["Other"], {"id": "x"}).id
+    db.create_edge(ids["c"], other, "NEXT", {})
+    db.create_projection("notes", node_labels=["Note"])
+    scores = db.algorithms.pagerank(sources=["a"], projection="notes", key="id", **SETTLED)
+    assert list(scores) == list("abcde")
+    assert abs(scores["a"] - A) < 1e-9
+    with pytest.raises(grafeo.GrafeoError, match="source \"x\" is not the 'id' of any"):
+        db.algorithms.pagerank(sources=["x"], projection="notes", key="id")
+    # x has no way out: on the whole graph the walk from it stays on it.
+    assert abs(db.algorithms.pagerank(sources=["x"], key="id")["x"] - 1.0) < 1e-12
+
+
+def test_with_key_a_source_is_found_as_keys_compare():
+    # Two nodes cannot hold 1 and 1.0 as keys, since they compare equal; so 2.0 finds the
+    # node whose key is 2. True is no number.
+    db = grafeo.GrafeoDB()
+    ids = {n: db.create_node(["Step"], {"id": n}).id for n in (1, 2, 3)}
+    db.create_edge(ids[1], ids[2], "NEXT", {})
+    # 2 has no way out: the whole walk stays on it.
+    scores = db.algorithms.pagerank(sources=[2], key="id")
+    assert abs(scores[2] - 1.0) < 1e-12
+    assert scores[1] == 0.0
+    assert scores[3] == 0.0
+    assert db.algorithms.pagerank(sources=[2.0], key="id") == scores
+    with pytest.raises(grafeo.GrafeoError, match="source true is not the 'id' of any"):
+        db.algorithms.pagerank(sources=[True], key="id")
+
+
+def test_with_key_one_bytes_value_is_not_a_list_of_sources():
+    # A bytes value can be a key, so one without brackets is refused, as one str is, and
+    # not read as a list of its bytes.
+    db = grafeo.GrafeoDB()
+    x, y = (db.create_node(["Blob"], {"id": value}).id for value in (b"x", b"y"))
+    db.create_edge(x, y, "NEXT", {})
+    # y has no way out: the whole walk stays on it.
+    assert abs(db.algorithms.pagerank(sources=[b"y"], key="id")[b"y"] - 1.0) < 1e-12
+    for one in (b"y", bytearray(b"y"), "y"):
+        with pytest.raises(TypeError):
+            db.algorithms.pagerank(sources=one, key="id")
 
 
 def test_a_graph_handle_ranks_from_its_own_nodes():
@@ -282,7 +363,5 @@ def test_an_item_that_is_no_node_id_is_an_argument_of_the_wrong_type(item, kind)
     with pytest.raises(grafeo.GrafeoError) as raised:
         db.execute(PAGERANK.format(f"{{sources: [{item}]}}"))
     assert raised.value.gql_status == INVALID_VALUE_TYPE, str(raised.value)
-    assert (
-        f"argument 'sources' of pagerank must be a list of node ids, got a {kind} value"
-        in str(raised.value)
-    )
+    expected = f"argument 'sources' of pagerank must be a list of node ids, got a {kind} value"
+    assert expected in str(raised.value)

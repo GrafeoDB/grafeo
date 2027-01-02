@@ -294,6 +294,47 @@ pub fn pagerank_in_order(
     graph.finish(found)?
 }
 
+/// [`personalized_pagerank`] over `nodes`, in their order, as [`pagerank_in_order`] is
+/// [`pagerank`] in theirs: given the nodes in the order of a key ([`order_by_key`]), the
+/// scores are bit-identical whatever order the nodes and edges were inserted in.
+///
+/// `nodes` must be the nodes of `store`, each once, and each of `sources` one of them. The
+/// order of `sources` and repeats in it change nothing.
+///
+/// [`order_by_key`]: super::order_by_key
+///
+/// # Errors
+///
+/// An invalid parameter value if `sources` is empty or holds a node that is not one of
+/// `nodes`, and the error of a read of the store that fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the arguments of pagerank_in_order, and the sources"
+)]
+pub fn personalized_pagerank_in_order(
+    store: &dyn GraphStore,
+    view: grafeo_common::types::ReadView,
+    nodes: &[NodeId],
+    sources: &[NodeId],
+    damping: f64,
+    max_iterations: usize,
+    tolerance: f64,
+    directed: bool,
+) -> grafeo_common::utils::error::Result<FxHashMap<NodeId, f64>> {
+    let graph = super::traits::GraphView::new(store, view);
+    let found = pagerank_in_order_on(
+        &graph,
+        nodes,
+        Some(sources),
+        damping,
+        max_iterations,
+        tolerance,
+        directed,
+    )
+    .map(|found| found.scores);
+    graph.finish(found)?
+}
+
 /// [`pagerank_in_order`] on the graph a [`GraphView`](super::traits::GraphView) reads. With
 /// `sources`, the walk starts at them and returns to them, as in [`personalized_pagerank`]:
 /// each must be one of `nodes`.
@@ -1726,6 +1767,101 @@ mod tests {
         .unwrap_err();
         assert!(
             error.to_string().contains("source 0 is not a node"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_personalized_pagerank_in_the_order_of_the_ids_is_personalized_pagerank() {
+        // Given the nodes in the order of their ids, every sum runs as it does without an
+        // order: the same numbers to the last bit, directed or not. Node 5 has no edges and
+        // node 3 an edge to itself.
+        let (store, nodes) = store_from_edges(6, &[(0, 1), (1, 2), (2, 0), (3, 1), (3, 3), (4, 2)]);
+        for directed in [true, false] {
+            let plain = personalized_pagerank(
+                &store,
+                ReadView::latest(),
+                &[nodes[0], nodes[3]],
+                0.85,
+                100,
+                1e-9,
+                directed,
+            )
+            .unwrap();
+            let in_order = personalized_pagerank_in_order(
+                &store,
+                ReadView::latest(),
+                &nodes,
+                &[nodes[3], nodes[0], nodes[3]],
+                0.85,
+                100,
+                1e-9,
+                directed,
+            )
+            .unwrap();
+            assert!(plain[&nodes[3]] > 0.0);
+            for node in &nodes {
+                assert_eq!(
+                    plain[node].to_bits(),
+                    in_order[node].to_bits(),
+                    "directed {directed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_personalized_pagerank_in_order_finds_its_sources_in_any_order_of_the_nodes() {
+        // The graph of #889 with its nodes given backwards, e first: a source is found by its
+        // id and not by its place among the nodes, and from a the scores are those worked
+        // out above.
+        let (store, nodes) = sources_graph();
+        let backwards: Vec<NodeId> = nodes.iter().rev().copied().collect();
+        let scores = personalized_pagerank_in_order(
+            &store,
+            ReadView::latest(),
+            &backwards,
+            &nodes[..1],
+            0.85,
+            1000,
+            1e-12,
+            true,
+        )
+        .unwrap();
+        let a = 0.15 / (1.0 - 0.85_f64.powi(3));
+        for (node, expected) in [(0, a), (1, 0.85 * a), (2, 0.85 * 0.85 * a)] {
+            assert!(
+                (scores[&nodes[node]] - expected).abs() < 1e-9,
+                "node {node}: {} for {expected}",
+                scores[&nodes[node]]
+            );
+        }
+        assert!(is_zero(scores[&nodes[3]]) && is_zero(scores[&nodes[4]]));
+    }
+
+    #[test]
+    fn test_personalized_pagerank_in_order_refuses_bad_sources() {
+        let (store, nodes) = sources_graph();
+        let from = |sources: &[NodeId]| {
+            personalized_pagerank_in_order(
+                &store,
+                ReadView::latest(),
+                &nodes,
+                sources,
+                0.85,
+                100,
+                1e-6,
+                true,
+            )
+        };
+        let error = from(&[nodes[0], NodeId::new(999)]).unwrap_err();
+        assert!(
+            error.to_string().contains("source 999 is not a node"),
+            "{error}"
+        );
+        let error = from(&[]).unwrap_err();
+        assert!(
+            error.to_string().contains("'sources' is an empty list"),
             "{error}"
         );
     }

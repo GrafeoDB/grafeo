@@ -6,13 +6,15 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyByteArray, PyBytes, PyDict};
 
 use grafeo_adapters::plugins::algorithms::{self, GraphAlgorithm, KeyOrderError};
 use grafeo_adapters::plugins::{Parameters, Prepared};
 use grafeo_common::types::{NodeId, ReadView, Value};
 use grafeo_common::utils::error::{Error, QueryError, QueryErrorKind};
+use grafeo_core::execution::operators::value_utils::compare_values_total;
 use grafeo_core::graph::GraphStore;
 use grafeo_engine::Snapshot;
 use grafeo_engine::database::GrafeoDB;
@@ -36,13 +38,63 @@ fn key_error(message: String) -> PyGrafeoError {
     )))
 }
 
-/// The error of `sources=` given with `key=`: whether a source is then a key or a node id is
-/// not settled (#889), so the two are not taken together yet.
-fn sources_with_key() -> Error {
-    Error::from(QueryError::new(
-        QueryErrorKind::InvalidParameterValue,
-        "pagerank: 'sources' cannot be given with 'key' yet".to_string(),
-    ))
+/// The `sources=` of `pagerank`: not given, node ids, or with `key=` the key and values of it.
+enum Sources<'a> {
+    NotGiven,
+    Ids(Vec<NodeId>),
+    Keys(&'a str, Vec<Value>),
+}
+
+/// `sources=` given with `key=`, as values of the key. A `bytes` or a `bytearray` can be one
+/// value of a key, so it is not taken apart into a list of its bytes: it is refused, as a
+/// `str` is.
+fn key_values(sources: &Bound<'_, PyAny>) -> PyResult<Vec<Value>> {
+    if sources.is_instance_of::<PyBytes>() || sources.is_instance_of::<PyByteArray>() {
+        return Err(PyTypeError::new_err(format!(
+            "sources must be a list of values of the key, not a single {} value",
+            sources.get_type().name()?
+        )));
+    }
+    let items: Vec<Bound<'_, PyAny>> = sources.extract()?;
+    items
+        .iter()
+        .map(|item| Ok(PyValue::from_py_named(item, "argument", "sources")?))
+        .collect()
+}
+
+/// The nodes of `ordered`, in its order.
+fn nodes_of(ordered: &[(NodeId, Value)]) -> Vec<NodeId> {
+    ordered.iter().map(|(node, _)| *node).collect()
+}
+
+/// The node that holds each of `sources` as its value for `key`, among the nodes in the order
+/// of `key` (from [`ordered_by_key`]). A source is found as the order compares values, so `1`
+/// finds the node whose value is `1.0`.
+///
+/// A source that no node holds is an invalid parameter value (22023), as a source that is no
+/// node's id is.
+fn nodes_of_keys(
+    ordered: &[(NodeId, Value)],
+    key: &str,
+    sources: &[Value],
+) -> Result<Vec<NodeId>, Error> {
+    sources
+        .iter()
+        .map(|source| {
+            ordered
+                .binary_search_by(|(_, value)| compare_values_total(value, source))
+                .map(|at| ordered[at].0)
+                .map_err(|_| {
+                    Error::from(QueryError::new(
+                        QueryErrorKind::InvalidParameterValue,
+                        format!(
+                            "pagerank: source {source} is not the '{key}' of any node of the \
+                             graph being ranked"
+                        ),
+                    ))
+                })
+        })
+        .collect()
 }
 
 /// The nodes of `store` in the order of `key` with their values, or `None`
@@ -275,16 +327,29 @@ impl PyAlgorithms {
         key: Option<&str>,
         compute: impl FnOnce(&dyn GraphStore, ReadView, Option<&[NodeId]>) -> Result<T, E> + Send,
     ) -> PyResult<(T, Option<KeyOrder>)> {
+        self.compute_keyed_with_values(py, projection, key, |store, view, ordered| {
+            let nodes = ordered.map(nodes_of);
+            compute(store, view, nodes.as_deref())
+        })
+    }
+
+    /// [`compute_keyed`](Self::compute_keyed) for an algorithm that takes values of the key
+    /// as arguments: `compute` gets each ordered node with its value.
+    fn compute_keyed_with_values<T: Send, E: Into<PyGrafeoError>>(
+        &self,
+        py: Python<'_>,
+        projection: Option<&str>,
+        key: Option<&str>,
+        compute: impl FnOnce(&dyn GraphStore, ReadView, Option<&[(NodeId, Value)]>) -> Result<T, E>
+        + Send,
+    ) -> PyResult<(T, Option<KeyOrder>)> {
         let (result, ordered) = without_gil(py, || {
             let db = self.db.read()?;
             let _deadline = grafeo_core::execution::deadline::enter(db.query_deadline());
             let snapshot = self.snapshot_for(&db, projection)?;
             let (store, view) = (snapshot.store(), snapshot.view());
             let ordered = ordered_by_key(store, view, key)?;
-            let nodes: Option<Vec<NodeId>> = ordered
-                .as_ref()
-                .map(|ordered| ordered.iter().map(|(node, _)| *node).collect());
-            let result = compute(store, view, nodes.as_deref()).map_err(Into::into)?;
+            let result = compute(store, view, ordered.as_deref()).map_err(Into::into)?;
             Ok::<_, PyGrafeoError>((result, ordered))
         })?;
         Ok((result, key_order(py, key, ordered)?))
@@ -781,7 +846,9 @@ impl PyAlgorithms {
     ///         ``tolerance`` and a larger ``max_iterations`` reach farther.
     ///         The order of the list and repeats in it change nothing. An
     ///         empty list, and a node the graph or the projection does not
-    ///         hold, raise GrafeoError. Cannot be given with ``key`` yet.
+    ///         hold, raise GrafeoError. With ``key``, a list of values of
+    ///         the key instead of node IDs: a value that no node in scope
+    ///         holds raises GrafeoError.
     ///     key: A node property every node in scope holds, each with its own
     ///         value (an id from outside the database). The result is keyed by
     ///         it instead of the node id, in key order, and the algorithm runs
@@ -802,11 +869,21 @@ impl PyAlgorithms {
         max_iterations: Option<i64>,
         tolerance: Option<f64>,
         directed: Option<bool>,
-        sources: Option<Vec<u64>>,
+        sources: Option<Bound<'_, PyAny>>,
         projection: Option<&str>,
         key: Option<&str>,
         py: Python<'_>,
     ) -> PyResult<Py<PyAny>> {
+        // Read first, as an argument is: without `key` the sources are node ids, with it
+        // values of the key, which are looked up once the key order is read.
+        let sources = match (sources, key) {
+            (None, _) => Sources::NotGiven,
+            (Some(ids), None) => {
+                let ids: Vec<u64> = ids.extract()?;
+                Sources::Ids(ids.into_iter().map(NodeId::new).collect())
+            }
+            (Some(values), Some(key)) => Sources::Keys(key, key_values(&values)?),
+        };
         let params = checked(&algorithms::PageRankAlgorithm, |params| {
             if let Some(damping) = damping {
                 params.set_float("damping", damping);
@@ -833,40 +910,54 @@ impl PyAlgorithms {
         let directed = params
             .required_bool("directed")
             .map_err(PyGrafeoError::from)?;
-        // Refused before the key order is read; the match below refuses the pair as well.
-        if sources.is_some() && key.is_some() {
-            return Err(PyGrafeoError::from(sources_with_key()).into());
-        }
-        let sources: Option<Vec<NodeId>> =
-            sources.map(|ids| ids.into_iter().map(NodeId::new).collect());
-        let sources = sources.as_deref();
-        let (result, order) = self.compute_keyed(py, projection, key, |store, view, nodes| {
-            match (nodes, sources) {
-                (Some(nodes), None) => algorithms::pagerank_in_order(
-                    store,
-                    view,
-                    nodes,
-                    damping,
-                    max_iterations,
-                    tolerance,
-                    directed,
-                ),
-                // Refused above too, so lifting that refusal alone cannot drop the sources.
-                (Some(_), Some(_)) => Err(sources_with_key()),
-                (None, Some(sources)) => algorithms::personalized_pagerank(
-                    store,
-                    view,
-                    sources,
-                    damping,
-                    max_iterations,
-                    tolerance,
-                    directed,
-                ),
-                (None, None) => {
-                    algorithms::pagerank(store, view, damping, max_iterations, tolerance, directed)
+        let (result, order) =
+            self.compute_keyed_with_values(py, projection, key, |store, view, ordered| {
+                match (ordered, &sources) {
+                    (None, Sources::NotGiven) => algorithms::pagerank(
+                        store,
+                        view,
+                        damping,
+                        max_iterations,
+                        tolerance,
+                        directed,
+                    ),
+                    (None, Sources::Ids(sources)) => algorithms::personalized_pagerank(
+                        store,
+                        view,
+                        sources,
+                        damping,
+                        max_iterations,
+                        tolerance,
+                        directed,
+                    ),
+                    (Some(ordered), Sources::NotGiven) => algorithms::pagerank_in_order(
+                        store,
+                        view,
+                        &nodes_of(ordered),
+                        damping,
+                        max_iterations,
+                        tolerance,
+                        directed,
+                    ),
+                    (Some(ordered), Sources::Keys(key, sources)) => {
+                        algorithms::personalized_pagerank_in_order(
+                            store,
+                            view,
+                            &nodes_of(ordered),
+                            &nodes_of_keys(ordered, key, sources)?,
+                            damping,
+                            max_iterations,
+                            tolerance,
+                            directed,
+                        )
+                    }
+                    // Node ids are read only without `key` and values of the key only with
+                    // it. Were that to change, the sources are refused here and not dropped.
+                    (None, Sources::Keys(..)) | (Some(_), Sources::Ids(_)) => Err(Error::Internal(
+                        "pagerank: 'sources' and 'key' were not read together".to_string(),
+                    )),
                 }
-            }
-        })?;
+            })?;
         node_dict(py, result, order.as_ref())
     }
 

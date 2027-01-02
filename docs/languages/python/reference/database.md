@@ -1497,7 +1497,7 @@ def floyd_warshall(self, weight: Optional[str] = None) -> Dict[Tuple[int, int], 
 
 | Method | Returns | Description |
 | ------ | ------- | ----------- |
-| `pagerank(damping=0.85, max_iterations=100, tolerance=1e-6)` | `Dict[int, float]` | PageRank scores |
+| `pagerank(damping=0.85, max_iterations=100, tolerance=1e-6, *, sources=None)` | `Dict[int, float]` | PageRank scores, from the nodes in `sources` when given |
 | `betweenness_centrality(normalized=True)` | `Dict[int, float]` | Betweenness centrality (Brandes) |
 | `closeness_centrality(wf_improved=False)` | `Dict[int, float]` | Closeness centrality |
 | `degree_centrality(normalized=False)` | `Dict` | Degree centrality (in/out/total) |

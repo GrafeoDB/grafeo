@@ -301,6 +301,9 @@ centrality, connected components, triangle counts, the clustering
 coefficients, k-core, articulation points) only change their keys:
 betweenness and closeness still sum in node-id order.
 
+With `key=`, the `sources` of `pagerank` are values of the key instead of node
+ids: `db.algorithms.pagerank(sources=["src/main.py"], key="id")`.
+
 Every node in scope needs a non-null value of the key, and no two nodes can
 share one: a node without it, or two nodes whose values are equal (`1` and
 `1.0` too), raise `GrafeoError` before the algorithm runs. Keys of different
